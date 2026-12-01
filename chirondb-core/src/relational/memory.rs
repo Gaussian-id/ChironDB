@@ -320,6 +320,19 @@ pub(super) fn checkpoint_high_water() -> u64 {
     (current_pool().capacity / 4).max(1)
 }
 
+/// Writers also wait for an in-flight checkpoint once a quarter of the storage
+/// pool is in use. That pool holds the overlay's row payloads, commits whose
+/// projection markers are not yet durable, and the checkpoint's decode scratch
+/// (several times its widest row); `checkpoint_high_water` counts only the
+/// retained pool. Above this, a commit can take the memory the checkpoint
+/// needs, and the larger overlay it leaves can make every later checkpoint fail
+/// while the refused writer retries. A quarter of the storage pool is the
+/// flush threshold, the bound writers waited at before 0.7.1.
+pub(super) fn storage_under_checkpoint_pressure() -> bool {
+    let pool = storage_pool();
+    pool.used.load(Ordering::Acquire) >= pool.capacity / 4
+}
+
 // imbl 7's ordered nodes contain at most sixteen keys. For the small fixed
 // key/value handles used here, 1 KiB per entry plus a root allowance exceeds
 // their complete tree and mutation-path storage. Payload capacities are charged

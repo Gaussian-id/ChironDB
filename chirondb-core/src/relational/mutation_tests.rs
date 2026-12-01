@@ -281,6 +281,65 @@ fn sequential_wide_inserts_make_progress_under_a_two_gib_profile() {
     );
 }
 
+/// The deterministic form of the two-GiB case. The client waits after each
+/// insert until its commit markers are durable and no checkpoint is running,
+/// so every checkpoint runs alone over a settled overlay: four wide rows make
+/// the first, the next four (on top of a base) the second. That second
+/// checkpoint must fit in the storage pool; when it did not, the overlay kept
+/// growing past the size any checkpoint fits, and every retry of the refused
+/// insert started a checkpoint that failed the same way.
+#[test]
+fn wide_inserts_make_progress_when_each_checkpoint_runs_alone_under_a_two_gib_profile() {
+    if run_isolated(
+        "relational::mutation_tests::wide_inserts_make_progress_when_each_checkpoint_runs_alone_under_a_two_gib_profile",
+    ) {
+        return;
+    }
+    crate::resource_profile::install(crate::resource_profile::ResourceProfile::from_limits(
+        2 * 1024 * 1024 * 1024,
+        8,
+    ));
+    let directory = tempfile::tempdir().unwrap();
+    let db = crate::Db::open(directory.path()).unwrap();
+    let engine = db.relational_engine();
+    db_execute(
+        &db,
+        "CREATE TABLE sz (id BIGINT PRIMARY KEY, n INTEGER, b TEXT)",
+        vec![],
+    )
+    .unwrap();
+    let settle = || {
+        db.flush_wals().unwrap();
+        while engine
+            .checkpoint_worker
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    for id in 0..12 {
+        with_retries(Duration::from_secs(40), || {
+            let result = db_execute(
+                &db,
+                "INSERT INTO sz VALUES ($1, 0, $2)",
+                vec![
+                    RelationalValue::Integer(id),
+                    RelationalValue::Text("x".repeat(6 * 1024 * 1024)),
+                ],
+            );
+            settle();
+            result
+        });
+    }
+    let (count, _) = with_retries(Duration::from_secs(40), || {
+        db_execute(&db, "SELECT COUNT(*) FROM sz", vec![])
+    });
+    assert_eq!(integers(count), vec![12]);
+}
+
 #[test]
 fn limit_on_update_and_delete_is_rejected() {
     let (_directory, engine) = open();

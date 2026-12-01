@@ -2565,6 +2565,11 @@ impl Db {
         self.relational.read().table_definitions()
     }
 
+    #[cfg(test)]
+    pub(crate) fn relational_engine(&self) -> Arc<crate::RelationalEngine> {
+        Arc::clone(&self.relational.read())
+    }
+
     /// Persist the source-watermark format before enabling automatic ML work.
     pub fn ensure_ml_source_format(&self) -> Result<()> {
         self.require_legacy_sql_entry()?;

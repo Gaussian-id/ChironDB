@@ -104,7 +104,6 @@ pub struct LocalSink {
     key_out: Option<PathBuf>,
     publication: Option<crate::chironql_protected::PublicationGuard>,
     pending_confirmation: Option<(String, String)>,
-    work: Option<tokio::sync::OwnedSemaphorePermit>,
     parameters: Vec<RelationalValue>,
 }
 
@@ -122,7 +121,6 @@ impl LocalSink {
             key_out: None,
             publication: None,
             pending_confirmation: None,
-            work: None,
             parameters: Vec::new(),
         }
     }
@@ -154,7 +152,6 @@ impl LocalSink {
             chironql_protected,
         };
         self.publication = None;
-        self.work = None;
         let token = self
             .token
             .as_deref()
@@ -163,7 +160,9 @@ impl LocalSink {
             .db
             .identity_authority()
             .ok_or_else(|| chironql_protected::error("", "security.unavailable"))?;
-        let work = authority
+        // Held for this statement only: an idle console at its prompt must
+        // not keep one of the installation's query workers.
+        let _work = authority
             .work_pool()
             .try_acquire_owned()
             .map_err(|_| chironql_protected::error("", "security.budget_exceeded"))?;
@@ -269,7 +268,6 @@ impl LocalSink {
         if let Some(Statement::Use { collection }) = parsed {
             self.session.collection = Some(collection);
         }
-        self.work = Some(work);
         Ok(response)
     }
 }
@@ -1620,5 +1618,49 @@ mod tests {
         let (_, column, text) = locate(statement, position).expect("located");
         assert_eq!(text, "  WHERE x = 1 OR y = 2;");
         assert_eq!(&text[column..column + 2], "OR");
+    }
+
+    /// An attached console idle at its prompt must not hold a query worker:
+    /// on a one-core host that starved every HTTP, gRPC and wire request.
+    #[test]
+    fn protected_console_releases_its_query_worker_after_each_statement() {
+        const CHILD: &str = "CHIRONDB_CONSOLE_WORKER_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("chironql_repl::tests::protected_console_releases_its_query_worker_after_each_statement")
+                .arg("--nocapture")
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let data = root.join("data");
+        let key = root.join("admin.key");
+        chirondb_core::security::onboarding::initialize(
+            &data,
+            "acme",
+            "root",
+            &root.join("storage.json"),
+            &key,
+            false,
+        )
+        .unwrap();
+        let secret = std::fs::read_to_string(&key).unwrap().trim().to_string();
+        let db = Db::open(&data).unwrap();
+        let work = db.identity_authority().unwrap().work_pool();
+        let idle = work.available_permits();
+        let mut sink = LocalSink::new(db, Role::Admin).with_credential(secret, None);
+        sink.execute("SHOW CURRENT USER;", ExecuteOptions::default())
+            .unwrap();
+        assert_eq!(work.available_permits(), idle);
     }
 }

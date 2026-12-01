@@ -852,6 +852,9 @@ pub struct RelationalEngine {
     /// A checkpoint started because a request ran out of SQL memory is in
     /// flight. Writers wait for it rather than compete with it for memory.
     pressure_checkpoint: AtomicBool,
+    /// The last background checkpoint ran out of SQL memory and left its
+    /// overlay in place. See `has_checkpoint_headroom`.
+    checkpoint_memory_failed: AtomicBool,
     ml_source_format_ready: AtomicBool,
     checkpoint_lease: std::sync::Mutex<Option<Arc<dyn Send + Sync + std::fmt::Debug>>>,
     interactive: InteractiveSessions,
@@ -1309,6 +1312,7 @@ impl RelationalEngine {
             checkpoint_worker: std::sync::Mutex::new(None),
             checkpoint_cancel: Arc::new(AtomicBool::new(false)),
             pressure_checkpoint: AtomicBool::new(false),
+            checkpoint_memory_failed: AtomicBool::new(false),
             ml_source_format_ready: AtomicBool::new(ml_source_format_ready),
             checkpoint_lease: std::sync::Mutex::new(None),
             interactive: InteractiveSessions::default(),
@@ -2144,6 +2148,12 @@ impl RelationalEngine {
                         engine.drain_background_checkpoint(checkpoint, flush_threshold)
                     });
                     metrics::gauge!("chirondb_relational_checkpoint_in_flight").set(0.0);
+                    engine.checkpoint_memory_failed.store(
+                        result.as_ref().is_err_and(|error| {
+                            error.detail().code == "sql.resource_exhausted.memory_pressure"
+                        }),
+                        AtomicOrdering::Release,
+                    );
                     if let Err(error) = result
                         && !cancel.load(AtomicOrdering::Acquire)
                     {

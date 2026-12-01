@@ -292,8 +292,10 @@ pub(super) fn build(
     directory: &Path,
 ) -> Result<DiskRows> {
     let references = checkpoint_row_references(table);
-    let mut merge = runs::RunMerge::open(directory, SegmentKind::Row, references)?;
-    let sources = merge.readers();
+    // An open merge holds one record per run. Do not keep this one open
+    // through the ordered pass, which opens its own: with wide rows the two
+    // sets of heads are what a checkpoint runs out of storage memory on.
+    let sources = runs::RunMerge::open(directory, SegmentKind::Row, references)?.readers();
     let unordered = std::cell::Cell::new(false);
     let unordered_flag = &unordered;
     let ordered = checkpoint::sort::ordered_locator(directory, sequence, || {
@@ -316,6 +318,7 @@ pub(super) fn build(
     let locator = match ordered {
         Ok(run) => run.into_reader()?,
         Err(_) if unordered.get() => {
+            let mut merge = runs::RunMerge::open(directory, SegmentKind::Row, references)?;
             let mut sorter = checkpoint::sort::Sorter::locator(directory, sequence)?;
             while let Some(record) = merge.next_positioned() {
                 check_sql_cancelled()?;
@@ -330,7 +333,6 @@ pub(super) fn build(
         }
         Err(error) => return Err(error),
     };
-    drop(merge);
     let rows = DiskRows {
         locator,
         sources,

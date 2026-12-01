@@ -11,8 +11,10 @@ pub(crate) struct CheckpointPause {
 impl RelationalEngine {
     /// Writers keep committing while a checkpoint runs: its install keeps the
     /// changes committed after its capture. Only when the live overlay reaches
-    /// the high-water mark (`memory::checkpoint_high_water`) does a writer
-    /// wait for the install to release memory.
+    /// the high-water mark (`memory::checkpoint_high_water`), or the storage
+    /// pool the checkpoint itself needs is under pressure
+    /// (`memory::storage_under_checkpoint_pressure`), does a writer wait for
+    /// the install to release memory.
     /// Reads and durable receipt replay bypass this.
     ///
     /// A writer that has to wait gives its SQL admission slot back for the
@@ -43,10 +45,20 @@ impl RelationalEngine {
         if !self.checkpoint_in_flight() {
             self.pressure_checkpoint
                 .store(false, AtomicOrdering::Release);
-            return true;
+            // A checkpoint that ran out of memory left its overlay in place.
+            // Growing it would make the next checkpoint need even more, and
+            // past some size none fits: every retry of a refused writer would
+            // then fail again. Run the checkpoint again first (transient
+            // holders such as journal entries awaiting their markers are
+            // released by then) and wait for it.
+            return self.checkpoint_cancel.load(AtomicOrdering::Acquire)
+                || !self.checkpoint_memory_failed.load(AtomicOrdering::Acquire)
+                || self.state.read().retained_bytes() < memory::flush_threshold()
+                || !self.start_pressure_checkpoint();
         }
         self.checkpoint_cancel.load(AtomicOrdering::Acquire)
             || (self.state.read().retained_bytes() < memory::checkpoint_high_water()
+                && !memory::storage_under_checkpoint_pressure()
                 && !self.pressure_checkpoint.load(AtomicOrdering::Acquire))
     }
 
@@ -66,6 +78,13 @@ impl RelationalEngine {
         {
             return error;
         }
+        self.start_pressure_checkpoint();
+        error
+    }
+
+    /// Start a checkpoint that writers wait for, when there is overlay to
+    /// move to segments. Returns whether one was scheduled.
+    fn start_pressure_checkpoint(&self) -> bool {
         let checkpoint = {
             let state = self.state.read();
             if !state
@@ -73,7 +92,7 @@ impl RelationalEngine {
                 .values()
                 .any(|table| table.rows.changed_row_ids().next().is_some())
             {
-                return error;
+                return false;
             }
             match self.wal.lock() {
                 Ok(wal) => wal
@@ -87,7 +106,7 @@ impl RelationalEngine {
         self.pressure_checkpoint
             .store(true, AtomicOrdering::Release);
         self.checkpoint_after_commit(checkpoint, "memory pressure");
-        error
+        true
     }
 
     fn wait_for_checkpoint_headroom(&self, deadline: Instant) -> Result<()> {

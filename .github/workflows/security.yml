@@ -87,7 +87,7 @@ jobs:
         run: |
           set -euo pipefail
           test_name=db::security_runtime::tests::old_binary_rejects_protected_root_and_direct_generation
-          cargo test -p chirondb-core --lib --locked "$test_name" -- --ignored --list | rg --fixed-strings --line-regexp "$test_name: test"
+          cargo test -p chirondb-core --lib --locked "$test_name" -- --ignored --list | grep --fixed-strings --line-regexp "$test_name: test"
           CHIRONDB_OLD_BINARY="${GITHUB_WORKSPACE}/target/pre-protected/debug/chirondb" cargo test -p chirondb-core --lib --locked "$test_name" -- --ignored --exact --test-threads=1
 
       - name: Refuse an empty protected installation at root and generation
@@ -110,7 +110,7 @@ jobs:
         run: |
           set -euo pipefail
           test_name=db::tests::old_binary_rejects_transaction_catalog_format
-          cargo test -p chirondb-core --lib --locked "$test_name" -- --ignored --list | rg --fixed-strings --line-regexp "$test_name: test"
+          cargo test -p chirondb-core --lib --locked "$test_name" -- --ignored --list | grep --fixed-strings --line-regexp "$test_name: test"
           CHIRONDB_OLD_BINARY="${GITHUB_WORKSPACE}/target/pre-transaction-journal/debug/chirondb" cargo test -p chirondb-core --lib --locked "$test_name" -- --ignored --exact --test-threads=1
 
   protected-http-five-roles:
@@ -130,7 +130,7 @@ jobs:
           set -euo pipefail
           cargo build -p chirondb --bin chirondb --locked
           test_name=db::security_e2e::five_roles_over_real_tls_http_and_encrypted_restart
-          cargo test -p chirondb-core --lib --locked "$test_name" -- --ignored --list | rg --fixed-strings --line-regexp "$test_name: test"
+          cargo test -p chirondb-core --lib --locked "$test_name" -- --ignored --list | grep --fixed-strings --line-regexp "$test_name: test"
       - name: Five-role TLS, revoke and encrypted process-kill recovery
         env:
           CHIRONDB_SECURITY_E2E_BINARY: ${{ github.workspace }}/target/debug/chirondb
@@ -305,6 +305,10 @@ jobs:
       - name: Compile independent fuzz workspace
         run: cargo check --manifest-path fuzz/Cargo.toml --locked
       - name: Corpus regression and short smoke
+        env:
+          # One sanitizer compile needs about 5 GB; two at once exhaust a
+          # two-core hosted runner.
+          CARGO_BUILD_JOBS: 1
         run: |
           for target in protocol_decoders query_decoders relational_sql storage_decoders index_decoders temporal_decoders catalog_wal; do
             cargo fuzz run "$target" fuzz/corpus/"$target" -- -runs=256 -rss_limit_mb=2048

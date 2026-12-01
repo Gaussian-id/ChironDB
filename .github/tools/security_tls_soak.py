@@ -180,6 +180,25 @@ def peer_serial(port: int, ca: Path, client: tuple[Path, Path] | None = None) ->
             return str(certificate["serialNumber"])
 
 
+def health_ready(port: int, ca: Path, client: tuple[Path, Path] | None = None) -> bool:
+    """HTTP answers 503 {"status":"starting"} until recovery finishes."""
+    context = ssl.create_default_context(cafile=str(ca))
+    if client:
+        context.load_cert_chain(str(client[0]), str(client[1]))
+    connection = http.client.HTTPSConnection("localhost", port, context=context, timeout=5)
+    try:
+        connection.request("GET", "/health")
+        response = connection.getresponse()
+        body = response.read()
+    finally:
+        connection.close()
+    if response.status == 503 and json.loads(body).get("status") == "starting":
+        return False
+    if response.status != 200:
+        raise RuntimeError(f"/health returned {response.status} during startup")
+    return True
+
+
 def wait_for_serial(port: int, ca: Path, expected: str, client: tuple[Path, Path] | None = None) -> None:
     deadline = time.monotonic() + 30
     last = "unavailable"
@@ -484,10 +503,12 @@ fetch('https://127.0.0.1:{self.args.grpc_port}/chirondb.v1.ChironDb/ExecuteQuery
                 raise RuntimeError(f"server exited during startup; inspect {self.server_log}")
             try:
                 peer_serial(self.args.http_port, self.pki["ca_cert"], client)
-                return
-            except (OSError, ssl.SSLError, KeyError):
-                time.sleep(0.25)
-        raise RuntimeError("server did not accept TLS within 45 seconds")
+                if health_ready(self.args.http_port, self.pki["ca_cert"], client):
+                    return
+            except (OSError, ssl.SSLError, KeyError, http.client.HTTPException):
+                pass
+            time.sleep(0.25)
+        raise RuntimeError("server did not become ready within 45 seconds")
 
     def stop_server(self) -> None:
         if not self.server:

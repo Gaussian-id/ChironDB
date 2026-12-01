@@ -116,7 +116,9 @@ def exercise(args):
         item.query('admin', 'COUNT docs;', 1)
         finish(item)
 
-    for point, committed in [('wal.after_record_write', False), ('wal.after_sync', False),
+    # The journal fsyncs PREPARE and COMMIT together (group commit), so the
+    # first `wal.after_sync` follows a durable COMMIT: the outcome is unknown.
+    for point, committed in [('wal.after_record_write', False), ('wal.after_sync', True),
                              ('transaction.before_commit_fsync', True)]:
         item = lab('catalog-failure-' + point.replace('.', '-'))
         item.run(item.init_args())
@@ -130,6 +132,13 @@ def exercise(args):
                    failure['code'])
         result = item.query('admin', 'SHOW CURRENT USER;', 1)
         item.check('unresolved catalog commit closes protected admission', result['code'] == 'security.unavailable', result['code'])
+        if point == 'wal.after_sync':
+            # The failed sync poisons the journal WAL, so shutdown cannot
+            # finalize and exits 2 to require restart recovery (checked below).
+            item.server.terminate()
+            item.server.wait(timeout=15)
+            item.check('poisoned WAL shutdown requires recovery', item.server.returncode == 2, item.server.returncode)
+            item.server = None
         item.stop()
         item.env.pop('CHIRONDB_FAILPOINT')
         item.start()
