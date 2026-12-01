@@ -429,21 +429,103 @@ pub(crate) fn payload_filter_candidates(
         return None;
     }
 
-    let mut candidates: Option<HashSet<String>> = None;
-    for predicate in predicates {
-        let term_ids = match predicate {
-            IndexedFilterPredicate::Equality(term) => equality_payload_candidates(index, term),
-            IndexedFilterPredicate::NumericRange(term) => {
-                numeric_range_payload_candidates(index, term)
-            }
-            IndexedFilterPredicate::Text(term) => text_payload_candidates(index, term),
-        };
-        candidates = Some(match candidates {
-            Some(existing) => existing.intersection(&term_ids).cloned().collect(),
-            None => term_ids,
-        });
+    // Start from the most selective predicate and only probe the others, so
+    // `{"tenant": t, "doc": d}` costs the `doc` posting, not a copy of every
+    // ID under `tenant`. The result is the same intersection in any order.
+    let mut postings = predicates
+        .iter()
+        .map(|predicate| PredicatePostings::new(index, predicate))
+        .collect::<Vec<_>>();
+    postings.sort_by_key(PredicatePostings::estimate);
+    let (first, rest) = postings.split_first()?;
+    let mut candidates = first.materialize();
+    for posting in rest {
+        if candidates.is_empty() {
+            break;
+        }
+        candidates.retain(|id| posting.contains(id));
     }
-    candidates
+    Some(candidates)
+}
+
+/// Borrowed postings for one indexed predicate over the string index.
+enum PredicatePostings<'a> {
+    /// The ID is in any of the sets (equality values, numeric range keys).
+    Any(Vec<&'a HashSet<String>>),
+    /// The ID is in every set (text terms). No sets means no match.
+    All(Vec<&'a HashSet<String>>),
+}
+
+impl<'a> PredicatePostings<'a> {
+    fn new(index: &'a PayloadIndex, predicate: &IndexedFilterPredicate) -> Self {
+        match predicate {
+            IndexedFilterPredicate::Equality(term) => Self::Any(
+                index
+                    .equality
+                    .get(&term.field)
+                    .map(|values| {
+                        term.values
+                            .iter()
+                            .filter_map(payload_index_key)
+                            .filter_map(|key| values.get(&key))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            ),
+            IndexedFilterPredicate::NumericRange(term) => Self::Any(
+                index
+                    .numeric
+                    .get(&term.field)
+                    .zip(numeric_payload_range_bounds(term))
+                    .map(|(values, range)| values.range(range).map(|(_, ids)| ids).collect())
+                    .unwrap_or_default(),
+            ),
+            IndexedFilterPredicate::Text(term) => {
+                let Some(field_terms) = index.text.get(&term.field) else {
+                    return Self::All(Vec::new());
+                };
+                let mut sets = Vec::with_capacity(term.required_terms.len());
+                for required in &term.required_terms {
+                    match field_terms.get(required) {
+                        Some(ids) => sets.push(ids),
+                        None => return Self::All(Vec::new()),
+                    }
+                }
+                Self::All(sets)
+            }
+        }
+    }
+
+    /// Upper bound on the matching IDs.
+    fn estimate(&self) -> usize {
+        match self {
+            Self::Any(sets) => sets.iter().map(|ids| ids.len()).sum(),
+            Self::All(sets) => sets.iter().map(|ids| ids.len()).min().unwrap_or(0),
+        }
+    }
+
+    fn materialize(&self) -> HashSet<String> {
+        match self {
+            Self::Any(sets) => sets.iter().flat_map(|ids| ids.iter().cloned()).collect(),
+            Self::All(sets) => {
+                let Some(smallest) = sets.iter().min_by_key(|ids| ids.len()) else {
+                    return HashSet::new();
+                };
+                smallest
+                    .iter()
+                    .filter(|id| self.contains(id))
+                    .cloned()
+                    .collect()
+            }
+        }
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        match self {
+            Self::Any(sets) => sets.iter().any(|ids| ids.contains(id)),
+            Self::All(sets) => !sets.is_empty() && sets.iter().all(|ids| ids.contains(id)),
+        }
+    }
 }
 
 pub(crate) fn payload_filter_ordinal_candidates(
@@ -525,53 +607,6 @@ fn text_ordinal_payload_candidates(
                 existing &= &posting;
                 existing
             }
-            None => posting,
-        });
-    }
-    candidates.unwrap_or_default()
-}
-
-fn equality_payload_candidates(index: &PayloadIndex, term: IndexedFilterTerm) -> HashSet<String> {
-    let mut term_ids = HashSet::new();
-    if let Some(values) = index.equality.get(&term.field) {
-        for value in term.values {
-            let Some(key) = payload_index_key(&value) else {
-                continue;
-            };
-            if let Some(ids) = values.get(&key) {
-                term_ids.extend(ids.iter().cloned());
-            }
-        }
-    }
-    term_ids
-}
-
-fn numeric_range_payload_candidates(
-    index: &PayloadIndex,
-    term: IndexedNumericRangeTerm,
-) -> HashSet<String> {
-    let mut term_ids = HashSet::new();
-    if let Some(values) = index.numeric.get(&term.field)
-        && let Some(range) = numeric_payload_range_bounds(&term)
-    {
-        for (_, ids) in values.range(range) {
-            term_ids.extend(ids.iter().cloned());
-        }
-    }
-    term_ids
-}
-
-/// Returns the intersection of per-term candidate sets: only point IDs that
-/// contain ALL required terms in the given field.
-fn text_payload_candidates(index: &PayloadIndex, term: IndexedTextTerm) -> HashSet<String> {
-    let Some(field_terms) = index.text.get(&term.field) else {
-        return HashSet::new();
-    };
-    let mut candidates: Option<HashSet<String>> = None;
-    for required in &term.required_terms {
-        let posting = field_terms.get(required).cloned().unwrap_or_default();
-        candidates = Some(match candidates {
-            Some(existing) => existing.intersection(&posting).cloned().collect(),
             None => posting,
         });
     }

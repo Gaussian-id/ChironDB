@@ -8,7 +8,9 @@ use std::{borrow::Cow, mem::size_of, ops::Deref};
 pub struct VectorRead<'a> {
     values: Cow<'a, [f32]>,
     // Drop values before their reservation, including error-path temporaries.
-    memory: MetadataCharge,
+    // Borrowed rows hold none: an empty charge still clones the global pool
+    // `Arc`, and that shared refcount was ~1/8 of search CPU at C=4.
+    memory: Option<MetadataCharge>,
 }
 
 impl Deref for VectorRead<'_> {
@@ -38,7 +40,7 @@ impl<'a> VectorRead<'a> {
     pub fn borrowed(values: &'a [f32]) -> Self {
         Self {
             values: Cow::Borrowed(values),
-            memory: Default::default(),
+            memory: None,
         }
     }
     pub fn is_borrowed(&self) -> bool {
@@ -90,7 +92,7 @@ impl<'a> VectorRead<'a> {
         owned.1.reduce(retained);
         Ok(VectorRead {
             values: Cow::Owned(owned.0),
-            memory: owned.1,
+            memory: Some(owned.1),
         })
     }
 
@@ -100,7 +102,7 @@ impl<'a> VectorRead<'a> {
         }
         let mut owner = Self {
             values,
-            memory: Default::default(),
+            memory: Some(MetadataCharge::default()),
         };
         let Cow::Owned(row) = &owner.values else {
             unreachable!()
@@ -108,6 +110,7 @@ impl<'a> VectorRead<'a> {
         if row.capacity() != 0 {
             owner
                 .memory
+                .get_or_insert_with(MetadataCharge::default)
                 .prepare(bytes(row.capacity(), (size_of::<Self>() + 64) as u64)?)?;
         }
         Ok(owner)
@@ -134,6 +137,25 @@ mod tests {
     use super::*;
     use crate::relational::wal_decode::with_test_storage_pool;
     use std::sync::{Arc, atomic::AtomicBool};
+
+    #[test]
+    fn borrowed_reads_hold_no_pool_handle() {
+        let row = vec![1.0_f32; 64];
+        let bytes = vec![0_u8; 256];
+        crate::relational::wal_decode::with_test_storage_pool_handles(1 << 20, |handles| {
+            let before = handles();
+            let reads: Vec<_> = (0..64).map(|_| VectorRead::borrowed(&row)).collect();
+            let ranges: Vec<_> = (0..64)
+                .map(|_| crate::encryption::AdmittedRange::borrowed(&bytes))
+                .collect();
+            assert_eq!(handles(), before, "borrowed wrappers touched the pool Arc");
+            // An owned copy is still admitted, so it holds the pool.
+            let owned = VectorRead::copy(&row).unwrap();
+            assert!(handles() > before);
+            drop((reads, ranges, owned));
+            assert_eq!(handles(), before);
+        });
+    }
 
     #[test]
     fn decoded_admission_precedes_producer_and_releases_failed_rows() {

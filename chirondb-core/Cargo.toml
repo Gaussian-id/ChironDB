@@ -50,6 +50,7 @@ quick-xml = "0.41.0"
 reqwest = { version = "0.13.3", default-features = false, features = ["json", "rustls"] }
 ring = "0.17.14"
 roaring = "0.11.4"
+rust-stemmers = "1.2.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.149", features = ["raw_value"] }
 sha2 = "0.11.0"
@@ -64,6 +65,7 @@ tokio-stream = "0.1.18"
 tracing = "0.1.44"
 tracing-opentelemetry = "0.32.1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+unicode-normalization = "0.1.25"
 url = "2.5.8"
 uuid = { version = "1.23.1", features = ["v4", "serde"] }
 wide = "0.7"

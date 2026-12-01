@@ -141,7 +141,8 @@ impl IntentManager {
                 state.waiters.retain(|waiter| waiter.ticket != ticket);
                 self.inner.changed.notify_all();
                 return Err(GaussError::ResourceExhausted(format!(
-                    "relational intent wait exceeded {} ms",
+                    "{} {} ms",
+                    crate::error::messages::INTENT_WAIT_PREFIX,
                     timeout.as_millis()
                 )));
             }
@@ -159,7 +160,8 @@ impl IntentManager {
                 state.waiters.retain(|waiter| waiter.ticket != ticket);
                 self.inner.changed.notify_all();
                 return Err(GaussError::ResourceExhausted(format!(
-                    "relational intent wait exceeded {} ms",
+                    "{} {} ms",
+                    crate::error::messages::INTENT_WAIT_PREFIX,
                     timeout.as_millis()
                 )));
             }

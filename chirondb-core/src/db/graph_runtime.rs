@@ -61,7 +61,40 @@ struct RelateBatchReceipt {
 }
 
 impl Collection {
+    /// True while some indexed point still lacks a live graph handle.
+    ///
+    /// Invariant: every live resolver binding names a point in `id_index`.
+    /// Bindings are installed only for indexed points or points upserted in
+    /// the same GraphBatch, and every path that removes a point from
+    /// `id_index` while a resolver exists retires its binding first (point
+    /// deletes, WAL delete replay, GraphBatch deletes) or rebuilds the index
+    /// over the same live point set (seal, compaction). Hence the unbound set
+    /// `id_index \ live` is non-empty exactly when `live_len < id_index.len()`,
+    /// which answers in O(1) instead of one lookup per point per traversal.
     pub(super) fn graph_backfill_pending(&self) -> bool {
+        if !self.graph_lifecycle.is_enabled() {
+            return false;
+        }
+        let Some(resolver) = self.graph_resolver.as_ref() else {
+            return !self.id_index.is_empty();
+        };
+        let pending = resolver.live_len() < self.id_index.len();
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                resolver
+                    .live_bindings()
+                    .all(|(point_id, _)| self.id_index.contains_key(point_id)),
+                "a live graph binding names a point missing from id_index"
+            );
+            assert_eq!(pending, self.graph_backfill_pending_by_scan());
+        }
+        pending
+    }
+
+    /// Reference answer: the original full `id_index` scan.
+    #[cfg(any(test, debug_assertions))]
+    pub(super) fn graph_backfill_pending_by_scan(&self) -> bool {
         if !self.graph_lifecycle.is_enabled() {
             return false;
         }
@@ -70,7 +103,7 @@ impl Collection {
         };
         self.id_index
             .keys()
-            .any(|point_id| resolver.live_nid(point_id).is_none())
+            .any(|point_id| !resolver.has_live_point(point_id))
     }
 }
 

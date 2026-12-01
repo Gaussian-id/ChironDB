@@ -138,6 +138,7 @@ fn config(name: &str) -> CollectionConfig {
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     }
 }
 
@@ -296,7 +297,12 @@ async fn http_tenant_bound_admin_cannot_run_installation_routes_under_enforcemen
                         "{method} {prefix}{path}: {body}"
                     );
                 } else {
-                    assert_eq!(body, "forbidden", "{method} {prefix}{path}");
+                    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(body["error"], "forbidden", "{method} {prefix}{path}");
+                    assert_eq!(
+                        body["code"], "security.forbidden",
+                        "{method} {prefix}{path}"
+                    );
                 }
             }
         }

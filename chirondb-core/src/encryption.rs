@@ -31,7 +31,7 @@ use memmap2::Mmap;
 
 use crate::{
     GaussError, Result,
-    fs_util::{atomic_write, atomic_write_with, read_exact_bounded},
+    fs_util::{Durability, atomic_write, atomic_write_as, read_exact_bounded},
 };
 
 mod admission;
@@ -334,23 +334,54 @@ pub(crate) fn atomic_write_persistent_stream(
     plaintext_len: u64,
     input: impl Read,
 ) -> Result<()> {
+    atomic_write_persistent_stream_as(path, file_type, plaintext_len, input, Durability::Durable)
+}
+
+/// [`atomic_write_persistent_stream`] with the durability its directory's
+/// owner chose. Encryption and authentication are identical either way.
+pub(crate) fn atomic_write_persistent_stream_as(
+    path: &Path,
+    file_type: FileType,
+    plaintext_len: u64,
+    input: impl Read,
+    durability: Durability,
+) -> Result<()> {
     let keyring = PROCESS_KEYRING.get().map(Arc::as_ref);
     if keyring.is_none() && encryption_enforced() {
         return Err(GaussError::InvalidRequest(
             "secure persistence requires an encryption keyring".into(),
         ));
     }
-    write_persistent_stream(path, file_type, plaintext_len, input, keyring)
+    write_persistent_stream_as(path, file_type, plaintext_len, input, keyring, durability)
 }
 
+#[cfg(test)]
 fn write_persistent_stream(
+    path: &Path,
+    file_type: FileType,
+    plaintext_len: u64,
+    input: impl Read,
+    keyring: Option<&Keyring>,
+) -> Result<()> {
+    write_persistent_stream_as(
+        path,
+        file_type,
+        plaintext_len,
+        input,
+        keyring,
+        Durability::Durable,
+    )
+}
+
+fn write_persistent_stream_as(
     path: &Path,
     file_type: FileType,
     plaintext_len: u64,
     mut input: impl Read,
     keyring: Option<&Keyring>,
+    durability: Durability,
 ) -> Result<()> {
-    atomic_write_with(path, |output| {
+    atomic_write_as(path, durability, |output| {
         let Some(keyring) = keyring else {
             let copied = std::io::copy(&mut input.by_ref().take(plaintext_len), output)?;
             if copied != plaintext_len {

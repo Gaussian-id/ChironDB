@@ -27,6 +27,44 @@ impl DistanceMetric {
             Self::Dot => dot(query, vector),
         })
     }
+
+    /// Hoist query-only work out of a per-candidate scoring loop. Scores are
+    /// bit-identical to [`Self::score`]; cosine reuses the query norm.
+    pub fn prepare(self, query: &[f32]) -> PreparedQuery<'_> {
+        let query_norm = match self {
+            Self::Cosine => dot(query, query).sqrt(),
+            Self::L2 | Self::Dot => 0.0,
+        };
+        PreparedQuery {
+            metric: self,
+            query,
+            query_norm,
+        }
+    }
+}
+
+/// A query bound to its metric, see [`DistanceMetric::prepare`].
+#[derive(Clone, Copy, Debug)]
+pub struct PreparedQuery<'a> {
+    metric: DistanceMetric,
+    query: &'a [f32],
+    query_norm: f32,
+}
+
+impl PreparedQuery<'_> {
+    pub fn score(&self, vector: &[f32]) -> Result<f32> {
+        if self.query.len() != vector.len() {
+            return Err(GaussError::DimensionMismatch {
+                expected: self.query.len(),
+                actual: vector.len(),
+            });
+        }
+        Ok(match self.metric {
+            DistanceMetric::L2 => -l2(self.query, vector),
+            DistanceMetric::Cosine => cosine_with_query_norm(self.query, vector, self.query_norm),
+            DistanceMetric::Dot => dot(self.query, vector),
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -314,8 +352,11 @@ fn dot_wide(a: &[f32], b: &[f32]) -> f32 {
 }
 
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    cosine_with_query_norm(a, b, dot(a, a).sqrt())
+}
+
+fn cosine_with_query_norm(a: &[f32], b: &[f32], left_norm: f32) -> f32 {
     let numerator = dot(a, b);
-    let left_norm = dot(a, a).sqrt();
     let right_norm = dot(b, b).sqrt();
     if left_norm == 0.0 || right_norm == 0.0 {
         0.0
@@ -337,6 +378,48 @@ mod tests {
             .score(&[1.0, 0.0], &[0.0, 1.0])
             .unwrap();
         assert!(same > orthogonal);
+    }
+
+    // Ranking ties are broken by id, so a prepared scorer must reproduce
+    // `score` bit for bit, not approximately — including zero vectors,
+    // odd (tail-only) dims and the dimension-mismatch error.
+    #[test]
+    fn prepared_query_scores_are_bit_identical_to_score() {
+        let mut seed: u64 = 0x5eed;
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (((seed >> 32) as u32) as f32 / u32::MAX as f32) * 2.0 - 1.0
+        };
+        for metric in [
+            DistanceMetric::L2,
+            DistanceMetric::Cosine,
+            DistanceMetric::Dot,
+        ] {
+            for dim in [1usize, 7, 8, 9, 100, 768] {
+                let query: Vec<f32> = (0..dim).map(|_| next()).collect();
+                let zero = vec![0.0; dim];
+                for prepared_input in [&query, &zero] {
+                    let prepared = metric.prepare(prepared_input);
+                    for _ in 0..16 {
+                        let vector: Vec<f32> = (0..dim).map(|_| next()).collect();
+                        for candidate in [&vector, &zero] {
+                            let expected = metric.score(prepared_input, candidate).unwrap();
+                            let actual = prepared.score(candidate).unwrap();
+                            assert_eq!(
+                                actual.to_bits(),
+                                expected.to_bits(),
+                                "{metric:?} dim={dim}"
+                            );
+                        }
+                    }
+                    let longer = vec![0.0; dim + 1];
+                    assert_eq!(
+                        format!("{:?}", prepared.score(&longer).unwrap_err()),
+                        format!("{:?}", metric.score(prepared_input, &longer).unwrap_err())
+                    );
+                }
+            }
+        }
     }
 
     #[test]

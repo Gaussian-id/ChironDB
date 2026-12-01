@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::*;
-use crate::encryption::atomic_write_persistent_stream;
+use crate::{encryption::atomic_write_persistent_stream_as, fs_util::Durability};
 
 pub(super) fn write_records<'a>(
     path: &Path,
@@ -14,6 +14,7 @@ pub(super) fn write_records<'a>(
     sequence: u64,
     records: impl Iterator<Item = &'a SegmentRecord> + Clone,
     record_count: usize,
+    durability: Durability,
 ) -> Result<AccountedMetadata> {
     write_record_source(
         path,
@@ -21,6 +22,7 @@ pub(super) fn write_records<'a>(
         sequence,
         || Ok(records.clone().map(|record| Ok(Cow::Borrowed(record)))),
         Some(record_count),
+        durability,
     )
 }
 
@@ -28,6 +30,7 @@ pub(super) fn write_stream<I: Iterator<Item = Result<SegmentRecord>>>(
     path: &Path,
     kind: SegmentKind,
     sequence: u64,
+    durability: Durability,
     source: impl Fn() -> Result<I>,
 ) -> Result<AccountedMetadata> {
     write_record_source(
@@ -36,6 +39,7 @@ pub(super) fn write_stream<I: Iterator<Item = Result<SegmentRecord>>>(
         sequence,
         || Ok(source()?.map(|record| record.map(Cow::Owned))),
         None,
+        durability,
     )
 }
 
@@ -45,6 +49,7 @@ fn write_record_source<'a, I: Iterator<Item = Result<Cow<'a, SegmentRecord>>>>(
     sequence: u64,
     source: impl Fn() -> Result<I>,
     record_count: Option<usize>,
+    durability: Durability,
 ) -> Result<AccountedMetadata> {
     if sequence == 0 {
         return Err(invalid("relational segment sequence must be non-zero"));
@@ -193,7 +198,7 @@ fn write_record_source<'a, I: Iterator<Item = Result<Cow<'a, SegmentRecord>>>>(
             expected_count: record_count,
             expected_crc,
         });
-    atomic_write_persistent_stream(path, FileType::Segment, plaintext_len, input)?;
+    atomic_write_persistent_stream_as(path, FileType::Segment, plaintext_len, input, durability)?;
     Ok(AccountedMetadata {
         value: metadata,
         _charge: charge,
@@ -562,7 +567,17 @@ mod tests {
         let mut records = records(2);
         write_segment(&path, SegmentKind::Row, 1, &records).unwrap();
         let original = fs::read(&path).unwrap();
-        assert!(write_records(&path, SegmentKind::Row, 2, records.iter(), 1).is_err());
+        assert!(
+            write_records(
+                &path,
+                SegmentKind::Row,
+                2,
+                records.iter(),
+                1,
+                Durability::Durable
+            )
+            .is_err()
+        );
         assert_eq!(fs::read(&path).unwrap(), original);
         records.reverse();
         assert!(write_segment(&path, SegmentKind::Row, 2, &records).is_err());
@@ -578,7 +593,7 @@ mod tests {
         let records = records(3);
         write_segment(&path, SegmentKind::Row, 1, &records).unwrap();
         let original = fs::read(&path).unwrap();
-        write_stream(&path, SegmentKind::Row, 1, || {
+        write_stream(&path, SegmentKind::Row, 1, Durability::Durable, || {
             Ok(records.iter().cloned().map(Ok))
         })
         .unwrap();
@@ -586,7 +601,7 @@ mod tests {
         for failed_pass in 1..=3 {
             let pass = Cell::new(0);
             assert!(
-                write_stream(&path, SegmentKind::Row, 1, || {
+                write_stream(&path, SegmentKind::Row, 1, Durability::Durable, || {
                     pass.set(pass.get() + 1);
                     let fail = pass.get() == failed_pass;
                     Ok(records
@@ -608,7 +623,7 @@ mod tests {
         }
         let pass = Cell::new(0);
         assert!(
-            write_stream(&path, SegmentKind::Row, 1, || {
+            write_stream(&path, SegmentKind::Row, 1, Durability::Durable, || {
                 pass.set(pass.get() + 1);
                 let changed = pass.get() == 3;
                 Ok(records.iter().cloned().map(move |mut record| {

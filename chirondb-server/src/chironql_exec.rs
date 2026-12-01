@@ -2395,7 +2395,7 @@ fn exec_delete_where(
     let started = Instant::now();
     let deleted = ctx
         .db
-        .delete_by_filter_scoped(&collection, &filter, &ctx.tenant)
+        .delete_by_filter_scoped(&collection, &filter, false, &ctx.tenant)
         .map_err(|error| engine_error(ctx.role, query_id, trace, started, error))?;
     trace.push_ok(
         stage::ENGINE_WRITE,
@@ -3193,6 +3193,7 @@ fn describe_engine_error(role: Role, error: &GaussError) -> (&'static str, Strin
             ("chironql.sql_row_precondition_failed", error.to_string())
         }
         GaussError::InvalidRequest(message) => ("chironql.invalid_request", message.clone()),
+        GaussError::Sql(error) => ("chironql.invalid_request", error.message.clone()),
         GaussError::ResourceExhausted(message) | GaussError::SqlLimitExceeded(message) => {
             ("chironql.resource_exhausted", message.clone())
         }

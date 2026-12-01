@@ -9,7 +9,7 @@ use axum::{
     extract::{Request, State},
     http::{HeaderMap, Method, StatusCode, header::AUTHORIZATION},
     middleware::Next,
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use subtle::ConstantTimeEq;
 use tonic::{Request as GrpcRequest, Status, service::Interceptor};
@@ -207,6 +207,32 @@ impl AuthConfig {
 
     pub fn try_begin_work(&self, principal: &Permission) -> Option<WorkPermit> {
         self.work_limiter.try_acquire(principal.rate_limit_key())
+    }
+
+    /// Await the existing strict principal/global limits with bounded queuing.
+    pub(crate) async fn begin_work(&self, principal: &Permission) -> Option<WorkPermit> {
+        self.work_limiter.acquire(principal.rate_limit_key()).await
+    }
+
+    /// Admission for one HTTP request envelope. It may borrow idle global
+    /// slots beyond the per-principal quota, never the last free one, and a
+    /// waiting principal holding fewer slots receives the next released slot.
+    pub(crate) async fn begin_http_work(&self, principal: &Permission) -> Option<WorkPermit> {
+        self.work_limiter
+            .acquire_borrowing_with_reserve(principal.rate_limit_key())
+            .await
+    }
+
+    pub(crate) async fn begin_search_work(&self, principal: &Permission) -> Option<WorkPermit> {
+        self.work_limiter
+            .acquire_borrowing(principal.rate_limit_key())
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_work_limits(mut self, global: usize, tenant: usize) -> Self {
+        self.work_limiter = WorkLimiter::for_test(global, tenant);
+        self
     }
 
     fn accepted_keys(&self) -> Vec<Arc<str>> {
@@ -496,20 +522,29 @@ pub async fn require_http_auth(
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
     let Some(principal) = auth.permission_for(key) else {
-        denial::record(&db, denial::Transport::Http)
-            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "audit unavailable").into_response())?;
-        return Err((
+        denial::record(&db, denial::Transport::Http).map_err(|_| audit_unavailable_response())?;
+        let mut response = crate::api::coded_error(
             StatusCode::UNAUTHORIZED,
-            [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
             "unauthorized",
-        )
-            .into_response());
+            "security.unauthenticated",
+            false,
+        );
+        response.headers_mut().insert(
+            axum::http::header::WWW_AUTHENTICATE,
+            axum::http::HeaderValue::from_static("Bearer"),
+        );
+        return Err(response);
     };
     // RBAC: check role and collection access when a config is present.
     let path = request.uri().path();
     let method = request.method();
     let Some(operation) = classify_http(method, path) else {
-        return Err((StatusCode::FORBIDDEN, "route has no authorization policy").into_response());
+        return Err(crate::api::coded_error(
+            StatusCode::FORBIDDEN,
+            "route has no authorization policy",
+            "security.forbidden",
+            false,
+        ));
     };
     let graph_route = is_graph_http_path(canonical_http_path(path));
     let mcp_route = canonical_http_path(path) == "/mcp";
@@ -563,7 +598,12 @@ pub async fn require_http_auth(
         } else {
             "forbidden"
         };
-        return Err((StatusCode::FORBIDDEN, body).into_response());
+        return Err(crate::api::coded_error(
+            StatusCode::FORBIDDEN,
+            body,
+            "security.forbidden",
+            false,
+        ));
     }
     // Attach the resolved permission to request extensions so handlers can read it.
     let (mut parts, body) = request.into_parts();
@@ -576,7 +616,7 @@ pub async fn require_http_auth(
         let _work_permit = if mcp_route {
             None
         } else {
-            let Some(permit) = auth.work_limiter.acquire(principal.rate_limit_key()).await else {
+            let Some(permit) = auth.begin_http_work(&principal).await else {
                 metrics::counter!("gaussdb_work_limited_requests_total", "transport" => "http")
                     .increment(1);
                 audit_http(
@@ -590,7 +630,12 @@ pub async fn require_http_auth(
                     request_id.as_deref(),
                     Some("resource_exhausted"),
                 )?;
-                return Err((StatusCode::TOO_MANY_REQUESTS, "server overloaded").into_response());
+                return Err(crate::api::coded_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "server overloaded",
+                    "request.overloaded",
+                    true,
+                ));
             };
             Some(Arc::new(permit))
         };
@@ -631,8 +676,22 @@ pub async fn require_http_auth(
             request_id.as_deref(),
             Some("resource_exhausted"),
         )?;
-        Err((StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded").into_response())
+        Err(crate::api::coded_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded",
+            "request.rate_limited",
+            true,
+        ))
     }
+}
+
+fn audit_unavailable_response() -> Response {
+    crate::api::coded_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "audit unavailable",
+        "audit.unavailable",
+        false,
+    )
 }
 
 #[allow(clippy::result_large_err, clippy::too_many_arguments)]
@@ -658,7 +717,7 @@ fn audit_http(
         request_id,
         error_code,
     )
-    .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "audit unavailable").into_response())
+    .map_err(|_| audit_unavailable_response())
 }
 
 #[derive(Clone, Debug)]
@@ -734,22 +793,38 @@ impl Interceptor for GrpcAuthInterceptor {
                 .map_err(|_| Status::unavailable("audit unavailable"))?;
             return Err(Status::unauthenticated("missing or invalid api key"));
         };
-        self.db
-            .audit_access_event(
-                "authentication",
-                "grpc_authenticate",
-                "success",
-                None,
-                &permission.id,
-                permission.tenant_id.as_deref(),
-                "grpc",
-                request
-                    .metadata()
-                    .get("x-request-id")
-                    .and_then(|value| value.to_str().ok()),
-                None,
-            )
-            .map_err(|_| Status::unavailable("audit unavailable"))?;
+        if let Some(audit) = request.extensions().get::<crate::grpc_audit::SearchAudit>() {
+            audit.authenticate(
+                &self.db,
+                &crate::audit::AuditContext {
+                    principal_id: permission.id.clone(),
+                    tenant_id: permission.tenant_id.clone(),
+                    transport: "grpc".to_string(),
+                    request_id: request
+                        .metadata()
+                        .get("x-request-id")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned),
+                },
+            )?;
+        } else {
+            self.db
+                .audit_access_event(
+                    "authentication",
+                    "grpc_authenticate",
+                    "success",
+                    None,
+                    &permission.id,
+                    permission.tenant_id.as_deref(),
+                    "grpc",
+                    request
+                        .metadata()
+                        .get("x-request-id")
+                        .and_then(|value| value.to_str().ok()),
+                    None,
+                )
+                .map_err(|_| Status::unavailable("audit unavailable"))?;
+        }
         if !self.auth.allows_principal_request(&permission) {
             metrics::counter!("gaussdb_rate_limited_requests_total", "transport" => "grpc")
                 .increment(1);
@@ -771,33 +846,53 @@ impl Interceptor for GrpcAuthInterceptor {
                 .map_err(|_| Status::unavailable("audit unavailable"))?;
             return Err(Status::resource_exhausted("rate limit exceeded"));
         }
-        let Some(work_permit) = self.auth.try_begin_work(&permission) else {
-            metrics::counter!("gaussdb_work_limited_requests_total", "transport" => "grpc")
-                .increment(1);
-            self.db
-                .audit_access_event(
-                    "resource",
-                    "grpc_work_limit",
-                    "denied",
-                    None,
-                    &permission.id,
-                    permission.tenant_id.as_deref(),
-                    "grpc",
-                    request
-                        .metadata()
-                        .get("x-request-id")
-                        .and_then(|value| value.to_str().ok()),
-                    Some("resource_exhausted"),
-                )
-                .map_err(|_| Status::unavailable("audit unavailable"))?;
-            return Err(Status::resource_exhausted("server overloaded"));
+        let work_permit = if let Some(admission) = request
+            .extensions()
+            .get::<crate::grpc_admission::SearchAdmission>()
+        {
+            admission.register(
+                self.auth.clone(),
+                self.db.clone(),
+                permission.clone(),
+                request
+                    .metadata()
+                    .get("x-request-id")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned),
+            )?;
+            None
+        } else {
+            let Some(work_permit) = self.auth.try_begin_work(&permission) else {
+                metrics::counter!("gaussdb_work_limited_requests_total", "transport" => "grpc")
+                    .increment(1);
+                self.db
+                    .audit_access_event(
+                        "resource",
+                        "grpc_work_limit",
+                        "denied",
+                        None,
+                        &permission.id,
+                        permission.tenant_id.as_deref(),
+                        "grpc",
+                        request
+                            .metadata()
+                            .get("x-request-id")
+                            .and_then(|value| value.to_str().ok()),
+                        Some("resource_exhausted"),
+                    )
+                    .map_err(|_| Status::unavailable("audit unavailable"))?;
+                return Err(Status::resource_exhausted("server overloaded"));
+            };
+            Some(Arc::new(work_permit))
         };
         // The resolved principal travels with the request so a handler can
         // build a tenant scope from it. Without this the gRPC path would have
         // no identity to scope by and would be unable to serve a
         // tenant-enforcing deployment at all.
         request.extensions_mut().insert(permission);
-        request.extensions_mut().insert(Arc::new(work_permit));
+        if let Some(work_permit) = work_permit {
+            request.extensions_mut().insert(work_permit);
+        }
         Ok(request)
     }
 }
@@ -1056,6 +1151,48 @@ mod tests {
         assert!(!held.is_empty());
         assert!(auth.try_begin_work(&second).is_none());
         assert!(auth.try_begin_work(&other).is_some());
+    }
+
+    #[tokio::test]
+    async fn http_request_path_uses_idle_global_capacity_for_a_single_principal() {
+        use std::time::Duration;
+        // One principal, global 4, per-principal quota 1, nobody else present.
+        let auth = AuthConfig::disabled().with_work_limits(4, 1);
+        let principal = Permission::unrestricted_for("solo".to_string());
+        let first = auth.begin_http_work(&principal).await.unwrap();
+        // A zero timeout polls the acquire exactly once: admitted now or not.
+        let second = tokio::time::timeout(Duration::ZERO, auth.begin_http_work(&principal))
+            .await
+            .ok()
+            .flatten();
+        assert!(
+            second.is_some(),
+            "second concurrent HTTP request must use idle global capacity"
+        );
+        drop((first, second));
+    }
+
+    #[tokio::test]
+    async fn http_borrowing_leaves_headroom_for_another_tenants_strict_request() {
+        use std::time::Duration;
+        let auth = AuthConfig::disabled().with_work_limits(4, 1);
+        let a = Permission::unrestricted_for("a".to_string());
+        let b = Permission::unrestricted_for("b".to_string());
+        let mut held = Vec::new();
+        while let Ok(Some(permit)) =
+            tokio::time::timeout(Duration::ZERO, auth.begin_http_work(&a)).await
+        {
+            held.push(permit);
+        }
+        assert_eq!(
+            held.len(),
+            3,
+            "HTTP borrowing must never take the last slot"
+        );
+        assert!(
+            auth.try_begin_work(&b).is_some(),
+            "another tenant's strict request must be admitted immediately"
+        );
     }
 
     fn rbac_config_with_two_keys() -> RbacConfig {

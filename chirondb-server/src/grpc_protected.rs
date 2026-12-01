@@ -39,7 +39,7 @@ where
     S: Service<http::Request<B>, Response = http::Response<R>> + Send,
     R: Body<Data = Bytes, Error = Status> + Send + 'static,
     S::Future: Send + 'static,
-    S::Error: 'static,
+    S::Error: Send + 'static,
 {
     type Response = http::Response<tonic::body::Body>;
     type Error = S::Error;
@@ -49,6 +49,15 @@ where
     }
     fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
         let protected = self.protected;
+        let search = !protected && request.uri().path() == "/chirondb.v1.ChironDb/Search";
+        let audit = search.then(crate::grpc_audit::SearchAudit::default);
+        let admission = search.then(crate::grpc_admission::SearchAdmission::default);
+        if let Some(audit) = &audit {
+            request.extensions_mut().insert(audit.clone());
+        }
+        if let Some(admission) = &admission {
+            request.extensions_mut().insert(admission.clone());
+        }
         // Server-side marker derived from tonic's canonical route. GrpcMethod
         // is a client extension and is not transmitted over the network.
         if protected
@@ -68,8 +77,48 @@ where
             request.extensions_mut().insert(ProtectedQuery);
         }
         let future = self.inner.call(request);
+        let started = std::time::Instant::now();
         Box::pin(async move {
-            let mut response = future.await?.map(tonic::body::Body::new);
+            let work = if let Some(admission) = admission {
+                let acquired = admission.acquire().await;
+                observe_search_stage("admission_wait", started);
+                match acquired {
+                    Ok(work) => work,
+                    Err(mut error) => {
+                        if let Some(audit) = audit
+                            && let Err(audit_error) = audit.finish_off_runtime().await
+                        {
+                            error = audit_error;
+                        }
+                        return Ok(error.into_http());
+                    }
+                }
+            } else {
+                None
+            };
+            let handler = std::time::Instant::now();
+            let result = future.await;
+            if let Some(audit) = audit {
+                observe_search_stage("handler", handler);
+                let waited = std::time::Instant::now();
+                let finished = audit.finish_off_runtime().await;
+                observe_search_stage("audit_wait", waited);
+                observe_search_stage("total", started);
+                if let Err(error) = finished {
+                    return Ok(error.into_http());
+                }
+            }
+            let mut response = result?.map(tonic::body::Body::new);
+            if let Some(work) = work {
+                let (parts, body) = response.into_parts();
+                response = http::Response::from_parts(
+                    parts,
+                    tonic::body::Body::new(WorkBody {
+                        body,
+                        work: Some(work),
+                    }),
+                );
+            }
             let guard = if !protected {
                 // Receiving owners also follow legacy native SQL frames.
                 if response
@@ -115,6 +164,33 @@ where
                 }),
             ))
         })
+    }
+}
+
+struct WorkBody {
+    body: tonic::body::Body,
+    work: Option<Arc<crate::auth::WorkPermit>>,
+}
+
+impl Body for WorkBody {
+    type Data = Bytes;
+    type Error = Status;
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.body).poll_frame(cx);
+        if matches!(result, Poll::Ready(None) | Poll::Ready(Some(Err(_)))) {
+            this.work.take();
+        }
+        result
+    }
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
     }
 }
 
@@ -203,6 +279,15 @@ pub(crate) fn error_status(error: chirondb_types::chironql::ChironQlError) -> St
     };
     let details = serde_json::to_vec(&error).unwrap_or_default();
     Status::with_details(code, error.error, Bytes::from(details))
+}
+
+/// P0 time breakdown for the legacy gRPC Search route (`stage` label):
+/// `admission_wait`, `handler` (auth, authorization, engine, encode),
+/// `engine` (recorded in `grpc.rs`), `audit_wait` and `total`. Response
+/// body streaming after `total` is not included.
+pub(crate) fn observe_search_stage(stage: &'static str, started: std::time::Instant) {
+    metrics::histogram!("chirondb_grpc_search_stage_seconds", "stage" => stage)
+        .record(started.elapsed().as_secs_f64());
 }
 
 #[cfg(test)]

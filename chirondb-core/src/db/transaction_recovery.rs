@@ -93,6 +93,7 @@ pub(super) fn recover_transaction_storage_projections_after(
         )
     })?;
 
+    let applied = AppliedIndex::default();
     journal.for_each_recovery_after(
         frontier,
         |decision| {
@@ -138,6 +139,7 @@ pub(super) fn recover_transaction_storage_projections_after(
                 if !transaction.storage_projected {
                     recover_transaction_entry_projection(
                         journal,
+                        &applied,
                         crate::transaction_journal::StorageTarget::Relational,
                         &root.join("relational/wal"),
                         transaction.prepare.transaction_id,
@@ -163,6 +165,7 @@ pub(super) fn recover_transaction_storage_projections_after(
                             });
                         recover_transaction_entry_projection(
                             journal,
+                            &applied,
                             crate::transaction_journal::StorageTarget::Collection(
                                 &projection.collection,
                             ),
@@ -194,39 +197,27 @@ pub(super) fn recover_transaction_storage_projections_after(
                 });
             }
             let transaction_id = transaction.prepare.transaction_id;
-            let mut already_projected = transaction.storage_projected;
-            if !already_projected {
-                Wal::recover_from(&target_dir, 0, |record| {
-                    if let WalEntry::TransactionApply {
-                        transaction_id: existing,
-                        entry,
-                    } = &record.entry
-                        && *existing == transaction_id
-                    {
-                        let target = match &transaction.prepare.target {
-                            TransactionTarget::Catalog => {
-                                crate::transaction_journal::StorageTarget::Catalog
-                            }
-                            TransactionTarget::Collection { name } => {
-                                crate::transaction_journal::StorageTarget::Collection(name)
-                            }
-                            TransactionTarget::Relational => {
-                                crate::transaction_journal::StorageTarget::Relational
-                            }
-                            TransactionTarget::MultiModel { .. } => unreachable!("handled above"),
-                        };
-                        journal.validate_storage_projection(transaction_id, target, entry)?;
-                        already_projected = true;
+            if !transaction.storage_projected {
+                let target = match &transaction.prepare.target {
+                    TransactionTarget::Catalog => {
+                        crate::transaction_journal::StorageTarget::Catalog
                     }
-                    Ok(())
-                })?;
-            }
-            if !already_projected {
-                let mut wal = Wal::open(&target_dir)?;
-                wal.append(&WalEntry::TransactionApply {
+                    TransactionTarget::Collection { name } => {
+                        crate::transaction_journal::StorageTarget::Collection(name)
+                    }
+                    TransactionTarget::Relational => {
+                        crate::transaction_journal::StorageTarget::Relational
+                    }
+                    TransactionTarget::MultiModel { .. } => unreachable!("handled above"),
+                };
+                project_missing(
+                    journal,
+                    &applied,
+                    target,
+                    &target_dir,
                     transaction_id,
-                    entry: transaction.prepare.mutation.clone(),
-                })?;
+                    || transaction.prepare.mutation.as_ref().clone(),
+                )?;
             }
             if !transaction.storage_projected
                 && matches!(transaction.prepare.target, TransactionTarget::Catalog)
@@ -262,6 +253,7 @@ pub(super) fn recover_transaction_storage_projections_after(
 
 fn recover_transaction_entry_projection(
     journal: &TransactionJournal,
+    applied: &AppliedIndex,
     target: crate::transaction_journal::StorageTarget<'_>,
     target_dir: &Path,
     transaction_id: TransactionId,
@@ -273,26 +265,60 @@ fn recover_transaction_entry_projection(
             message: format!("committed transaction {transaction_id} targets missing storage"),
         });
     }
-    let mut already_projected = false;
-    Wal::recover_from(target_dir, 0, |record| {
-        if let WalEntry::TransactionApply {
-            transaction_id: existing,
-            entry,
-        } = &record.entry
-            && *existing == transaction_id
-        {
-            journal.validate_storage_projection(transaction_id, target, entry)?;
-            already_projected = true;
-        }
-        Ok(())
-    })?;
-    if !already_projected {
-        let mut wal = Wal::open(target_dir)?;
-        wal.append(&WalEntry::TransactionApply {
-            transaction_id,
-            entry: Box::new(entry),
+    project_missing(journal, applied, target, target_dir, transaction_id, || {
+        entry
+    })
+}
+
+/// The LSN of every `TransactionApply` in a storage WAL, read once per WAL.
+/// Deferred projection markers can leave many committed transactions
+/// unmarked after a crash; scanning the WAL once per transaction would make
+/// restart quadratic.
+#[derive(Default)]
+pub(super) struct AppliedIndex(std::cell::RefCell<HashMap<PathBuf, HashMap<TransactionId, u64>>>);
+
+/// Validate a projection already in `target_dir`, or append the missing one.
+fn project_missing(
+    journal: &TransactionJournal,
+    applied: &AppliedIndex,
+    target: crate::transaction_journal::StorageTarget<'_>,
+    target_dir: &Path,
+    transaction_id: TransactionId,
+    entry: impl FnOnce() -> WalEntry,
+) -> Result<()> {
+    let mut index = applied.0.borrow_mut();
+    if !index.contains_key(target_dir) {
+        let mut lsns = HashMap::new();
+        Wal::recover_from(target_dir, 0, |record| {
+            if let WalEntry::TransactionApply {
+                transaction_id: existing,
+                ..
+            } = &record.entry
+            {
+                lsns.insert(*existing, record.lsn);
+            }
+            Ok(())
         })?;
+        index.insert(target_dir.to_path_buf(), lsns);
     }
+    let lsns = index.get_mut(target_dir).expect("indexed target WAL");
+    if let Some(lsn) = lsns.get(&transaction_id) {
+        let record = Wal::read_at(target_dir, *lsn)?;
+        let WalEntry::TransactionApply { entry, .. } = &record.entry else {
+            return Err(GaussError::WalCorruption {
+                path: target_dir.display().to_string(),
+                message: "indexed transaction projection moved".into(),
+            });
+        };
+        return journal.validate_storage_projection(transaction_id, target, entry.as_ref());
+    }
+    let mut wal = Wal::open(target_dir)?;
+    let end = wal.len()?;
+    wal.append(&WalEntry::TransactionApply {
+        transaction_id,
+        entry: Box::new(entry()),
+    })?;
+    lsns.insert(transaction_id, end);
     Ok(())
 }
 

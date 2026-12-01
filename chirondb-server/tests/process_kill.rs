@@ -730,6 +730,7 @@ fn test_collection() -> CollectionConfig {
         // otherwise the background sealer can make compaction a no-op before
         // the child reaches the requested durability boundary.
         streamer_max_bytes: usize::MAX,
+        text_analyzer: Default::default(),
     }
 }
 

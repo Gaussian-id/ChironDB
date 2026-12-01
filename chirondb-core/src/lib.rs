@@ -22,6 +22,8 @@ pub use tenant::{TenantCapability, TenantEnforcement, TenantScope};
 
 // Engine modules (moved from old src/)
 pub mod audit;
+#[cfg(any(test, feature = "benchmark-internals"))]
+pub(crate) mod benchmark_build_receipt;
 mod bm25;
 pub(crate) mod build_progress;
 pub mod checkpoint;
@@ -35,6 +37,7 @@ pub mod failpoint;
 pub mod fs_util;
 pub(crate) mod graph_admission;
 pub mod security;
+mod text_analyzer;
 // G1 freezes and validates these formats before the complete graph segment
 // group becomes publication-authoritative in the later marker/manifest slice.
 #[cfg_attr(not(test), allow(dead_code))]

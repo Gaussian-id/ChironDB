@@ -196,6 +196,13 @@ pub async fn serve_listener_with_policy_until(
             }
         };
         let (stream, peer) = accepted?;
+        // Protocol messages are small and latency-sensitive. Do not let a
+        // partial response wait for the peer's delayed ACK before sending
+        // its remaining frames, including before a TLS handshake.
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::warn!(%error, %peer, "wire TCP option setup failed");
+            continue;
+        }
         let connection = if let Some(authority) = db.identity_authority() {
             let Ok(permit) = authority.wire_connection_pool().try_acquire_owned() else {
                 continue;
@@ -463,6 +470,13 @@ async fn serve_tls_listener_with_acceptor_until(
             }
         };
         let (stream, peer) = accepted?;
+        // Protocol messages are small and latency-sensitive. Do not let a
+        // partial response wait for the peer's delayed ACK before sending
+        // its remaining frames, including before a TLS handshake.
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::warn!(%error, %peer, "wire TCP option setup failed");
+            continue;
+        }
         let (connection, control_only) = if let Some(authority) = db.identity_authority() {
             match authority.wire_connection_pool().try_acquire_owned() {
                 Ok(permit) => (Some(permit), false),
@@ -651,6 +665,9 @@ where
     let (response_sender, response_receiver) = mpsc::channel(128);
     let writer_task = tokio::spawn(write_responses(writer, response_receiver));
     let mut read_tasks = JoinSet::new();
+    // Raised when this connection ends for any reason, so SQL and text search
+    // still running for a client that went away stop instead of finishing.
+    let connection = crate::request_cancel::CancelOnDrop::new();
 
     loop {
         let (frame, frame_permit) = if let Some(authority) = db.identity_authority() {
@@ -721,6 +738,7 @@ where
             let auth = auth.clone();
             let storage_policy = storage_policy.clone();
             let response_sender = response_sender.clone();
+            let cancelled = connection.flag();
             read_tasks.spawn(async move {
                 // Phase 2A: read-only ops (Search/HybridSearch/MultiSearch/
                 // Recommend/Count/Scroll/GetPoints/Health/ListCollections).
@@ -730,7 +748,8 @@ where
                 // spawn_blocking overhead is acceptable for correct
                 // out-of-order response delivery.
                 let response =
-                    dispatch_request_blocking(db, auth, storage_policy, request, work).await?;
+                    dispatch_request_blocking(db, auth, storage_policy, request, work, cancelled)
+                        .await?;
                 send_wire_response(&response_sender, response).await
             });
             continue;
@@ -743,6 +762,7 @@ where
             storage_policy.clone(),
             request,
             work,
+            connection.flag(),
         )
         .await?;
         send_wire_response(&response_sender, response).await?;
@@ -848,12 +868,13 @@ async fn dispatch_request_blocking(
     storage_policy: StoragePolicy,
     request: pb::WireRequest,
     work: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<Outbound> {
     tokio::task::spawn_blocking(move || {
         if db.identity_authority().is_some() {
             dispatch_protected_request(&db, request, work)
         } else {
-            dispatch_request(&db, &auth, &storage_policy, request)
+            dispatch_request_cancellable(&db, &auth, &storage_policy, request, cancelled)
         }
     })
     .await
@@ -1142,14 +1163,38 @@ fn dispatch_protected_request(
     }
 }
 
+#[cfg(test)]
 fn dispatch_request(
     db: &Db,
     auth: &AuthConfig,
     storage_policy: &StoragePolicy,
     request: pb::WireRequest,
 ) -> Outbound {
+    dispatch_request_cancellable(
+        db,
+        auth,
+        storage_policy,
+        request,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+}
+
+fn dispatch_request_cancellable(
+    db: &Db,
+    auth: &AuthConfig,
+    storage_policy: &StoragePolicy,
+    request: pb::WireRequest,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+) -> Outbound {
     let mut output_admission = None;
-    let response = dispatch_request_inner(db, auth, storage_policy, request, &mut output_admission);
+    let response = dispatch_request_inner(
+        db,
+        auth,
+        storage_policy,
+        request,
+        &mut output_admission,
+        cancelled,
+    );
     Outbound {
         response,
         _output_admission: output_admission,
@@ -1164,6 +1209,7 @@ fn dispatch_request_inner(
     storage_policy: &StoragePolicy,
     request: pb::WireRequest,
     output_admission: &mut Option<crate::response_output::SharedAdmission>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
 ) -> pb::WireResponse {
     let request_id = request.request_id;
     let api_key = optional_api_key(&request.api_key);
@@ -1308,6 +1354,7 @@ fn dispatch_request_inner(
         storage_policy,
         request.operation,
         output_admission,
+        cancelled,
     );
     if (action == Action::Read || is_chironql)
         && db
@@ -1451,6 +1498,7 @@ fn dispatch_operation(
     storage_policy: &StoragePolicy,
     operation: Option<wire_request::Operation>,
     output_admission: &mut Option<crate::response_output::SharedAdmission>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<wire_response::Payload, Status> {
     let operation = operation.ok_or_else(|| Status::invalid_argument("operation is required"))?;
     match operation {
@@ -1559,10 +1607,11 @@ fn dispatch_operation(
         }
         wire_request::Operation::TextHybridSearch(request) => {
             let scope = principal.tenant_scope(principal.id.clone());
-            db.text_hybrid_search_scoped(
+            db.text_hybrid_search_request_cancellable_scoped(
                 &request.collection,
                 grpc::text_hybrid_from_proto(&request)?,
                 &scope,
+                &cancelled,
             )
             .and_then(grpc::search_response_to_proto)
             .map(wire_response::Payload::Search)
@@ -1813,9 +1862,8 @@ fn dispatch_operation(
         }
         wire_request::Operation::DeleteByFilter(request) => {
             let scope = principal.tenant_scope(principal.id.clone());
-            let filter: crate::Filter = serde_json::from_str(&request.filter_json)
-                .map_err(|e| Status::invalid_argument(format!("invalid filter_json: {e}")))?;
-            db.delete_by_filter_scoped(&request.collection, &filter, &scope)
+            let filter = grpc::delete_filter_from_json(&request.filter_json)?;
+            db.delete_by_filter_scoped(&request.collection, &filter, request.match_all, &scope)
                 .map(|deleted| {
                     wire_response::Payload::DeleteByFilter(pb::DeleteByFilterResponse {
                         deleted: deleted as u64,
@@ -1938,7 +1986,7 @@ fn dispatch_operation(
                 request_id: request.retry_id.clone(),
             };
             let response = db
-                .execute_sql_with_audit_owned(request, &audit_context)
+                .execute_sql_with_audit_cancellable_owned(request, &audit_context, cancelled)
                 .map_err(grpc::status_from_error)?;
             let (response_json, admission) = crate::response_output::wire_json(&response)?;
             *output_admission = Some(admission);
@@ -1977,8 +2025,13 @@ fn dispatch_operation(
                         Status::invalid_argument(format!("invalid SQL request: {error}"))
                     })?;
                     crate::response_output::wire_json(
-                        &db.execute_sql_transaction_owned(handle, sql_request, &audit_context)
-                            .map_err(grpc::status_from_error)?,
+                        &db.execute_sql_transaction_cancellable_owned(
+                            handle,
+                            sql_request,
+                            &audit_context,
+                            Arc::clone(&cancelled),
+                        )
+                        .map_err(grpc::status_from_error)?,
                     )
                 }
                 "commit" => {
@@ -2107,7 +2160,8 @@ async fn client_tls_config(
 fn error_response(request_id: u64, status: Status) -> pb::WireResponse {
     let error_details_json = (!status.details().is_empty())
         .then(|| String::from_utf8(status.details().to_vec()).ok())
-        .flatten();
+        .flatten()
+        .or_else(|| engine_error_details(&status));
     pb::WireResponse {
         request_id,
         error_code: code_name(status.code()).to_string(),
@@ -2115,6 +2169,38 @@ fn error_response(request_id: u64, status: Status) -> pb::WireResponse {
         error_details_json,
         payload: None,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn error_response_for_test(request_id: u64, status: Status) -> pb::WireResponse {
+    error_response(request_id, status)
+}
+
+/// An engine error has no envelope in the status details; its classification
+/// travels in gRPC metadata ([`crate::grpc::status_from_error`]). ChironWire
+/// has no metadata, so the same fields go into the existing optional
+/// `error_details_json`. `error_code` keeps the gRPC code name clients match.
+fn engine_error_details(status: &Status) -> Option<String> {
+    use crate::grpc::{
+        ERROR_CODE_METADATA, ERROR_CONSTRAINT_METADATA, ERROR_RETRYABLE_METADATA,
+        ERROR_SQLSTATE_METADATA,
+    };
+    let metadata = status.metadata();
+    let text = |key: &str| metadata.get(key).and_then(|value| value.to_str().ok());
+    let mut details = serde_json::json!({
+        "error": status.message(),
+        "code": text(ERROR_CODE_METADATA)?,
+        "retryable": text(ERROR_RETRYABLE_METADATA) == Some("true"),
+    });
+    for (field, key) in [
+        ("sqlstate", ERROR_SQLSTATE_METADATA),
+        ("constraint", ERROR_CONSTRAINT_METADATA),
+    ] {
+        if let Some(value) = text(key) {
+            details[field] = value.into();
+        }
+    }
+    Some(details.to_string())
 }
 
 fn status_detail_code(status: &Status) -> Option<String> {

@@ -15,7 +15,7 @@
 //! ```
 mod codec;
 mod segment;
-pub use segment::{Segment, encode_segment};
+pub use segment::{Segment, SegmentIndex, encode_segment};
 use std::io::{Error, ErrorKind, Result};
 
 const BLOCK_POINTS: usize = 1000;

@@ -504,6 +504,7 @@ fn build_or_open_shards(
                 max_sparse_weight: None,
                 index_kind: Some("lsvec".to_string()),
                 streamer_max_bytes: 1024 * 1024 * 1024,
+                text_analyzer: Default::default(),
             })?;
             let partition = (shard_index..dataset.train_count)
                 .step_by(max_shards)

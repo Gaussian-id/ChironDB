@@ -387,6 +387,206 @@ fn native_constraint_probes_require_query_authority_even_for_hidden_keys() {
 }
 
 #[test]
+fn primary_key_range_walk_hides_rows_the_identity_cannot_read() {
+    let (_root, _authority, identity, mut state) = fixture();
+    run(
+        &mut state,
+        &identity,
+        "CREATE TABLE docs(id BIGINT PRIMARY KEY, secret TEXT)",
+    )
+    .unwrap();
+    let values = (1..=20)
+        .map(|id| format!("({id},'s{id}')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    run(
+        &mut state,
+        &identity,
+        &format!("INSERT INTO docs VALUES {values}"),
+    )
+    .unwrap();
+    // Hand every even row id to another owner, with no grant to alice.
+    let table = Arc::make_mut(state.tables.get_mut("docs").unwrap().unwrap());
+    for row_id in (2..=20).step_by(2) {
+        let mut versions = table
+            .rows
+            .get(&row_id)
+            .unwrap()
+            .unwrap()
+            .into_owned()
+            .unwrap();
+        let mut record = (**versions.last().unwrap().security.as_ref().unwrap()).clone();
+        record.labels.owner = "other-owner".into();
+        versions.last_mut().unwrap().security = Some(Metadata::adopt(record).unwrap());
+        table.rows.insert(row_id, versions).unwrap();
+    }
+    let ids = |state: &mut RelationalState, sql: &str| {
+        let result = run(state, &identity, sql).unwrap();
+        let SqlResult::Rows { rows, .. } = &result[0] else {
+            panic!("{sql}: expected rows")
+        };
+        let mut ids = rows
+            .iter()
+            .map(|row| match row[0] {
+                RelationalValue::Integer(id) => id,
+                ref other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids
+    };
+    let scans = || crate::relational::rows::VISIBLE_ROW_SCANS.with(|scans| scans.get());
+    let reset = || crate::relational::rows::VISIBLE_ROW_SCANS.with(|scans| scans.set(0));
+    // Reference: the full visible scan exposes exactly the rows alice owns.
+    // Its count includes the field-authority preflight's own domain scan.
+    reset();
+    let readable = ids(&mut state, "SELECT id FROM docs");
+    let full_scan = scans();
+    assert_eq!(readable.len(), 10, "{readable:?}");
+    for (sql, low, high, take) in [
+        (
+            "SELECT id FROM docs WHERE id >= 3 AND id <= 12 ORDER BY id",
+            3,
+            12,
+            usize::MAX,
+        ),
+        (
+            "SELECT id FROM docs WHERE id > 2 AND id < 12 ORDER BY id",
+            3,
+            11,
+            usize::MAX,
+        ),
+        (
+            "SELECT id FROM docs WHERE id BETWEEN 4 AND 16 ORDER BY id LIMIT 3",
+            4,
+            16,
+            3,
+        ),
+        (
+            "SELECT id FROM docs WHERE id >= 1 AND id < 21",
+            1,
+            20,
+            usize::MAX,
+        ),
+    ] {
+        reset();
+        let actual = ids(&mut state, sql);
+        // Only the preflight scans; the query itself walks the key.
+        assert_eq!(scans(), full_scan - 1, "{sql} must take the key walk");
+        let expected = readable
+            .iter()
+            .copied()
+            .filter(|id| (low..=high).contains(id))
+            .take(take)
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected, "{sql}");
+        assert!(actual.iter().all(|id| readable.contains(id)), "{sql}");
+    }
+}
+
+#[test]
+fn indexed_equality_page_skips_hidden_candidates_without_counting_them() {
+    let (_root, _authority, identity, mut state) = fixture();
+    run(
+        &mut state,
+        &identity,
+        "CREATE TABLE docs(id BIGINT PRIMARY KEY, bucket BIGINT NOT NULL, secret TEXT)",
+    )
+    .unwrap();
+    let values = (1..=60)
+        .map(|id| format!("({id},{},'s{id}')", id % 3))
+        .collect::<Vec<_>>()
+        .join(",");
+    run(
+        &mut state,
+        &identity,
+        &format!("INSERT INTO docs VALUES {values}"),
+    )
+    .unwrap();
+    run(
+        &mut state,
+        &identity,
+        "CREATE INDEX docs_bucket ON docs (bucket)",
+    )
+    .unwrap();
+    // Hand every even row id to another owner, with no grant to alice.
+    let table = Arc::make_mut(state.tables.get_mut("docs").unwrap().unwrap());
+    for row_id in (2..=60).step_by(2) {
+        let mut versions = table
+            .rows
+            .get(&row_id)
+            .unwrap()
+            .unwrap()
+            .into_owned()
+            .unwrap();
+        let mut record = (**versions.last().unwrap().security.as_ref().unwrap()).clone();
+        record.labels.owner = "other-owner".into();
+        versions.last_mut().unwrap().security = Some(Metadata::adopt(record).unwrap());
+        table.rows.insert(row_id, versions).unwrap();
+    }
+    let ids = |state: &mut RelationalState, sql: &str| {
+        let result = run(state, &identity, sql).unwrap();
+        let SqlResult::Rows { rows, .. } = &result[0] else {
+            panic!("{sql}: expected rows")
+        };
+        rows.iter()
+            .map(|row| match row[0] {
+                RelationalValue::Integer(id) => id,
+                ref other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut readable = ids(&mut state, "SELECT id FROM docs");
+    readable.sort_unstable();
+    assert_eq!(readable.len(), 30, "{readable:?}");
+    for (sql, bucket, offset, take) in [
+        (
+            "SELECT id FROM docs WHERE bucket = 1 ORDER BY id LIMIT 3",
+            1,
+            0,
+            3,
+        ),
+        (
+            "SELECT id FROM docs WHERE bucket = 2 ORDER BY id LIMIT 4 OFFSET 2",
+            2,
+            2,
+            4,
+        ),
+        (
+            "SELECT id FROM docs WHERE bucket = 0 AND id > 10 ORDER BY id LIMIT 5",
+            0,
+            0,
+            5,
+        ),
+        (
+            "SELECT id FROM docs WHERE bucket = 1 ORDER BY id LIMIT 100",
+            1,
+            0,
+            100,
+        ),
+    ] {
+        let expected = readable
+            .iter()
+            .copied()
+            .filter(|id| id % 3 == bucket && (!sql.contains("id > 10") || *id > 10))
+            .skip(offset)
+            .take(take)
+            .collect::<Vec<_>>();
+        crate::relational::rows::ROW_RESOLUTIONS.with(|count| count.set(0));
+        let actual = ids(&mut state, sql);
+        let resolutions = crate::relational::rows::ROW_RESOLUTIONS.with(|count| count.get());
+        assert_eq!(actual, expected, "{sql}");
+        assert!(actual.iter().all(|id| readable.contains(id)), "{sql}");
+        if take < 100 {
+            // Hidden members are resolved and skipped, so the page needs more
+            // than LIMIT resolutions, yet stops well short of every member.
+            assert!(resolutions > offset + take, "{sql}: {resolutions}");
+            assert!(resolutions < 20, "{sql}: {resolutions} resolutions");
+        }
+    }
+}
+
+#[test]
 fn native_check_constraints_require_query_authority_before_value_validation() {
     let (_root, _authority, identity, mut state) = fixture();
     run(
@@ -427,7 +627,7 @@ fn native_check_constraints_require_query_authority_before_value_validation() {
     let before = state.sequence;
     assert!(matches!(
         run(&mut state, &identity, "UPDATE docs SET guess='different' WHERE id=1"),
-        Err(GaussError::InvalidRequest(message)) if message.contains("check constraint")
+        Err(GaussError::Sql(error)) if error.kind == crate::error::SqlErrorKind::CheckViolation
     ));
     assert_eq!(state.sequence, before);
 }
@@ -481,7 +681,7 @@ fn native_cascade_check_constraints_require_query_authority() {
             );
         } else {
             assert!(
-                matches!(result, Err(GaussError::InvalidRequest(message)) if message.contains("check constraint"))
+                matches!(result, Err(GaussError::Sql(error)) if error.kind == crate::error::SqlErrorKind::CheckViolation)
             );
             assert_eq!(
                 candidate.sequence, before,
@@ -1341,4 +1541,54 @@ fn native_sql_rows_and_schema_are_bound_to_the_caller_tenant() {
         )),
         vec![vec![RelationalValue::Integer(1)]]
     );
+}
+
+#[test]
+fn update_assignment_reading_a_column_requires_read_on_that_column() {
+    let (_root, _authority, identity, mut state) = fixture();
+    run(
+        &mut state,
+        &identity,
+        "CREATE TABLE docs(id BIGINT PRIMARY KEY, secret TEXT, copy TEXT)",
+    )
+    .unwrap();
+    run(
+        &mut state,
+        &identity,
+        "INSERT INTO docs VALUES(1,'hidden','')",
+    )
+    .unwrap();
+    run(
+        &mut state,
+        &identity,
+        "UPDATE docs SET copy = secret || '' WHERE id=1",
+    )
+    .unwrap();
+    restrict(&mut state, &[PropertyAction::Query, PropertyAction::Write]);
+    denied(
+        &mut state,
+        &identity,
+        "UPDATE docs SET copy = secret WHERE id=1",
+    );
+    denied(
+        &mut state,
+        &identity,
+        "UPDATE docs SET copy = secret || 'x' WHERE id=1",
+    );
+    for sql in [
+        "UPDATE docs SET copy = lower(secret) WHERE id=1",
+        "UPDATE docs SET copy = CASE WHEN secret IS NULL THEN 'a' ELSE 'b' END WHERE id=1",
+        "UPDATE docs SET copy = substring(secret FROM 1 FOR 1) WHERE id=1",
+        "SELECT CASE WHEN secret = 'hidden' THEN 1 ELSE 0 END FROM docs",
+        "SELECT upper(secret) FROM docs",
+    ] {
+        denied(&mut state, &identity, sql);
+    }
+    // A blind write that reads nothing stays allowed.
+    run(
+        &mut state,
+        &identity,
+        "UPDATE docs SET copy = 'blind' WHERE id=1",
+    )
+    .unwrap();
 }

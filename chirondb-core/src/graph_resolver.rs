@@ -54,7 +54,16 @@ impl PointIncarnationResolver {
     }
 
     pub(crate) fn live_nid(&self, point_id: &str) -> Option<Nid> {
+        #[cfg(test)]
+        LIVE_NID_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
         self.live_by_point.get(point_id).copied()
+    }
+
+    /// Uncounted membership probe for the debug/test reference scan, so the
+    /// lookup counter measures only production `live_nid` work.
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn has_live_point(&self, point_id: &str) -> bool {
+        self.live_by_point.contains_key(point_id)
     }
 
     pub(crate) fn live_point_id(&self, nid: Nid) -> Option<&str> {
@@ -107,6 +116,17 @@ impl PointIncarnationResolver {
         self.retired.insert(nid);
         Some(nid)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LIVE_NID_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test-only count of `live_nid` calls made by the current thread.
+#[cfg(test)]
+pub(crate) fn live_nid_lookups() -> u64 {
+    LIVE_NID_LOOKUPS.with(std::cell::Cell::get)
 }
 
 fn invalid(message: &str) -> GaussError {

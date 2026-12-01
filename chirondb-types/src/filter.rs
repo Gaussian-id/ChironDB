@@ -92,6 +92,29 @@ impl Filter {
         Ok(())
     }
 
+    /// True when the filter places no condition on the payload, so `matches`
+    /// accepts every point: `null`, any non-object value, or `{}`. Every
+    /// top-level condition requires its field to be present, so a non-empty
+    /// object is never match-all.
+    pub fn is_match_all(&self) -> bool {
+        self.0.as_object().is_none_or(serde_json::Map::is_empty)
+    }
+
+    /// The delete-by-filter selection rule shared by every protocol: a
+    /// match-all filter deletes only with the explicit `match_all` opt-in, and
+    /// the opt-in never combines with a real filter.
+    pub fn validate_delete_selection(&self, match_all: bool) -> Result<(), String> {
+        match (self.is_match_all(), match_all) {
+            (true, false) => Err(
+                "delete-by-filter refuses a filter that matches every point (empty, null or non-object); set match_all=true to delete all points".to_string(),
+            ),
+            (false, true) => Err(
+                "delete-by-filter with match_all=true and a non-empty filter is ambiguous; omit the filter or set match_all=false".to_string(),
+            ),
+            _ => Ok(()),
+        }
+    }
+
     pub fn matches(&self, payload: &Value) -> bool {
         let Some(conditions) = self.0.as_object() else {
             return true;
@@ -447,6 +470,22 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{Filter, IndexedFilterPredicate};
+
+    #[test]
+    fn delete_selection_requires_explicit_opt_in_to_match_all() {
+        for filter in [json!({}), Value::Null, json!([]), json!("x"), json!(1)] {
+            let filter = Filter(filter);
+            assert!(filter.is_match_all());
+            let error = filter.validate_delete_selection(false).unwrap_err();
+            assert!(error.contains("match_all"), "{error}");
+            assert!(filter.validate_delete_selection(true).is_ok());
+        }
+        let selective = Filter(json!({"kb": "a"}));
+        assert!(!selective.is_match_all());
+        assert!(selective.validate_delete_selection(false).is_ok());
+        let error = selective.validate_delete_selection(true).unwrap_err();
+        assert!(error.contains("ambiguous"), "{error}");
+    }
 
     #[test]
     fn supports_equality_and_range_filters() {

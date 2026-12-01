@@ -45,6 +45,7 @@ fn seeded_db(path: &std::path::Path) -> Db {
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     })
     .expect("create collection");
 

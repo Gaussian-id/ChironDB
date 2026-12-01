@@ -19,6 +19,8 @@ use crate::{
 mod candidates;
 pub(crate) use candidates::{AdmittedVec, CandidatePoint};
 mod dense;
+#[cfg(test)]
+pub(crate) use dense::SEARCH_POOL_FLUSHES;
 pub(crate) use dense::{DenseRanker, DenseSearchParams, dense_hits, indexed_filter_is_exact};
 mod ranking;
 pub(crate) use ranking::{BorrowedMap, RankedHeap, Rankings};
@@ -351,6 +353,43 @@ impl<'a> CandidateRead<'a> {
             Self::Searcher(searcher, tombstones) => searcher.get_visible_admitted(id, tombstones),
         }
     }
+}
+
+/// Whether `visit_fan_out_candidates` visits any leg exhaustively: a leg with
+/// no index for `vector_name`, or an index that has not caught up with its
+/// points and needs a backfill scan. When false, every candidate comes from a
+/// bounded ANN result list, which is too small to pay for a parallel rerank.
+pub(crate) fn fan_out_scans_exhaustively(
+    global_backend: Option<&dyn crate::index::IndexBackend>,
+    streamer: &crate::streamer::Streamer,
+    sealing: Option<&crate::streamer::Streamer>,
+    searchers: &[crate::searcher::SegmentSearcher],
+    total_live: usize,
+    vector_name: Option<&str>,
+) -> bool {
+    if let Some(global) = global_backend {
+        return global.indexed_points() < total_live;
+    }
+    let leg = |streamer: &crate::streamer::Streamer| {
+        let index = match vector_name {
+            Some(name) => streamer
+                .named_hnsw
+                .get(name)
+                .map(|index| index as &dyn crate::index::IndexBackend),
+            None => streamer
+                .hnsw
+                .as_ref()
+                .map(|index| index as &dyn crate::index::IndexBackend),
+        };
+        index.map_or(!streamer.points.is_empty(), |index| {
+            index.indexed_points() < streamer.points.len()
+        })
+    };
+    leg(streamer)
+        || sealing.is_some_and(leg)
+        || searchers
+            .iter()
+            .any(|searcher| searcher.backend_for(vector_name).is_none())
 }
 
 /// Visit the same candidate IDs in tier order; false stops the read.

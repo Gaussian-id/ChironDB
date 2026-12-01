@@ -63,6 +63,8 @@ impl DiskMap {
                 Arc::clone(&generation_pin),
             )?));
         }
+        // Also the first fsync of a scratch map's runs: these links share
+        // their inodes, so the generation is durable before CURRENT names it.
         crate::fs_util::sync_tree(staging.path())?;
         crate::fs_util::sync_directory(&root)?;
         let generation = staging

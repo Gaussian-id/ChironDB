@@ -46,6 +46,7 @@ impl Harness {
             recall_sla: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
             max_vector_norm: None,
             max_sparse_nnz: None,
             max_sparse_weight: None,

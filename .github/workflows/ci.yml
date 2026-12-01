@@ -44,7 +44,7 @@ jobs:
       - name: Physical stable-tail gate (both binaries, serialized)
         run: python3 .github/tools/test_stable_tail.py
       - name: WAL phase crash matrix (non-production hooks)
-        run: cargo test -p chirondb --features fault-injection --test process_kill --test temporal_recovery --locked -j 2
+        run: cargo test -p chirondb --features fault-injection --test process_kill --test temporal_recovery --test startup_gate --locked -j 2
       - name: Storage, checkpoint, and graph batch fault injection
         # Hooks are process-wide, including background workers and child tests.
         # Keep unrelated libtest cases from observing another case's hook.

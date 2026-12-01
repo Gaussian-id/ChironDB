@@ -806,6 +806,10 @@ Other available methods are `list_collections`, `delete_collection`,
 `get_points`, `delete`, `set_payload`, `delete_by_filter`, `compact`, `count`,
 `scroll`, and `scroll_all`.
 
+The server rejects `delete_by_filter` with a filter that matches every point
+(`{}` or `None`) with `400`; pass a non-empty filter. Deleting every point needs
+the HTTP body `{"match_all": true}` (see the HTTP guide).
+
 Use the returned ID cursor for manual pagination:
 
 ```python
@@ -1034,7 +1038,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The Rust client also provides `health`, `list_collections`,
 `delete_collection`, `get_points`, `delete`, `set_payload`,
-`delete_by_filter`, `count`, and `scroll`. Call `.with_api_key(key)` when the
+`delete_by_filter`, `count`, and `scroll`. The server rejects
+`delete_by_filter` with an empty or `null` filter (`400`); deleting every point
+needs the HTTP body `{"match_all": true}`. Call `.with_api_key(key)` when the
 server requires authentication. `Error::Api { status, message }` keeps its shape;
 `api_details()` reads optional structured fields and returns `None` for non-JSON.
 Connection failures return a client error;
@@ -1347,7 +1353,8 @@ See [row preconditions](CHIRONQL.md#sql-row-preconditions).
   data-directory upgrades.
 - The installation transaction journal durably decides mutations before WAL/audit
   projections. Legacy `wait=false` returns `202 Accepted` with a durable commit
-  decision; recovery completes projections. Protected guarded mutations require
+  decision; recovery completes projections. Both `wait` values cost one group
+  fsync of that decision; projections become durable in the background. Protected guarded mutations require
   `wait=true`. A lost response needs reconciliation, not an assumed rollback.
 - Public deployments require server TLS, RBAC/API credential Secrets, and an
   external encryption keyring. SDK `401`/`403` responses distinguish invalid

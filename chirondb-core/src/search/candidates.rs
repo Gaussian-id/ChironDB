@@ -266,6 +266,15 @@ impl<'a> Seen<&'a str> {
         if self.keys.contains(id) {
             return Ok(false);
         }
+        if !self.keys.is_empty() && self.keys.len() < self.keys.capacity() {
+            // Borrowed keys add no bytes and the table cannot grow, so the
+            // lease set by the previous `reduce` already equals the value this
+            // insert would reduce to. Skip the two shared-pool round trips
+            // (global atomic + gauge) but keep the cancellation check.
+            crate::relational::check_sql_cancelled()?;
+            self.keys.insert(id);
+            return Ok(true);
+        }
         self.prepare(0)?;
         self.keys.insert(id);
         self.reduce()?;
@@ -365,6 +374,39 @@ mod tests {
             assert!(!owned.insert(&key).unwrap());
             assert_eq!(used(), retained);
             drop(owned);
+            assert_eq!(used(), 0);
+        });
+    }
+
+    #[test]
+    fn borrowed_seen_fast_path_keeps_reduced_lease_and_cancellation() {
+        let keys: Vec<String> = (0..2_000).map(|i| format!("id-{i}")).collect();
+        with_test_storage_pool(1 << 20, |used| {
+            let mut seen = Seen::<&str>::default();
+            let (mut capacity, mut lease, mut grew) = (0, 0, 0);
+            for key in &keys {
+                assert!(seen.insert(key).unwrap());
+                assert!(!seen.insert(key).unwrap());
+                // A fast-path insert (no table growth) must leave exactly the
+                // lease the previous slow-path reduce() established.
+                if seen.keys.capacity() == capacity {
+                    assert_eq!(used(), lease, "lease drifted at {key}");
+                } else {
+                    grew += 1;
+                    (capacity, lease) = (seen.keys.capacity(), used());
+                    assert!(lease > 0);
+                }
+            }
+            assert!(grew < keys.len() / 4, "fast path was not exercised");
+            assert_eq!(seen.len(), keys.len());
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let fresh = "fresh-after-cancel".to_string();
+            assert!(seen.keys.len() < seen.keys.capacity() || seen.keys.is_empty());
+            let result = crate::relational::with_sql_cancellation(cancel, || seen.insert(&fresh));
+            assert!(
+                matches!(result, Err(GaussError::InvalidRequest(message)) if message == "query canceled")
+            );
+            drop(seen);
             assert_eq!(used(), 0);
         });
     }

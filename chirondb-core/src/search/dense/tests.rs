@@ -260,11 +260,11 @@ fn dense_streaming_matches_sorted_oracle_across_batch_boundaries() {
                     assert_eq!(
                         actual
                             .iter()
-                            .map(|row| (&row.id, row.score))
+                            .map(|row| (&row.id, row.score.to_bits()))
                             .collect::<Vec<_>>(),
                         expected
                             .iter()
-                            .map(|row| (&row.id, row.score))
+                            .map(|row| (&row.id, row.score.to_bits()))
                             .collect::<Vec<_>>()
                     );
                     for payload in [false, true] {
@@ -421,4 +421,49 @@ fn dense_streaming_cancellation_and_errors_release_without_publishing() {
         drop(ranker);
         assert_eq!(used(), 0);
     });
+}
+
+#[test]
+fn serial_and_parallel_rerank_agree_when_stopped_mid_scan() {
+    let points = (0..300).map(point).collect::<Vec<_>>();
+    let excluded = HashSet::new();
+    let filter = Filter(json!({"tag": 0}));
+    let run = |parallel: bool| {
+        let stopped = std::cell::Cell::new(false);
+        let should_stop = || stopped.get();
+        let mut ranker = DenseRanker::new(DenseSearchParams {
+            query: &[1.0, 2.0],
+            metric: crate::DistanceMetric::Cosine,
+            k: 9,
+            vector_name: None,
+            filter: Some(&filter),
+            excluded: &excluded,
+            eligible: &|_| true,
+            should_stop: &should_stop,
+            parallel,
+            payload_free: false,
+        });
+        for (visited, point) in points.iter().enumerate() {
+            stopped.set(visited >= 200);
+            if !ranker
+                .visit(&point.id, CandidateRead::Point(point))
+                .unwrap()
+            {
+                break;
+            }
+        }
+        let (rows, searched, scored, degraded) = ranker.finish().unwrap();
+        let rows = rows
+            .iter()
+            .map(|row| (row.id.clone(), row.score.to_bits()))
+            .collect::<Vec<_>>();
+        (rows, searched, scored, degraded)
+    };
+    let serial = run(false);
+    assert!(serial.3, "a stop mid-scan must degrade");
+    assert_eq!(
+        serial.2, 100,
+        "only candidates visited before the stop score"
+    );
+    assert_eq!(serial, run(true));
 }

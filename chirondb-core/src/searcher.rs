@@ -568,6 +568,29 @@ impl SegmentSearcher {
     }
 }
 
+/// Opens the dense index a freshly sealed segment carries for `kind`.
+pub(crate) fn open_sealed_index(
+    dir: &std::path::Path,
+    store: &std::sync::Arc<crate::seal::V4Store>,
+    metric: crate::DistanceMetric,
+    kind: crate::seal::SealIndexKind,
+) -> crate::Result<(SegmentIndex, HashMap<String, SegmentIndex>)> {
+    Ok(match kind {
+        crate::seal::SealIndexKind::Hnsw => (
+            SegmentIndex::LegacyH2qg(Box::new(crate::h2qg::read_index_paged(dir)?)),
+            HashMap::new(),
+        ),
+        crate::seal::SealIndexKind::Algorithm2 => (
+            SegmentIndex::Ivf(Box::new(crate::index::ivf_segment::IvfSegmentIndex::open(
+                dir,
+                std::sync::Arc::clone(store),
+                metric,
+            )?)),
+            load_named_algorithm2_indexes(dir, metric)?,
+        ),
+    })
+}
+
 pub(crate) fn load_named_algorithm2_indexes(
     dir: &std::path::Path,
     metric: crate::DistanceMetric,

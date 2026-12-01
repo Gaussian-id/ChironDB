@@ -226,3 +226,208 @@ async fn sql_aliases_share_typed_atomic_executor() {
             if rows == &vec![vec![RelationalValue::Text("second".into())]]
     ));
 }
+
+#[tokio::test]
+async fn sql_budget_cancels_reads_and_writes_without_committing() {
+    let harness = Harness::start().await;
+    harness
+        .execute(
+            "/sql",
+            request(
+                "CREATE TABLE nums (id INTEGER PRIMARY KEY, v INTEGER NOT NULL, t TEXT NOT NULL)",
+            ),
+        )
+        .await;
+    for batch in 0..5 {
+        let values = (0..1000)
+            .map(|offset| {
+                let id = batch * 1000 + offset;
+                format!("({id}, 1, 'row number {id}')")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        harness
+            .execute(
+                "/sql",
+                request(&format!("INSERT INTO nums VALUES {values}")),
+            )
+            .await;
+    }
+    let budgeted = |sql: &str| {
+        harness
+            .client
+            .post(format!("{}/v1/sql?budget_ms=1", harness.base))
+            .json(&request(sql))
+            .send()
+    };
+    let read = budgeted("SELECT COUNT(*) FROM nums WHERE lower(t) LIKE '%number 1%'")
+        .await
+        .expect("budgeted read");
+    assert_ne!(read.status(), reqwest::StatusCode::OK);
+    let body = read.text().await.unwrap();
+    assert!(body.contains("budget_ms=1"), "{body}");
+
+    let write = budgeted("UPDATE nums SET v = v + 1")
+        .await
+        .expect("budgeted write");
+    assert_ne!(write.status(), reqwest::StatusCode::OK);
+    let total = harness
+        .execute("/sql", request("SELECT SUM(v) FROM nums"))
+        .await;
+    assert!(
+        matches!(&total.results[0], SqlResult::Rows { rows, .. }
+            if rows == &vec![vec![RelationalValue::Integer(5_000)]]),
+        "a canceled UPDATE must not commit: {:?}",
+        total.results
+    );
+    // Without a budget the same statements complete.
+    let unbounded = harness
+        .execute(
+            "/sql",
+            request("SELECT COUNT(*) FROM nums WHERE lower(t) LIKE '%number 1%'"),
+        )
+        .await;
+    assert!(matches!(&unbounded.results[0], SqlResult::Rows { .. }));
+    let unknown = harness
+        .client
+        .post(format!("{}/v1/sql?budget=5", harness.base))
+        .json(&request("SELECT 1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), reqwest::StatusCode::BAD_REQUEST);
+}
+
+impl Harness {
+    async fn fail(&self, path: &str, request: SqlExecutionRequest) -> (u16, serde_json::Value) {
+        let response = self
+            .client
+            .post(format!("{}{path}", self.base))
+            .json(&request)
+            .send()
+            .await
+            .expect("SQL request");
+        let status = response.status().as_u16();
+        (status, response.json().await.expect("JSON error body"))
+    }
+}
+
+#[tokio::test]
+async fn unique_violation_keeps_status_and_text_and_adds_code() {
+    let harness = Harness::start().await;
+    harness
+        .execute(
+            "/sql",
+            request(
+                "CREATE TABLE t3 (id INTEGER PRIMARY KEY, name TEXT, CONSTRAINT t3_name_key UNIQUE (name))",
+            ),
+        )
+        .await;
+    harness
+        .execute("/sql", request("INSERT INTO t3 VALUES (1, 'a')"))
+        .await;
+    let (status, body) = harness
+        .fail("/v1/sql", request("INSERT INTO t3 VALUES (2, 'a')"))
+        .await;
+    assert_eq!(status, 400);
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "error": "invalid request: unique constraint t3_name_key violated",
+            "code": "sql.unique_violation",
+            "sqlstate": "23505",
+            "constraint": "t3_name_key",
+            "retryable": false,
+        })
+    );
+    let (status, body) = harness.fail("/sql", request("SELECT * FROM nope")).await;
+    assert_eq!(status, 400);
+    assert_eq!(body["error"], "invalid request: table nope does not exist");
+    assert_eq!(body["code"], "sql.undefined_table");
+    assert_eq!(body["sqlstate"], "42P01");
+    assert_eq!(body["retryable"], false);
+}
+
+#[tokio::test]
+async fn serialization_conflict_is_retryable_40001() {
+    let harness = Harness::start().await;
+    harness
+        .execute(
+            "/sql",
+            request("CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL)"),
+        )
+        .await;
+    let transaction: SqlTransactionHandleResponse = harness
+        .client
+        .post(format!("{}/v1/sql/transactions", harness.base))
+        .send()
+        .await
+        .expect("begin transaction")
+        .json()
+        .await
+        .expect("transaction handle");
+    harness
+        .execute(
+            &format!("/v1/sql/transactions/{}/execute", transaction.handle),
+            request("INSERT INTO accounts VALUES (1, 100)"),
+        )
+        .await;
+    // A schema change commits after the transaction's snapshot.
+    harness
+        .execute(
+            "/sql",
+            request("CREATE TABLE other (id INTEGER PRIMARY KEY)"),
+        )
+        .await;
+    let commit = harness
+        .client
+        .post(format!(
+            "{}/v1/sql/transactions/{}/commit",
+            harness.base, transaction.handle
+        ))
+        .send()
+        .await
+        .expect("commit transaction");
+    assert_eq!(commit.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = commit.json().await.expect("JSON error body");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("invalid request: serialization conflict: relational snapshot"),
+        "{body}"
+    );
+    assert_eq!(body["code"], "sql.serialization_failure");
+    assert_eq!(body["sqlstate"], "40001");
+    assert_eq!(body["retryable"], true);
+}
+
+#[tokio::test]
+async fn malformed_json_body_is_a_coded_json_error() {
+    let harness = Harness::start().await;
+    let response = harness
+        .client
+        .post(format!("{}/v1/sql", harness.base))
+        .header("content-type", "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(
+        response.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("application/json")
+    );
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["code"], "request.invalid");
+    assert_eq!(body["retryable"], false);
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Failed to parse the request body as JSON"),
+        "{body}"
+    );
+}

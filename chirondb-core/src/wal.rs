@@ -750,8 +750,51 @@ pub struct Wal {
     unsynced_bytes: AtomicU64,
     oldest_unsynced_unix_ms: AtomicU64,
     protected: bool,
+    /// Runs before this WAL drops records (prefix reclaim or reset), so the
+    /// transaction journal can make deferred projection markers durable.
+    reclaim_barrier: Option<ReclaimBarrier>,
     // Last: file/path owners die before their root reservation.
     _memory: crate::relational::wal_decode::MetadataCharge,
+}
+
+/// A hook installed by the projection owner of a WAL. See `reclaim_barrier`.
+#[derive(Clone)]
+pub(crate) struct ReclaimBarrier(std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>);
+
+impl ReclaimBarrier {
+    pub(crate) fn new(barrier: impl Fn() -> Result<()> + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(barrier))
+    }
+}
+
+impl std::fmt::Debug for ReclaimBarrier {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ReclaimBarrier")
+    }
+}
+
+/// An fsync of a WAL segment taken outside the WAL owner's lock.
+#[derive(Debug)]
+pub(crate) struct DetachedSync {
+    file: File,
+    unsynced_bytes: u64,
+}
+
+impl DetachedSync {
+    pub(crate) fn run(&self) -> std::io::Result<()> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        if let Some(fault) = crate::fs_util::fault_injection::take_if(|fault| {
+            fault == crate::fs_util::fault_injection::Fault::Fsync
+        }) {
+            return Err(crate::fs_util::fault_injection::injected_error(fault));
+        }
+        self.file.sync_data()?;
+        #[cfg(any(test, feature = "fault-injection"))]
+        crate::fs_util::fault_injection::crash_hook(
+            crate::fs_util::fault_injection::HOOK_WAL_AFTER_FSYNC,
+        )?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1003,6 +1046,7 @@ impl Wal {
                     .join(crate::security::storage::CHECKPOINT_FILE)
                     .exists()
             }),
+            reclaim_barrier: None,
             _memory: memory,
         })
     }
@@ -1062,6 +1106,49 @@ impl Wal {
                 )))
             }
         }
+    }
+
+    /// Duplicate the active segment descriptor so its owner can fsync after
+    /// releasing the lock that serializes appends (group commit). Rotation and
+    /// reset fsync the segment they retire, so syncing this descriptor covers
+    /// every record appended before the call.
+    pub(crate) fn detach_sync(&self) -> Result<DetachedSync> {
+        self.ensure_available()?;
+        let file = self.file.try_clone().map_err(|err| self.poison(err))?;
+        Ok(DetachedSync {
+            file,
+            unsynced_bytes: self.unsynced_bytes(),
+        })
+    }
+
+    /// Record the outcome of a [`DetachedSync::run`]. A failure poisons the
+    /// handle exactly as [`Self::sync`] does.
+    pub(crate) fn finish_detached_sync(
+        &self,
+        sync: &DetachedSync,
+        result: std::io::Result<()>,
+    ) -> Result<()> {
+        if let Err(err) = result {
+            self.poisoned.store(true, Ordering::Release);
+            return Err(GaussError::WalUnavailable(format!(
+                "WAL sync failed: {err}"
+            )));
+        }
+        if let Err(error) = crate::failpoint::check("wal.after_sync") {
+            self.poisoned.store(true, Ordering::Release);
+            return Err(GaussError::WalUnavailable(format!(
+                "WAL sync failpoint failed: {error}"
+            )));
+        }
+        let _ = self
+            .unsynced_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bytes| {
+                Some(bytes.saturating_sub(sync.unsynced_bytes))
+            });
+        if self.unsynced_bytes() == 0 {
+            self.oldest_unsynced_unix_ms.store(0, Ordering::Release);
+        }
+        Ok(())
     }
 
     fn append_inner(&mut self, entry: &WalEntry, sync: bool) -> Result<u64> {
@@ -1139,7 +1226,9 @@ impl Wal {
         })
     }
 
-    pub(crate) fn append_prepared_transaction(
+    /// Append a preflighted PREPARE without fsync: the journal syncs PREPARE
+    /// and COMMIT together with one group fsync.
+    pub(crate) fn append_prepared_transaction_no_sync(
         &mut self,
         lsn: u64,
         payload: &PreparedPayload,
@@ -1148,7 +1237,7 @@ impl Wal {
         if self.protected {
             return Err(crate::security::SecurityError::Forbidden.into());
         }
-        self.append_payload(lsn, &payload.bytes, true)
+        self.append_payload(lsn, &payload.bytes, false)
     }
 
     /// Also used by checked archive replay; do not renumber or re-encode its frames.
@@ -1240,6 +1329,25 @@ impl Wal {
             .ok_or_else(|| GaussError::InvalidRequest("WAL LSN overflow".to_string()))
     }
 
+    /// Install `barrier` unless one is already installed.
+    pub(crate) fn ensure_reclaim_barrier(&mut self, barrier: impl FnOnce() -> ReclaimBarrier) {
+        if self.reclaim_barrier.is_none() {
+            self.reclaim_barrier = Some(barrier());
+        }
+    }
+
+    fn run_reclaim_barrier(&self) -> Result<()> {
+        match &self.reclaim_barrier {
+            Some(barrier) => (barrier.0)(),
+            None => Ok(()),
+        }
+    }
+
+    /// Index of the segment new records are appended to.
+    pub(crate) fn active_segment(&self) -> u64 {
+        self.active_index
+    }
+
     pub fn is_poisoned(&self) -> bool {
         self.poisoned.load(Ordering::Acquire)
     }
@@ -1285,6 +1393,7 @@ impl Wal {
 
     pub fn reset(&mut self) -> Result<()> {
         self.ensure_available()?;
+        self.run_reclaim_barrier()?;
         // Refused metadata admission has not changed replay authority and is
         // retryable. Only failures after entering reset may poison the writer.
         let old_segments = all_wal_segments(&self.dir)?;
@@ -1494,7 +1603,6 @@ impl Wal {
     /// Read one CRC-checked record at a known absolute LSN. The transaction
     /// journal keeps these locations instead of retaining every mutation in
     /// memory. The file reader authenticates only the touched encrypted range.
-    #[cfg(test)]
     pub(crate) fn read_at(dir: &Path, lsn: u64) -> Result<WalRecord> {
         Self::read_at_with(dir, lsn, None, |path, payload| {
             decode_record(path, lsn, payload)
@@ -1631,6 +1739,7 @@ impl Wal {
     /// preserving absolute LSNs for the surviving suffix.
     pub fn drop_prefix(&mut self, up_to_lsn: u64) -> Result<()> {
         self.ensure_available()?;
+        self.run_reclaim_barrier()?;
         let wal_base = read_wal_base(&self.dir)?;
         let end_lsn = self.len()?;
         if up_to_lsn < wal_base.lsn || up_to_lsn > end_lsn {
@@ -4456,6 +4565,7 @@ mod tests {
                     max_sparse_weight: None,
                     index_kind: None,
                     streamer_max_bytes: 0,
+                    text_analyzer: Default::default(),
                 },
                 previous_config: None,
             },
@@ -4562,6 +4672,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         }
     }
 }

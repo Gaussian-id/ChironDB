@@ -332,6 +332,7 @@ fn collection_config(name: &str) -> CollectionConfig {
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: usize::MAX,
+        text_analyzer: Default::default(),
     }
 }
 

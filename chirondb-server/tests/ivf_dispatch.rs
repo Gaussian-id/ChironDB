@@ -28,6 +28,7 @@ fn ivf_index_kind_is_rejected() {
             max_sparse_weight: None,
             index_kind: Some("ivf".to_string()),
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap_err();
     assert!(matches!(error, GaussError::InvalidRequest(message)

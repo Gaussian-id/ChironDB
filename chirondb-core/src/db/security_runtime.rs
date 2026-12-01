@@ -517,10 +517,20 @@ impl Db {
         &self,
         context: &AccessContext,
         filter: Filter,
+        match_all: bool,
     ) -> Result<AuthorizedOutput<usize>> {
         if context.action() != Action::Delete {
             return Err(SecurityError::Forbidden.into());
         }
+        filter
+            .validate_delete_selection(match_all)
+            .map_err(GaussError::InvalidRequest)?;
+        // The protected filter compiler accepts only objects; match-all is `{}`.
+        let filter = if match_all {
+            Filter(serde_json::Value::Object(Default::default()))
+        } else {
+            filter
+        };
         self.delete_authorized(
             context,
             &[],
@@ -5008,7 +5018,7 @@ mod tests {
                 1
             );
             assert!(
-                db.delete_filter_authorized(&read, Filter(serde_json::json!({})))
+                db.delete_filter_authorized(&read, Filter(serde_json::json!({})), false)
                     .is_err()
             );
             let delete = db
@@ -5019,10 +5029,21 @@ mod tests {
                 .wal
                 .len()
                 .unwrap();
+            for (filter, match_all) in [
+                (serde_json::json!({}), false),
+                (serde_json::Value::Null, false),
+                (serde_json::json!({"text":"delete"}), true),
+            ] {
+                assert!(matches!(
+                    db.delete_filter_authorized(&delete, Filter(filter), match_all),
+                    Err(GaussError::InvalidRequest(_))
+                ));
+            }
             assert!(
                 db.delete_filter_authorized(
                     &delete,
-                    Filter(serde_json::json!({"secret":"hidden"}))
+                    Filter(serde_json::json!({"secret":"hidden"})),
+                    false
                 )
                 .is_err()
             );
@@ -5035,10 +5056,14 @@ mod tests {
                 before
             );
             assert_eq!(
-                db.delete_filter_authorized(&delete, Filter(serde_json::json!({"text":"absent"})))
-                    .unwrap()
-                    .publish(|count| count)
-                    .unwrap(),
+                db.delete_filter_authorized(
+                    &delete,
+                    Filter(serde_json::json!({"text":"absent"})),
+                    false
+                )
+                .unwrap()
+                .publish(|count| count)
+                .unwrap(),
                 0
             );
             assert_eq!(
@@ -5050,10 +5075,14 @@ mod tests {
                 before
             );
             assert_eq!(
-                db.delete_filter_authorized(&delete, Filter(serde_json::json!({"text":"delete"})))
-                    .unwrap()
-                    .publish(|count| count)
-                    .unwrap(),
+                db.delete_filter_authorized(
+                    &delete,
+                    Filter(serde_json::json!({"text":"delete"})),
+                    false
+                )
+                .unwrap()
+                .publish(|count| count)
+                .unwrap(),
                 1
             );
             let read = db
@@ -5070,6 +5099,15 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(returned, BTreeSet::from([ids[1].clone(), foreign]));
+            let delete = db
+                .bind_access(&writer, "docs", "acme", Action::Delete)
+                .unwrap();
+            let deleted = db
+                .delete_filter_authorized(&delete, Filter::default(), true)
+                .unwrap()
+                .publish(|count| count)
+                .unwrap();
+            assert!(deleted >= 1, "match_all deletes the write-authorized rest");
         }
     }
 
@@ -5188,5 +5226,98 @@ mod tests {
                 .unwrap();
             assert_ne!(new_id, own);
         }
+    }
+
+    #[test]
+    fn protected_graph_traversal_fails_closed_while_handle_backfill_is_pending() {
+        use crate::graph::{GraphDirection, GraphTraverseRequest, TraversalBudget};
+        let (_directory, db, key, _) = fixture(false);
+        let identity = db.identity_authority().unwrap().authenticate(&key).unwrap();
+        let create = db
+            .bind_access(&identity, "docs", "acme", Action::Create)
+            .unwrap();
+        db.create_points_authorized(&create, "standard", vec![point("legacy")], true)
+            .unwrap()
+            .publish(|_| ())
+            .unwrap();
+        let coll = db.inner.read().collections["docs"].clone();
+        // Hold the worker off so the legacy point stays unbound.
+        coll.write().graph_backfill_in_flight = true;
+        let schema = db
+            .bind_access(&identity, "docs", "acme", Action::Schema)
+            .unwrap();
+        let revision = schema.policy_revision();
+        let (_, enabled) = db
+            .set_graph_lifecycle_authorized(&schema, revision, true)
+            .unwrap()
+            .publish(|result| result)
+            .unwrap();
+        assert!(enabled.backfill_in_progress);
+        let create = db
+            .bind_access(&identity, "docs", "acme", Action::Create)
+            .unwrap();
+        let anchor = db
+            .create_points_authorized(&create, "standard", vec![point("anchor")], true)
+            .unwrap()
+            .publish(|ids| ids)
+            .unwrap()
+            .remove(0);
+        {
+            let state = coll.read();
+            assert!(state.graph_backfill_pending());
+            assert_eq!(
+                state.graph_backfill_pending(),
+                state.graph_backfill_pending_by_scan()
+            );
+        }
+        let traversal = |max_depth| GraphTraverseRequest {
+            anchors: vec![anchor.clone()],
+            edge_types: vec![],
+            direction: GraphDirection::Outgoing,
+            node_filter: None,
+            edge_filter: None,
+            budget: TraversalBudget {
+                max_depth,
+                max_memory_bytes: 64 * 1024 * 1024,
+                ..Default::default()
+            },
+        };
+        let read = db
+            .bind_access(&identity, "docs", "acme", Action::GraphRead)
+            .unwrap();
+        assert!(matches!(
+            db.traverse_authorized(&read, traversal(2), &AtomicBool::new(false))
+                .err(),
+            Some(GaussError::Security(SecurityError::Unavailable))
+        ));
+        // Depth zero reveals no topology and stays available.
+        assert!(
+            db.traverse_authorized(&read, traversal(0), &AtomicBool::new(false))
+                .is_ok()
+        );
+        coll.write().graph_backfill_in_flight = false;
+        db.start_graph_handle_backfill("docs");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let state = coll.read();
+            if !state.graph_backfill_in_flight && !state.graph_backfill_pending() {
+                break;
+            }
+            drop(state);
+            assert!(
+                Instant::now() < deadline,
+                "protected backfill did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let read = db
+            .bind_access(&identity, "docs", "acme", Action::GraphRead)
+            .unwrap();
+        assert!(
+            db.traverse_authorized(&read, traversal(2), &AtomicBool::new(false))
+                .unwrap()
+                .publish(|result| result.warnings.is_empty())
+                .unwrap()
+        );
     }
 }

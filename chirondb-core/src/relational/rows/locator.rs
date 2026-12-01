@@ -44,17 +44,28 @@ impl<'a> OrderedReader<'a> {
         frontier: u64,
         snapshot: u64,
     ) -> Result<Option<RowVersion>> {
-        // Continue a cursor only for adjacent physical identities. A key
+        // Continue a cursor for adjacent physical identities, and for a later
+        // identity whose sparse block the cursor has not yet passed. A key
         // order that differs from insertion order still uses bounded seeks.
         if self
             .previous_id
             .and_then(|previous| previous.checked_add(1))
             != Some(id)
         {
-            #[cfg(test)]
-            ORDERED_SEEKS.with(|seeks| seeks.set(seeks.get() + 1));
-            self.cursor = Some(self.rows.locator.range_cursor_from(&id.to_be_bytes())?);
-            self.pending = None;
+            let seeked = match self.cursor.as_mut() {
+                Some(cursor) if self.previous_id.is_some_and(|previous| previous < id) => {
+                    cursor.advance_to(&id.to_be_bytes())?
+                }
+                _ => {
+                    self.cursor = Some(self.rows.locator.range_cursor_from(&id.to_be_bytes())?);
+                    true
+                }
+            };
+            if seeked {
+                #[cfg(test)]
+                ORDERED_SEEKS.with(|seeks| seeks.set(seeks.get() + 1));
+                self.pending = None;
+            }
         }
         self.previous_id = Some(id);
         loop {

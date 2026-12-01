@@ -87,6 +87,7 @@ fn run_recall_pass(n: usize, dim: usize, queries: usize, k: usize) -> f64 {
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     })
     .expect("create collection");
 
@@ -167,6 +168,7 @@ fn run_recall_pass_p2c(n: usize, dim: usize, queries: usize, k: usize) -> f64 {
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     })
     .expect("create collection");
 

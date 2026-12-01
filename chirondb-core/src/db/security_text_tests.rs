@@ -793,13 +793,13 @@ fn protected_filter_delete_selection_overload_precedes_wal_and_retries_cleanly()
     let collection = db.inner.read().collections["docs"].clone();
     let before = collection.read().wal.len().unwrap();
     crate::relational::wal_decode::with_test_storage_pool(1, |used| {
-        assert!(matches!(db.delete_filter_authorized(&delete, Filter(serde_json::json!({"text":"delete"}))), Err(GaussError::ResourceExhausted(_))));
+        assert!(matches!(db.delete_filter_authorized(&delete, Filter(serde_json::json!({"text":"delete"})), false), Err(GaussError::ResourceExhausted(_))));
         assert_eq!(used(), 0);
     });
     assert_eq!(collection.read().wal.len().unwrap(), before);
     let read = db.bind_access(&identity, "docs", "acme", Action::Read).unwrap();
     assert_eq!(db.get_points_authorized(&read, &ids).unwrap().publish(|p|p.len()).unwrap(), 2);
-    assert_eq!(db.delete_filter_authorized(&delete, Filter(serde_json::json!({"text":"delete"}))).unwrap().publish(|n|n).unwrap(), 1);
+    assert_eq!(db.delete_filter_authorized(&delete, Filter(serde_json::json!({"text":"delete"})), false).unwrap().publish(|n|n).unwrap(), 1);
     let read = db.bind_access(&identity, "docs", "acme", Action::Read).unwrap();
     assert_eq!(db.get_points_authorized(&read, &ids).unwrap().publish(|p|p.len()).unwrap(), 1);
 }

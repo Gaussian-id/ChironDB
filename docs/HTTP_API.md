@@ -46,6 +46,29 @@ append, sync or rotation remains latched and requires recovery.
 The authenticated metrics endpoint can itself return `503` during an audit
 outage; alert on failed scrapes and the public health response as well.
 
+### Startup
+
+The HTTP listener binds before the server recovers its data directory, so the
+port accepts connections during recovery. Until recovery finishes, `/health`
+and `/v1/health` return `503` with a `Retry-After: 1` header and:
+
+```json
+{"status": "starting", "phase": "collections", "elapsed_ms": 4210}
+```
+
+`phase` is the recovery step in progress: `init`, `preflight`,
+`transaction_journal`, `relational`, `collections`, `audit`, `identity`,
+`indexes`, then (protected installations) `protected_admission` and
+`audit_chain`, then `ml_runtime` and `http_router`. Every other path returns
+`503`, `Retry-After: 1` and
+`{"error": "server is starting", "code": "server.starting", "retryable": true}`
+without touching data or authentication. When recovery finishes, the same
+listener serves the normal routes and `/health` returns its usual body. An open
+port is therefore not a readiness signal: wait for `/health` to return `200`.
+The gRPC and ChironWire listeners still bind only after recovery. Each phase and
+the total startup time are logged at INFO. If recovery fails, the process exits
+non-zero with the error, as before.
+
 All data and administration routes require a key when the server starts with
 `CHIRONDB_API_KEY` or `--api-key`:
 
@@ -104,6 +127,19 @@ Every mutation is decided by the installation transaction journal before its
 collection/catalog WAL and audit-log projections are published. Consequently,
 `wait:false` still returns `202`, but the mutation's commit decision is durable;
 it no longer means that the accepted write may disappear on process failure.
+
+The acknowledgement costs one fsync of the commit decision, shared by
+concurrent writers (group commit). The WAL and audit projections are written
+at once but made durable in the background, normally within 200 ms; until
+then `GET /v1/transactions/{id}` may report a projection as complete while
+restart recovery would still re-check it. On a standard installation the
+authentication and read records of a successful request are appended before
+the response and fsynced in groups after it (see
+[audit acknowledgement](GRPC_API.md#audit-acknowledgement---audit-read-ack)).
+Denials, failed requests and mutations without a commit decision wait for
+their audit fsync. An audit write failure still fails the request and later
+requests with `503`. Protected installations fsync every projection and audit
+record before responding.
 
 An initialized protected installation requires `wait:true` for point updates and
 other guarded mutations. It rejects `wait:false` with HTTP `400` before mutation;
@@ -364,7 +400,47 @@ materialized inside the statement snapshot; chained CTEs may reference earlier
 CTEs. A scalar subquery returns NULL for zero rows and SQLSTATE `21000` over
 PostgreSQL wire when it returns more than one row. Recursive CTEs, correlated
 subqueries, lateral queries, set operations, and data-modifying CTEs remain
-outside the preview.
+outside the preview. A correlated reference is rejected with a hint to rewrite
+it as `NOT IN (SELECT ...)` or `LEFT JOIN ... WHERE x IS NULL`.
+
+Scalar expressions follow PostgreSQL semantics in the select list, in `WHERE`
+of `SELECT`/`UPDATE`/`DELETE`, in `UPDATE ... SET`, and inside or around
+aggregates:
+
+- text: `lower`, `upper`, `length`/`char_length`, `octet_length`,
+  `substr`/`substring` (including `SUBSTRING(x FROM n FOR m)`), `left`, `right`,
+  `trim`/`btrim`/`ltrim`/`rtrim` (including `TRIM(LEADING ... FROM x)`),
+  `replace`, `concat` and `||`;
+- NULL handling: `COALESCE`, `NULLIF`, `GREATEST`, `LEAST`, `IS [NOT] NULL`;
+- `CASE WHEN ... THEN ... ELSE ... END` and the simple `CASE x WHEN ...` form;
+- arithmetic `+ - * / %` (integer overflow and division by zero are errors;
+  integer meets float as float), `abs`, unary minus;
+- `[NOT] LIKE` / `[NOT] ILIKE` with `%`, `_` and `ESCAPE` (backslash by
+  default, `ESCAPE ''` disables it), including computed patterns such as
+  `LIKE '%' || $1 || '%'`;
+- literals, parameters and boolean tests as select-list items. An unaliased
+  function is named after the function, anything else `?column?`.
+
+Aggregates accept computed arguments (`SUM(chars / 4)`,
+`MAX(length(COALESCE(title, '')))`) and can be wrapped (`COALESCE(SUM(n), 0)`,
+`upper(group_column)`). `UPDATE ... SET n = n + 1` and other row-reading
+assignments are evaluated per row, and `SET col = (SELECT ...)` evaluates an
+uncorrelated scalar subquery once at the statement snapshot. `UPDATE` and
+`DELETE` accept uncorrelated `[NOT] IN (SELECT ...)` and `[NOT] EXISTS`
+subqueries, including bounded batches such as
+`DELETE FROM chunk WHERE id IN (SELECT id FROM chunk WHERE kb = $1 LIMIT 500)`.
+On protected tables a column read by an assignment or expression needs `Read`
+on that column. `CURRENT_TIMESTAMP` and JSON path functions are not provided;
+pass timestamps and JSON values as parameters.
+
+`POST /v1/sql?budget_ms=N` (and `.../sql/transactions/{handle}/execute?budget_ms=N`)
+bounds one request: when the budget expires, the statement is canceled and
+nothing is committed, and the response is an error naming the budget. A request
+whose client disconnects is canceled the same way. A request that already
+committed is always reported as committed. Budgets above 600,000 ms are capped.
+gRPC `ExecuteSql`/`ExecuteSqlTransaction` honor the standard gRPC deadline
+(`grpc-timeout`), and ChironWire cancels a connection's in-flight SQL and text
+search when the connection closes.
 `ALTER TABLE ... ADD COLUMN` supports nullable columns, `NOT NULL`, static
 `DEFAULT`, and `CHECK`; existing rows are rewritten atomically. A required
 column without a non-null default is rejected when the table already has rows.
@@ -642,7 +718,7 @@ released.
 | `POST /collections/{collection}/search` | `search`; dense search request, returning `{ "hits": [...] }` without internal candidate counts. |
 | `PUT /collections/{collection}/points` | `update`; `{ "points": [...], "wait": true }`. Only updates existing authorized IDs; returns `{ "updated": N }`. |
 | `POST /collections/{collection}/points/delete` | `delete`; `{ "ids": [...] }`. A mixed authorized/unauthorized explicit batch fails atomically. |
-| `POST /collections/{collection}/points/delete/filter` | `delete`; `{ "filter": {...} }`. Evaluates only the write-authorized domain. Returns `{ "deleted": N }`. |
+| `POST /collections/{collection}/points/delete/filter` | `delete`; `{ "filter": {...} }`, or `{ "match_all": true }` for every point. Evaluates only the write-authorized domain. Returns `{ "deleted": N }`. |
 | `GET /collections/{collection}/security/revision` | `grants_manage`; current policy revision. |
 | `PUT /collections/{collection}/security/objects/{id}/grants` | `grants_manage`; `{ "expected_revision": N, "value": { "grants": [...], "parent": null } }`. |
 | `PUT /collections/{collection}/security/objects/{id}/labels` | `labels_manage`; `{ "expected_revision": N, "value": { "labels": {...}, "properties": {...} } }`. |
@@ -769,9 +845,16 @@ Dense vector persistence is approximate: current LS-VEC sealed segments use
 scaled-f16 components, decoded to f32 when returned. Sealing or compaction can
 therefore change vector component bits, including with `quantization: null`.
 That field does not promise lossless f32 persistence. Keep original embeddings
-outside ChironDB when exact reconstruction is required. Search-quality/recall
-validation is separate from bit-for-bit storage fidelity; payloads and temporal
-float64 observations do not use this vector encoding.
+outside ChironDB when exact reconstruction is required (for example in a
+nullable `VECTOR(n)` column of a native SQL table). Measured on 1,024-d vectors
+in `[0, 1)`, the largest absolute component error after sealing was 2.4e-4.
+Search-quality/recall validation is separate from bit-for-bit storage fidelity;
+payloads and temporal float64 observations do not use this vector encoding.
+
+To export many vectors (for example to rebuild an application-side index), use
+gRPC `Scroll`: vectors travel as packed `float` fields. Measured locally on
+25,000 × 1,024-d points, gRPC `Scroll` with `limit=5000` moved 103 MB in 0.26 s;
+HTTP JSON scroll with vectors moved 495 MB in 5.2 s.
 
 Optional write bounds, all unset (unbounded) by default and fixed once the
 collection exists:
@@ -794,6 +877,32 @@ curl --fail -X POST http://127.0.0.1:7401/v1/collections \
   -H 'Content-Type: application/json' \
   -d '{"name":"ranked","vector_dim":3,"metric":"dot","max_vector_norm":100.0}'
 ```
+
+### Text-only collections and text analyzers
+
+`"vector_dim": 0` creates a text-only collection: points carry a payload and no
+dense vector (`"vector": []`). They support text search, filters, count,
+scroll, delete-by-filter, snapshots and the graph overlay; dense search and
+dense vectors are rejected, as are HNSW, quantization, `recall_sla`,
+`max_vector_norm` and named-vector settings. Use one for rows that must be
+searchable by words before (or without) an embedding.
+
+`"text_analyzer"` fixes, at creation, how BM25 turns payload text and text
+queries into terms:
+
+- `standard` (default): split on non-alphanumeric characters, ASCII lowercase.
+- `english`: possessive `'s` removal, Unicode lowercase, diacritic folding,
+  the Lucene English stop words and the Snowball English (Porter2) stemmer, so
+  `refunds` matches `refund` and `café` matches `cafe`.
+
+```bash
+curl --fail -X POST http://127.0.0.1:7401/v1/collections \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"chunk_text","vector_dim":0,"text_analyzer":"english"}'
+```
+
+The analyzer applies to `text_hybrid_search` ranking. Payload text filters
+(`{"field": {"text": "..."}}`) keep the standard tokenizer.
 
 Legacy `hnsw_m`, `hnsw_ef_construction` and `hnsw_ef_search` fields retain
 zero-as-default compatibility. A supplied `hnsw_m=1` is invalid and is rejected
@@ -928,6 +1037,19 @@ curl --fail -X POST http://127.0.0.1:7401/v1/collections/products/points/delete/
   -d '{"filter":{"category":"archived"}}'
 ```
 
+A filter that matches every point (`{}`, `null`, a non-object value, or no
+`filter` field) returns `400` instead of deleting the collection's contents.
+To delete every point, opt in explicitly and leave the filter out:
+
+```bash
+curl --fail -X POST http://127.0.0.1:7401/v1/collections/products/points/delete/filter \
+  -H 'Content-Type: application/json' \
+  -d '{"match_all":true}'
+```
+
+`match_all: true` together with a non-empty filter returns `400` because the
+intent is ambiguous. gRPC and ChironWire apply the same rule.
+
 ## Additional copy-paste request bodies
 
 The examples below are the complete raw JSON body to paste into Postman or
@@ -1020,7 +1142,9 @@ redefining the scoring corpus. Payload changes and deletes update the text index
 
 `query`, `text_field`, and `k` are required. Query text is limited to
 8,192 UTF-8 bytes; `k=0` returns no hits. `filter` and `budget_ms` are optional;
-the default search budget is 30,000 milliseconds.
+the default search budget is 30,000 milliseconds. A client that disconnects
+stops its search. The collection's `text_analyzer` applies to both the indexed
+text and the query.
 Unknown fields, including graph and named-vector options, are rejected. Ranking
 scores are not probabilities. On the legacy router, `degraded=true` means the
 search was interrupted or exhausted its budget. Existing `hybrid_search` sparse
@@ -1766,6 +1890,86 @@ types in `chirondb-types/src/model.rs` before using them operationally.
   safe, while `GET /health` and `GET /v1/health` return a degraded status and
   HTTP `503` until the process is repaired or restarted.
 - Other server-side failures return `500` with a JSON error body.
+
+### Error body and codes
+
+Every JSON-API error body has the same shape. `error` is the human-readable
+text (unchanged from earlier releases; do not parse it) and the HTTP status is
+unchanged too. The machine-readable fields are:
+
+```json
+{
+  "error": "invalid request: unique constraint t3_name_key violated",
+  "code": "sql.unique_violation",
+  "sqlstate": "23505",
+  "constraint": "t3_name_key",
+  "retryable": false
+}
+```
+
+- `code` — stable dotted code; branch on this.
+- `sqlstate` — PostgreSQL SQLSTATE, present only for SQL errors.
+- `constraint` — present when the engine knows the violated constraint.
+- `retryable` — `true` when the same request can succeed if sent again later
+  (serialization conflicts, memory pressure, lock or budget timeouts, startup,
+  shutdown, rate limits); `false` for permanent failures.
+
+Graph, ChironQL and transaction errors keep their existing extra fields
+(`message`, `retry_after_ms`, `transaction_id`, `hint`, …).
+
+| `code` | `sqlstate` | `retryable` | HTTP |
+| --- | --- | --- | --- |
+| `sql.unique_violation` | `23505` | no | 400 |
+| `sql.foreign_key_violation` | `23503` | no | 400 |
+| `sql.restrict_violation` | `23001` | no | 400 |
+| `sql.not_null_violation` | `23502` | no | 400 |
+| `sql.check_violation` | `23514` | no | 400 |
+| `sql.serialization_failure` | `40001` | yes | 400 |
+| `sql.syntax_error` | `42601` | no | 400 |
+| `sql.feature_not_supported` | `0A000` | no | 400 |
+| `sql.undefined_table` | `42P01` | no | 400 |
+| `sql.undefined_column` | `42703` | no | 400 |
+| `sql.undefined_object` | `42704` | no | 400 |
+| `sql.duplicate_table` | `42P07` | no | 400 |
+| `sql.duplicate_column` | `42701` | no | 400 |
+| `sql.duplicate_object` | `42710` | no | 400 |
+| `sql.dependent_objects_still_exist` | `2BP01` | no | 400 |
+| `sql.cardinality_violation` | `21000` | no | 400 |
+| `sql.row_precondition_failed` | — | no | 409 |
+| `sql.resource_exhausted.operator_memory` | `53200` | no | 507 |
+| `sql.resource_exhausted.write_set` | `53200` | no | 507 |
+| `sql.resource_exhausted.memory_pressure` | `53200` | yes | 507 |
+| `sql.limit_exceeded` | `53200` | no | 507 |
+| `sql.lock_timeout` | `55P03` | yes | 507 |
+| `request.budget_exceeded` (`?budget_ms`) | `57014` | yes | 507 |
+| `request.timeout` | — | yes | 507 |
+| `request.canceled` | — | no | 400 |
+| `request.invalid` | — | no | 400 / 422 |
+| `request.duplicate_key` | — | no | 409 |
+| `request.too_large` | — | no | 413 |
+| `request.unsupported_media_type` | — | no | 415 |
+| `request.overloaded`, `request.rate_limited` | — | yes | 429 |
+| `resource.exhausted` | — | no | 507 |
+| `collection.not_found`, `point.not_found` | — | no | 404 |
+| `collection.already_exists` | — | no | 400 |
+| `collection.invalid_name`, `vector.dimension_mismatch` | — | no | 400 |
+| `collection.quota_exceeded` | — | no | 403 |
+| `security.unauthenticated` | — | no | 401 |
+| `security.forbidden` | — | no | 403 |
+| `audit.unavailable` | — | no | 503 |
+| `server.starting`, `server.shutting_down` | — | yes | 503 |
+| `storage.wal_unavailable`, `storage.data_dir_locked` | — | no | 503 |
+| `transaction.outcome_unknown` | — | no | 503 |
+| `transaction.rejected` | — | no | 409 |
+| `storage.wal_corruption`, `storage.segment_corruption`, `internal.io`, `internal.json` | — | no | 500 |
+
+Graph errors use their `graph.*` codes and `security.*` codes keep their
+existing meaning. Since 0.7.0, error bodies that used to be plain text (`401
+unauthorized`, `403 forbidden`, `429 rate limit exceeded` / `server overloaded`,
+`503 audit unavailable`, and axum's `400`/`413`/`415`/`422` request-body
+rejections) are this JSON shape with the same status and the same `error`
+text. On the protected profile the body stays `{"error":{"code":"security.*"}}`
+by design and adds only `"retryable": true` when retrying can succeed.
 - The deprecated GaussDB routes and authentication names are compatibility
   aliases over the same engine; they do not create a second data format.
 

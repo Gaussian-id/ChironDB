@@ -288,6 +288,7 @@ fn duplicate_projection_waits_for_pending_group_durability() {
             None,
             projection().details,
             false,
+            false,
         )
     });
     let deadline = Instant::now() + Duration::from_secs(2);

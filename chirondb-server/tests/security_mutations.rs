@@ -25,6 +25,7 @@ fn setup() -> (TempDir, Db) {
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     })
     .unwrap();
     db.upsert("docs", vec![point("a", "acme"), point("b", "globex")])
@@ -84,8 +85,12 @@ fn cross_read_must_not_authorize_foreign_filtered_delete() {
     let (_dir, db) = setup();
     let scope =
         TenantScope::tenant("reader-writer-a", "acme").with_capability(TenantCapability::CrossRead);
-    let outcome =
-        db.delete_by_filter_scoped("docs", &Filter(json!({"tenant_id":"globex"})), &scope);
+    let outcome = db.delete_by_filter_scoped(
+        "docs",
+        &Filter(json!({"tenant_id":"globex"})),
+        false,
+        &scope,
+    );
     eprintln!(
         "filtered delete outcome={outcome:?}; owner_after={:?}",
         owner(&db)

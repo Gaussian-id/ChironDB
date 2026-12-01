@@ -63,6 +63,9 @@ message CollectionConfig {
   optional float max_vector_norm = 13;
   optional uint32 max_sparse_nnz = 14;
   optional float max_sparse_weight = 15;
+  // BM25 text analyzer: "" or "standard" (default) and "english". Fixed at
+  // creation. vector_dim = 0 creates a text-only collection.
+  string text_analyzer = 16;
 }
 
 message CreateCollectionRequest {
@@ -148,7 +151,11 @@ message SetPayloadResponse {
 
 message DeleteByFilterRequest {
   string collection = 1;
+  // Empty means no filter. A filter that matches every point (empty, `{}`,
+  // `null` or non-object) is rejected unless `match_all` is true.
   string filter_json = 2;
+  // Explicit opt-in to delete every point; rejected with a non-empty filter.
+  bool match_all = 3;
 }
 
 message DeleteByFilterResponse {

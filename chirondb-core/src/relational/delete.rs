@@ -25,7 +25,7 @@ pub(super) fn all_if_unreferenced(
     let mut deleted = Vec::<u64>::new();
     for row in row_security::visible_rows(table, sequence, state.request_identity.as_deref()) {
         check_sql_cancelled()?;
-        let (row_id, values) = row?;
+        let (row_id, _) = row?;
         let current_capacity = deleted.capacity();
         let next_capacity = if deleted.len() == current_capacity {
             current_capacity
@@ -35,15 +35,15 @@ pub(super) fn all_if_unreferenced(
         } else {
             current_capacity
         };
-        // Bound the resident identity buffer, its growth overlap and the one
-        // row decoded by the iterator. No payload survives this iteration.
+        // Bound the resident identity buffer and its growth overlap. The row
+        // decoded by the iterator is dropped here and is not charged: a row
+        // the server accepted must stay deletable however wide it is.
         let slots = next_capacity.saturating_add(if next_capacity == current_capacity {
             0
         } else {
             current_capacity
         });
-        let mut peak = slots.saturating_mul(std::mem::size_of::<u64>());
-        charge_query_operator_row(&mut peak, &values)?;
+        charge_query_operator_bytes(&mut 0, slots.saturating_mul(std::mem::size_of::<u64>()))?;
         if next_capacity != current_capacity {
             deleted
                 .try_reserve_exact(next_capacity - deleted.len())

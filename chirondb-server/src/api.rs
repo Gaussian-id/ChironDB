@@ -275,12 +275,53 @@ pub fn router_with_options(db: Db, auth: AuthConfig, options: ServerOptions) -> 
             shutdown_db,
             shutdown_admission,
         ))
+        .layer(middleware::map_response(json_error_bodies))
         .layer(middleware::map_response(security_headers))
+}
+
+/// Error bodies that axum's extractors (or any other layer) write as plain
+/// text become the JSON error shape, so every JSON-API error carries `code`.
+/// The status and the message text are unchanged.
+async fn json_error_bodies(response: Response) -> Response {
+    let status = response.status();
+    let plain_text = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/plain"));
+    if !(status.is_client_error() || status.is_server_error()) || !plain_text {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
+        let reason = status.canonical_reason().unwrap_or("request failed");
+        return (
+            status,
+            Json(json!({ "error": reason, "code": "internal.error" })),
+        )
+            .into_response();
+    };
+    let message = String::from_utf8_lossy(&bytes);
+    let (code, retryable) = match status {
+        StatusCode::UNAUTHORIZED => ("security.unauthenticated", false),
+        StatusCode::FORBIDDEN => ("security.forbidden", false),
+        StatusCode::NOT_FOUND => ("request.not_found", false),
+        StatusCode::PAYLOAD_TOO_LARGE => ("request.too_large", false),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => ("request.unsupported_media_type", false),
+        StatusCode::TOO_MANY_REQUESTS => ("request.rate_limited", true),
+        StatusCode::SERVICE_UNAVAILABLE => ("server.unavailable", true),
+        status if status.is_client_error() => ("request.invalid", false),
+        _ => ("internal.error", false),
+    };
+    parts.headers.remove(axum::http::header::CONTENT_TYPE);
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    let body = Json(json!({ "error": message, "code": code, "retryable": retryable }));
+    (parts, body).into_response()
 }
 
 /// Baseline response hardening for every HTTP response, including errors
 /// produced by the auth and shutdown layers.
-async fn security_headers(mut response: Response) -> Response {
+pub(crate) async fn security_headers(mut response: Response) -> Response {
     let headers = response.headers_mut();
     headers.insert(
         axum::http::header::X_CONTENT_TYPE_OPTIONS,
@@ -294,7 +335,7 @@ async fn security_headers(mut response: Response) -> Response {
 }
 
 /// HSTS is only meaningful (and only safe to send) on a TLS listener.
-async fn strict_transport_security(mut response: Response) -> Response {
+pub(crate) async fn strict_transport_security(mut response: Response) -> Response {
     response.headers_mut().insert(
         axum::http::header::STRICT_TRANSPORT_SECURITY,
         HeaderValue::from_static("max-age=31536000"),
@@ -375,7 +416,17 @@ pub async fn serve_with_options_until(
     shutdown: CancellationToken,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
-    axum::serve(listener, router_with_options(db, auth, options))
+    serve_router_until(listener, router_with_options(db, auth, options), shutdown).await
+}
+
+/// Serve `router` on an already-bound listener until `shutdown`. The server
+/// uses this to answer from [`crate::startup_gate`] before the database opens.
+pub async fn serve_router_until(
+    listener: TcpListener,
+    router: Router,
+    shutdown: CancellationToken,
+) -> std::io::Result<()> {
+    axum::serve(listener, router)
         .with_graceful_shutdown(shutdown.cancelled_owned())
         .await
 }
@@ -439,6 +490,26 @@ pub async fn serve_tls_config_with_options_until(
     shutdown: CancellationToken,
     drain_timeout: Duration,
 ) -> std::io::Result<()> {
+    let listener = TcpListener::bind(addr).await?;
+    serve_tls_router_until(
+        listener,
+        tls,
+        tls_router_with_options(db, auth, options),
+        shutdown,
+        drain_timeout,
+    )
+    .await
+}
+
+/// TLS form of [`serve_router_until`]: connections still open at `shutdown`
+/// get `drain_timeout` to finish.
+pub async fn serve_tls_router_until(
+    listener: TcpListener,
+    tls: crate::tls::ReloadingTlsConfig,
+    router: Router,
+    shutdown: CancellationToken,
+    drain_timeout: Duration,
+) -> std::io::Result<()> {
     let config = RustlsConfig::from_config(tls.server_config());
     let handle = axum_server::Handle::new();
     let shutdown_handle = handle.clone();
@@ -446,9 +517,9 @@ pub async fn serve_tls_config_with_options_until(
         shutdown.cancelled().await;
         shutdown_handle.graceful_shutdown(Some(drain_timeout));
     });
-    axum_server::bind_rustls(addr, config)
+    axum_server::from_tcp_rustls(listener.into_std()?, config)?
         .handle(handle)
-        .serve(tls_router_with_options(db, auth, options).into_make_service())
+        .serve(router.into_make_service())
         .await
 }
 
@@ -500,9 +571,18 @@ fn sql_owned_response(response: crate::SqlResponse) -> Response {
     }
 }
 
+/// `?budget_ms=N` bounds one SQL request. The request is canceled (and
+/// nothing is committed) when the budget expires or the client disconnects.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SqlBudgetQuery {
+    budget_ms: Option<u64>,
+}
+
 async fn sql_execute(
     State(state): State<AppState>,
     Extension(permission): Extension<Permission>,
+    Query(budget): Query<SqlBudgetQuery>,
     Json(request): Json<chirondb_core::SqlExecutionRequest>,
 ) -> Response {
     if let Err(error) = crate::sql_security::authorize_request(&state.db, &permission, &request) {
@@ -514,9 +594,14 @@ async fn sql_execute(
         transport: "http".to_string(),
         request_id: request.retry_id.clone(),
     };
-    match state
-        .db
-        .execute_sql_with_audit_owned(request, &audit_context)
+    let db = state.db.clone();
+    match crate::request_cancel::run_cancellable(
+        crate::request_cancel::budget_from_millis(budget.budget_ms),
+        move |cancelled| {
+            db.execute_sql_with_audit_cancellable_owned(request, &audit_context, cancelled)
+        },
+    )
+    .await
     {
         Ok(response) => sql_owned_response(response),
         Err(error) => ApiError::from(error).into_response(),
@@ -541,6 +626,7 @@ async fn sql_transaction_execute(
     State(state): State<AppState>,
     Path(handle): Path<String>,
     Extension(permission): Extension<Permission>,
+    Query(budget): Query<SqlBudgetQuery>,
     Json(request): Json<chirondb_core::SqlExecutionRequest>,
 ) -> Response {
     if let Err(error) = crate::sql_security::authorize_request(&state.db, &permission, &request) {
@@ -552,9 +638,19 @@ async fn sql_transaction_execute(
         transport: "http".to_string(),
         request_id: request.retry_id.clone(),
     };
-    match state
-        .db
-        .execute_sql_transaction_owned(&handle, request, &audit_context)
+    let db = state.db.clone();
+    match crate::request_cancel::run_cancellable(
+        crate::request_cancel::budget_from_millis(budget.budget_ms),
+        move |cancelled| {
+            db.execute_sql_transaction_cancellable_owned(
+                &handle,
+                request,
+                &audit_context,
+                cancelled,
+            )
+        },
+    )
+    .await
     {
         Ok(response) => sql_owned_response(response),
         Err(error) => ApiError::from(error).into_response(),
@@ -622,11 +718,12 @@ async fn create_collection(
 ) -> Result<Json<CollectionConfig>, Response> {
     let db = &state.db;
     if !perm.allows_collection(&config.name) {
-        return Err((
+        return Err(coded_error(
             StatusCode::FORBIDDEN,
             "collection is outside the principal allowlist",
-        )
-            .into_response());
+            "security.forbidden",
+            false,
+        ));
     }
     if let Some(limit) = perm.max_collections {
         let current_count = if perm.is_restricted() {
@@ -641,7 +738,9 @@ async fn create_collection(
             return Err((
                 StatusCode::FORBIDDEN,
                 Json(serde_json::json!({
-                    "error": format!("collection quota exceeded: limit is {limit}")
+                    "error": format!("collection quota exceeded: limit is {limit}"),
+                    "code": "collection.quota_exceeded",
+                    "retryable": false,
                 })),
             )
                 .into_response());
@@ -1317,10 +1416,15 @@ async fn text_hybrid_search(
     Json(request): Json<crate::TextHybridSearchRequest>,
 ) -> Result<Json<crate::SearchResponse>, ApiError> {
     let scope = perm.tenant_scope(perm.id.clone());
-    let response = run_blocking(move || {
-        state
-            .db
-            .text_hybrid_search_scoped(&collection, request, &scope)
+    // A disconnected client stops its search; `budget_ms` in the body still
+    // bounds it while the client waits.
+    let response = crate::request_cancel::run_cancellable(None, move |cancelled| {
+        state.db.text_hybrid_search_request_cancellable_scoped(
+            &collection,
+            request,
+            &scope,
+            &cancelled,
+        )
     })
     .await?;
     Ok(Json(response))
@@ -1598,9 +1702,12 @@ async fn delete_by_filter(
     Json(request): Json<DeleteByFilterRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let scope = perm.tenant_scope(perm.id.clone());
-    let deleted = state
-        .db
-        .delete_by_filter_scoped(&collection, &request.filter, &scope)?;
+    let deleted = state.db.delete_by_filter_scoped(
+        &collection,
+        &request.filter,
+        request.match_all,
+        &scope,
+    )?;
     Ok(Json(json!({ "deleted": deleted })))
 }
 
@@ -2184,6 +2291,7 @@ impl IntoResponse for ApiError {
                         "error": "forbidden",
                         "code": "graph.permission_denied",
                         "message": message,
+                        "retryable": false,
                     })),
                 )
                     .into_response();
@@ -2211,7 +2319,8 @@ impl IntoResponse for ApiError {
             GaussError::CollectionExists(_)
             | GaussError::DimensionMismatch { .. }
             | GaussError::InvalidCollectionName(_)
-            | GaussError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+            | GaussError::InvalidRequest(_)
+            | GaussError::Sql(_) => StatusCode::BAD_REQUEST,
             GaussError::Graph(error) => graph_http_status(error.code),
             GaussError::ResourceExhausted(_) | GaussError::SqlLimitExceeded(_) => {
                 StatusCode::INSUFFICIENT_STORAGE
@@ -2232,37 +2341,73 @@ impl IntoResponse for ApiError {
         );
         let body = match &error {
             GaussError::Security(security) => {
-                Json(json!({ "code": security.code(), "error": security.to_string() }))
+                json!({ "code": security.code(), "error": security.to_string() })
             }
-            GaussError::Graph(graph) => Json(json!({
+            GaussError::Graph(graph) => json!({
                 "error": graph.to_string(),
                 "code": graph.code.as_str(),
                 "message": graph.message,
                 "item_index": graph.item_index,
                 "retry_after_ms": graph.retry_after_ms,
-            })),
-            GaussError::CommitRejected { transaction_id } => Json(json!({
+            }),
+            GaussError::CommitRejected { transaction_id } => json!({
                 "error": error.to_string(), "code": "transaction.rejected",
                 "transaction_id": transaction_id, "retryable": false,
-            })),
-            GaussError::CommitOutcomeUnknown { transaction_id } => Json(json!({
+            }),
+            GaussError::CommitOutcomeUnknown { transaction_id } => json!({
                 "error": error.to_string(),
                 "code": "transaction.outcome_unknown",
                 "transaction_id": transaction_id,
-            })),
+            }),
             GaussError::WalUnavailable(message)
                 if message.starts_with("server is shutting down") =>
             {
-                Json(json!({
+                json!({
                     "error": "server is shutting down",
                     "code": "server.shutting_down",
                     "retryable": true,
-                }))
+                })
             }
-            _ => Json(json!({ "error": error.to_string() })),
+            _ => json!({ "error": error.to_string() }),
         };
-        (status, body).into_response()
+        (status, Json(with_error_detail(body, error.detail()))).into_response()
     }
+}
+
+/// Adds the core classification ([`GaussError::detail`]) to a JSON error body.
+/// Fields the body already has, such as `error` and an existing `code`, stay.
+pub(crate) fn with_error_detail(
+    mut body: serde_json::Value,
+    detail: chirondb_core::error::ErrorDetail<'_>,
+) -> serde_json::Value {
+    if let Some(object) = body.as_object_mut() {
+        object.entry("code").or_insert_with(|| detail.code.into());
+        if let Some(sqlstate) = detail.sqlstate {
+            object.insert("sqlstate".into(), sqlstate.into());
+        }
+        if let Some(constraint) = detail.constraint {
+            object.insert("constraint".into(), constraint.into());
+        }
+        object
+            .entry("retryable")
+            .or_insert_with(|| detail.retryable.into());
+    }
+    body
+}
+
+/// JSON body for an error answered outside [`ApiError`], e.g. by the auth
+/// layer: `{"error": <text>, "code": <code>, "retryable": <bool>}`.
+pub(crate) fn coded_error(
+    status: StatusCode,
+    message: &str,
+    code: &'static str,
+    retryable: bool,
+) -> Response {
+    (
+        status,
+        Json(json!({ "error": message, "code": code, "retryable": retryable })),
+    )
+        .into_response()
 }
 
 fn graph_http_status(code: chirondb_types::graph::GraphErrorCode) -> StatusCode {
@@ -2383,6 +2528,32 @@ mod tests {
                 axum::http::StatusCode::INSUFFICIENT_STORAGE
             );
         }
+    }
+
+    #[tokio::test]
+    async fn operator_budget_507_carries_its_code() {
+        let error = GaussError::SqlLimitExceeded(format!(
+            "{} 1024 bytes",
+            chirondb_core::error::messages::SQL_OPERATOR_MEMORY_PREFIX
+        ));
+        let response = ApiError::from(error).into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::INSUFFICIENT_STORAGE
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": "resource exhausted: SQL operator memory budget exceeds 1024 bytes",
+                "code": "sql.resource_exhausted.operator_memory",
+                "sqlstate": "53200",
+                "retryable": false,
+            })
+        );
     }
 
     #[test]

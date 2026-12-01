@@ -14,6 +14,8 @@ type RowChain<'a> = (u64, ChainRead<'a>);
 #[cfg(test)]
 thread_local! {
     pub(super) static VISIBLE_ROW_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Point resolutions of one row identity to its visible version.
+    pub(super) static ROW_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone, Debug, Default)]
@@ -28,6 +30,11 @@ pub(super) struct RowStore {
     modified_at: u64,
     disk_base: bool,
     base_sequence: u64,
+    /// In-memory identity of this store's history, never persisted. Clones
+    /// (snapshots, copy-on-write forks) share it; a store built from scratch
+    /// (restore, table rewrite) gets a new one. A checkpoint may keep the
+    /// post-capture overlay only of a store that descends from its capture.
+    lineage: Arc<()>,
 }
 
 pub(super) struct OrderedRowReader<'a> {
@@ -37,6 +44,8 @@ pub(super) struct OrderedRowReader<'a> {
 
 impl OrderedRowReader<'_> {
     pub(super) fn visible(&mut self, id: u64, snapshot: u64) -> Result<Option<RowVersion>> {
+        #[cfg(test)]
+        ROW_RESOLUTIONS.with(|resolutions| resolutions.set(resolutions.get() + 1));
         if let Some(versions) = self.store.delta.get(&id) {
             return Ok(visible_version(versions, snapshot).cloned());
         }
@@ -145,6 +154,103 @@ impl RowStore {
         *self = restored;
     }
 
+    /// The store after installing `restored`, the checkpoint image of
+    /// `captured` at `sequence`, while keeping every change committed after
+    /// the capture. Returns the rows whose overlay was kept, or `None` when
+    /// this store does not descend from `captured` or the checkpoint reused
+    /// the captured store itself; the caller then keeps the live store.
+    ///
+    /// A kept row keeps its complete live chain, which overrides the base for
+    /// that row, so every snapshot resolves it exactly as before. A row whose
+    /// versions all begin and end at or before `sequence` is identical in the
+    /// image, which already holds the ended versions it must close.
+    pub(super) fn with_base_keeping_overlay(
+        &self,
+        restored: Self,
+        sequence: u64,
+        captured: &Self,
+    ) -> Result<Option<(Self, Vec<u64>)>> {
+        if !Arc::ptr_eq(&self.lineage, &captured.lineage)
+            || Arc::ptr_eq(&restored.lineage, &captured.lineage)
+        {
+            return Ok(None);
+        }
+        let after = |version: &RowVersion| {
+            version.begin > sequence || version.end.is_some_and(|end| end > sequence)
+        };
+        let mut next = restored;
+        next.reclaimed_before = next.reclaimed_before.max(self.reclaimed_before);
+        next.modified_at = self.modified_at;
+        next.lineage = Arc::clone(&self.lineage);
+        let mut kept = Vec::new();
+        for (id, versions) in &self.delta {
+            check_sql_cancelled()?;
+            let retired = self.retired.get(id);
+            if versions.iter().any(after) || retired.is_some_and(|chain| chain.iter().any(after)) {
+                next.delta.insert(*id, Arc::clone(versions));
+                kept.push(*id);
+            }
+        }
+        for (id, versions) in &self.retired {
+            check_sql_cancelled()?;
+            if !versions.iter().any(after) {
+                continue;
+            }
+            let retired = if versions.iter().all(after) {
+                Arc::clone(versions)
+            } else {
+                let mut chain = VersionChain::default();
+                for version in versions.iter().filter(|version| after(version)) {
+                    chain.push(version.clone())?;
+                }
+                Arc::new(chain)
+            };
+            next.retired.insert(*id, retired);
+            if !self.delta.contains_key(id) {
+                // Collected after the capture: the image may still hold the
+                // row, so an empty chain must keep shadowing it.
+                next.delta.insert(*id, Arc::new(VersionChain::default()));
+                kept.push(*id);
+            }
+        }
+        let bytes = next.delta.values().chain(next.retired.values()).fold(
+            memory::tree_bytes(next.delta.len())
+                .saturating_add(memory::tree_bytes(next.retired.len())),
+            |total, versions| total.saturating_add(memory::row_chain_bytes(versions)),
+        );
+        let mut charge = self.memory.sibling();
+        charge.prepare(bytes)?;
+        next.memory = charge;
+        Ok(Some((next, kept)))
+    }
+
+    /// The version that was current at `sequence` and the one current now,
+    /// for a row whose overlay a checkpoint kept.
+    pub(super) fn current_at_and_now(
+        &self,
+        id: u64,
+        sequence: u64,
+    ) -> (Option<&RowVersion>, Option<&RowVersion>) {
+        let chain = self.delta.get(&id);
+        let versions = chain.into_iter().flat_map(|chain| chain.iter()).chain(
+            self.retired
+                .get(&id)
+                .into_iter()
+                .flat_map(|chain| chain.iter()),
+        );
+        let mut at = None;
+        let mut now = None;
+        for version in versions {
+            if version.begin <= sequence && version.end.is_none_or(|end| end > sequence) {
+                at = Some(version);
+            }
+            if version.end.is_none() {
+                now = Some(version);
+            }
+        }
+        (at, now)
+    }
+
     pub(super) fn get(&self, id: &u64) -> Result<Option<ChainRead<'_>>> {
         if let Some(versions) = self.delta.get(id) {
             return Ok((!versions.is_empty()).then_some(ChainRead::Borrowed(&versions[..])));
@@ -157,6 +263,8 @@ impl RowStore {
     }
 
     pub(super) fn visible(&self, id: u64, snapshot: u64) -> Result<Option<RowVersion>> {
+        #[cfg(test)]
+        ROW_RESOLUTIONS.with(|resolutions| resolutions.set(resolutions.get() + 1));
         if let Some(versions) = self.delta.get(&id) {
             return Ok(visible_version(versions, snapshot).cloned());
         }
@@ -645,7 +753,8 @@ mod tests {
             &mut rewritten,
             &manifest,
             bases,
-            permit
+            permit,
+            None
         ));
         assert!(rewritten.tables["documents"].rows.is_empty());
         engine.checkpoint().unwrap();

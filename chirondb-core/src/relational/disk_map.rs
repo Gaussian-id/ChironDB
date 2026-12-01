@@ -5,6 +5,11 @@
 use super::{checkpoint::sort, segment, *};
 use serde::de::DeserializeOwned;
 const SCRATCH_PREFIX: &str = ".chiron-decisions-";
+/// Runs are merged only while the result stays within this many records. A
+/// segment's JSON metadata (Bloom filter and sparse directory) is capped at
+/// 16 MiB, which a run of about four million records no longer fits; an
+/// unbounded merge made the map refuse every insert from 2^22 entries on.
+const MAX_RUN_RECORDS: u64 = 1 << 20;
 mod checkpoint;
 mod cursor;
 pub(crate) use cursor::Cursor;
@@ -14,6 +19,9 @@ pub(crate) struct DiskMap {
     // Runs drop before the parent directory. Each reader owns its child run.
     levels: [Option<Arc<segment::SegmentReader>>; 64],
     directory: Arc<tempfile::TempDir>,
+    /// Fixed by the owner at creation: whether runs and merges are fsynced.
+    /// A published checkpoint fsyncs every run it links either way.
+    durability: crate::fs_util::Durability,
     checkpoint_generation: Option<Arc<segment::Generation>>,
     generation_pins: Vec<std::sync::Weak<segment::Generation>>,
     _pins_memory: wal_decode::MetadataCharge,
@@ -39,6 +47,17 @@ impl Batch {
 
 impl DiskMap {
     pub(crate) fn new(parent: &Path) -> Result<Self> {
+        Self::create(parent, crate::fs_util::Durability::Durable)
+    }
+
+    /// A map whose runs and merges skip file and directory fsync. Only for an
+    /// owner that rebuilds the map from its own durable source on every start
+    /// and never reopens the directory (see `audit::registry`).
+    pub(crate) fn scratch(parent: &Path) -> Result<Self> {
+        Self::create(parent, crate::fs_util::Durability::Scratch)
+    }
+
+    fn create(parent: &Path, durability: crate::fs_util::Durability) -> Result<Self> {
         let mut memory = wal_decode::MetadataCharge::default();
         memory.prepare(
             (parent.as_os_str().len() as u64)
@@ -54,6 +73,7 @@ impl DiskMap {
                     .prefix(SCRATCH_PREFIX)
                     .tempdir_in(parent)?,
             ),
+            durability,
             checkpoint_generation: None,
             generation_pins: Vec::new(),
             _pins_memory: wal_decode::MetadataCharge::default(),
@@ -94,8 +114,21 @@ impl DiskMap {
         &mut self,
         fill: impl FnOnce(&mut Batch) -> Result<()>,
     ) -> Result<()> {
+        self.insert_batch_capped(MAX_RUN_RECORDS, fill)
+    }
+
+    fn insert_batch_capped(
+        &mut self,
+        max_run_records: u64,
+        fill: impl FnOnce(&mut Batch) -> Result<()>,
+    ) -> Result<()> {
         let mut batch = Batch {
-            sorter: sort::Sorter::new(self.directory.path(), segment::SegmentKind::Index, 1)?,
+            sorter: sort::Sorter::with_durability(
+                self.directory.path(),
+                segment::SegmentKind::Index,
+                1,
+                self.durability,
+            )?,
             count: 0,
         };
         fill(&mut batch)?;
@@ -109,28 +142,53 @@ impl DiskMap {
                 .into_reader()?
                 .with_scratch_parent(Arc::clone(&self.directory)),
         );
-        let mut slot = 0;
-        while let Some(previous) = self.levels.get(slot).and_then(Option::as_ref) {
+        // Bit `slot` is set once that run has been merged into `reader`.
+        let mut merged = 0_u64;
+        let mut free = None;
+        for (slot, previous) in self.levels.iter().enumerate() {
+            let Some(previous) = previous else {
+                free = Some(slot);
+                break;
+            };
+            if previous
+                .metadata()
+                .record_count
+                .saturating_add(reader.metadata().record_count)
+                > max_run_records
+            {
+                // A full run is left as it is; the batch carries on upwards.
+                continue;
+            }
             let directory = tempfile::Builder::new()
                 .prefix("merge-")
                 .tempdir_in(self.directory.path())?;
             let path = directory.path().join("index.rseg");
-            segment::write_segment_stream(&path, segment::SegmentKind::Index, 1, || {
-                sort::Merge::readers(previous, &reader)
-            })?;
+            segment::write_segment_stream_as(
+                &path,
+                segment::SegmentKind::Index,
+                1,
+                self.durability,
+                || sort::Merge::readers(previous, &reader),
+            )?;
             reader = Arc::new(
                 segment::SegmentReader::open_scratch(&path, directory)?
                     .with_scratch_parent(Arc::clone(&self.directory)),
             );
-            slot += 1;
+            merged |= 1 << slot;
         }
-        if slot == self.levels.len() {
+        // No empty slot above: reuse the lowest one this batch absorbed.
+        let Some(target) = free.or_else(|| (merged != 0).then(|| merged.trailing_zeros() as usize))
+        else {
             return Err(sql_overloaded());
-        }
+        };
         crate::failpoint::check("transaction_decisions.before_publish")?;
         // Publish only after every replacement file is written and authenticated.
-        self.levels[slot] = Some(reader);
-        self.levels[..slot].fill(None);
+        for slot in 0..self.levels.len() {
+            if merged & (1 << slot) != 0 {
+                self.levels[slot] = None;
+            }
+        }
+        self.levels[target] = Some(reader);
         Ok(())
     }
 
@@ -179,7 +237,10 @@ impl DiskMap {
         mut keep: impl FnMut(&cursor::Record) -> Result<bool>,
     ) -> Result<()> {
         let mut input = self.cursor()?;
-        let mut replacement = Self::new(self.directory.path().parent().expect("map parent"))?;
+        let mut replacement = Self::create(
+            self.directory.path().parent().expect("map parent"),
+            self.durability,
+        )?;
         loop {
             let mut visited = 0;
             replacement.insert_batch(|batch| {
@@ -255,6 +316,110 @@ mod tests {
             drop(map);
             assert_eq!(pool.used(), 0);
             assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+        });
+    }
+
+    #[test]
+    fn full_runs_are_not_merged_again_and_every_key_stays_readable() {
+        memory::with_storage_pool(8 * 1024 * 1024, |pool| {
+            let parent = tempfile::tempdir().unwrap();
+            let mut map = DiskMap::new(parent.path()).unwrap();
+            for i in 0_u32..100 {
+                map.insert_batch_capped(4, |batch| batch.insert(&i.to_be_bytes(), &i))
+                    .unwrap();
+                let counts = map
+                    .levels
+                    .iter()
+                    .flatten()
+                    .map(|run| run.metadata().record_count);
+                assert!(counts.clone().all(|count| count <= 4));
+                assert_eq!(counts.sum::<u64>(), u64::from(i) + 1);
+            }
+            // 25 full runs: an unbounded merge would have left three.
+            assert_eq!(map.levels.iter().flatten().count(), 25);
+            for i in 0_u32..100 {
+                assert_eq!(map.get::<u32>(&i.to_be_bytes()).unwrap(), Some(i));
+            }
+            let keys: Vec<Vec<u8>> = map
+                .cursor()
+                .unwrap()
+                .map(|record| record.unwrap().key().to_vec())
+                .collect();
+            assert_eq!(
+                keys,
+                (0_u32..100)
+                    .map(|i| i.to_be_bytes().to_vec())
+                    .collect::<Vec<_>>()
+            );
+            // A duplicate that no merge sees is still caught by the ordered read.
+            map.insert_batch_capped(4, |batch| batch.insert(&0_u32.to_be_bytes(), &0_u32))
+                .unwrap();
+            assert!(map.cursor().unwrap().any(|record| record.is_err()));
+            drop(map);
+            assert_eq!(pool.used(), 0);
+        });
+    }
+
+    #[test]
+    fn every_slot_full_refuses_the_batch_and_keeps_installed_runs() {
+        memory::with_storage_pool(8 * 1024 * 1024, |_pool| {
+            let parent = tempfile::tempdir().unwrap();
+            let mut map = DiskMap::new(parent.path()).unwrap();
+            for i in 0_u32..64 {
+                map.insert_batch_capped(1, |batch| batch.insert(&i.to_be_bytes(), &i))
+                    .unwrap();
+            }
+            assert!(
+                map.insert_batch_capped(1, |batch| batch.insert(&64_u32.to_be_bytes(), &64_u32))
+                    .is_err()
+            );
+            for i in 0_u32..64 {
+                assert_eq!(map.get::<u32>(&i.to_be_bytes()).unwrap(), Some(i));
+            }
+        });
+    }
+
+    /// The audit registry inserts 512-entry batches of 41-byte keys. Before
+    /// the run cap, batch 8,192 (2^22 entries) and every later one failed.
+    #[test]
+    #[ignore = "five million inserts: about a minute in release"]
+    fn registry_shaped_map_grows_past_four_million_entries() {
+        memory::with_storage_pool(256 * 1024 * 1024, |_pool| {
+            let parent = tempfile::tempdir().unwrap();
+            let mut map = DiskMap::new(parent.path()).unwrap();
+            let value = "v".repeat(120);
+            let key = |i: u64| {
+                let mut key = [0_u8; 41];
+                key[1..9].copy_from_slice(&i.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
+                key[33..].copy_from_slice(&(!i).to_be_bytes());
+                key
+            };
+            let total = 5_000_192_u64;
+            for first in (0..total).step_by(512) {
+                map.insert_batch(|batch| {
+                    for i in first..first + 512 {
+                        batch.insert(&key(i), &value)?;
+                    }
+                    Ok(())
+                })
+                .unwrap_or_else(|error| panic!("batch at entry {first}: {error}"));
+            }
+            for i in [0, 1, 4_194_303, 4_194_304, total - 1] {
+                assert_eq!(
+                    map.get::<String>(&key(i)).unwrap().as_deref(),
+                    Some(&*value)
+                );
+            }
+            assert_eq!(map.get::<String>(&key(total)).unwrap(), None);
+            let runs = map.levels.iter().flatten();
+            assert!(
+                runs.clone()
+                    .all(|run| run.metadata().record_count <= MAX_RUN_RECORDS)
+            );
+            assert_eq!(
+                runs.map(|run| run.metadata().record_count).sum::<u64>(),
+                total
+            );
         });
     }
 
@@ -392,6 +557,45 @@ mod backing_tests {
     use super::*;
     use serde::ser::SerializeSeq;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Durable owners keep today's atomic-write syncs for every sort run,
+    /// merge output and their directories.
+    #[test]
+    fn durable_map_runs_and_merges_keep_file_and_directory_syncs() {
+        let parent = tempfile::tempdir().unwrap();
+        let recording = crate::fs_util::sync_log::record_under(parent.path());
+        let mut map = DiskMap::new(parent.path()).unwrap();
+        map.insert_batch(|batch| batch.insert(b"one", &1)).unwrap();
+        map.insert_batch(|batch| batch.insert(b"two", &2)).unwrap();
+        let synced = recording.synced();
+        let count = |directory: &str, file: bool| {
+            synced
+                .iter()
+                .filter(|path| {
+                    let (dir, is_file) = if path.to_string_lossy().ends_with(".tmp") {
+                        (path.parent().unwrap(), true)
+                    } else {
+                        (path.as_path(), false)
+                    };
+                    is_file == file
+                        && dir
+                            .file_name()
+                            .is_some_and(|name| name.to_string_lossy().starts_with(directory))
+                })
+                .count()
+        };
+        assert_eq!(
+            [
+                count(".chiron-relational-sort-", true),
+                count(".chiron-relational-sort-", false),
+                count("merge-", true),
+                count("merge-", false),
+            ],
+            [2, 2, 1, 1],
+            "{synced:?}"
+        );
+        assert_eq!(map.get::<u64>(b"one").unwrap(), Some(1));
+    }
 
     #[test]
     fn map_root_refusal_precedes_directory_creation() {

@@ -3,14 +3,15 @@
 //! Locks in:
 //!   - `Db::calibrate_collection` returns a monotone non-decreasing
 //!     `(ef_search, recall)` curve.
-//!   - After calibration, a search with `recall_target` picks a lower
-//!     `ef_search` than the static step calibrator would have picked when
-//!     the curve says a smaller value already meets the target.
+//!   - Diagnostic self-query calibration does not certify the SLA or silently
+//!     retune the default policy. External held-out queries check real recall.
 //!   - Calibration on a sub-HNSW-threshold (flat) collection short-circuits
 //!     to a single (k, 1.0) curve point.
 
 use chirondb::{CollectionConfig, Db, DistanceMetric, Point, SearchRequest};
 use serde_json::json;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 // Independent calibration fixtures share the process-wide storage quota.
@@ -31,8 +32,13 @@ fn lcg_vector(seed: u64, dim: usize) -> Vec<f32> {
         .collect()
 }
 
-fn build(n: usize, dim: usize) -> (TempDir, Db, &'static str) {
-    let _load = FIXTURE_LOAD.lock().expect("fixture load lock");
+fn build(n: usize, dim: usize) -> (TempDir, Db, &'static str, Vec<Point>) {
+    // The guard serializes setup and contains no shared fixture data; each case
+    // owns its TempDir and Db. Recovering this unit lock prevents one failed
+    // case from turning independent cases into mutex-poison failures.
+    let _load = FIXTURE_LOAD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = TempDir::new().expect("tempdir");
     let db = Db::open(dir.path()).expect("open db");
     let coll = "pc3_calibrate";
@@ -55,6 +61,7 @@ fn build(n: usize, dim: usize) -> (TempDir, Db, &'static str) {
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     })
     .expect("create collection");
 
@@ -67,17 +74,73 @@ fn build(n: usize, dim: usize) -> (TempDir, Db, &'static str) {
             payload: json!({"bucket": i % 8}),
         })
         .collect();
-    db.upsert(coll, points).unwrap();
-    (dir, db, coll)
+    db.upsert(coll, points.clone()).unwrap();
+    if n >= 10_000 {
+        // Debug graph construction is substantially slower than release. This
+        // bounded setup allowance does not change any recall assertion.
+        let setup_seconds = if cfg!(debug_assertions) { 600 } else { 120 };
+        let deadline = Instant::now() + Duration::from_secs(setup_seconds);
+        loop {
+            let status = db.index_status(coll).expect("index status");
+            if !status.build_in_flight && status.indexed_points == n {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "ANN fixture was not ready: {status:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    (dir, db, coll, points)
+}
+
+// Deliberately independent f64 cosine oracle. Sorting by ID only resolves exact
+// ties deterministically; the fixture's held-out queries have no boundary ties.
+fn exact_ids(points: &[Point], query: &[f32], k: usize) -> HashSet<String> {
+    let query_norm = query
+        .iter()
+        .map(|v| f64::from(*v).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    let mut scored: Vec<_> = points
+        .iter()
+        .map(|point| {
+            let norm = point
+                .vector
+                .iter()
+                .map(|v| f64::from(*v).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let dot = point
+                .vector
+                .iter()
+                .zip(query)
+                .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                .sum::<f64>();
+            (point.id.clone(), dot / (query_norm * norm))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    assert!(
+        scored[k - 1].1 - scored[k].1 > 1e-7,
+        "oracle boundary tie requires explicit tie treatment"
+    );
+    scored.into_iter().take(k).map(|(id, _)| id).collect()
 }
 
 #[test]
 fn calibration_returns_monotone_curve() {
     let dim = 64;
-    let (_dir, db, coll) = build(12_000, dim);
+    let (_dir, db, coll, _) = build(12_000, dim);
 
     let curve = db.calibrate_collection(coll, 10, 16).expect("calibrate");
     assert!(!curve.is_empty(), "curve must not be empty");
+    let lower_cost_estimate = chirondb::h2qg::ef_search_for_recall_target(10, 0.95, 12_000, dim);
+    assert!(
+        curve.iter().any(|(ef, _)| *ef == lower_cost_estimate),
+        "fitting must retain lower-cost candidates before validation"
+    );
 
     // Sorted ascending by ef_search.
     for w in curve.windows(2) {
@@ -105,7 +168,7 @@ fn calibration_returns_monotone_curve() {
 fn flat_collection_calibration_returns_perfect_recall_curve() {
     let dim = 32;
     let n = 500; // < HNSW_THRESHOLD (10_000) → flat mode
-    let (_dir, db, coll) = build(n, dim);
+    let (_dir, db, coll, _) = build(n, dim);
 
     let curve = db.calibrate_collection(coll, 5, 8).expect("calibrate");
     assert_eq!(curve.len(), 1, "flat-mode curve must have one point");
@@ -113,36 +176,57 @@ fn flat_collection_calibration_returns_perfect_recall_curve() {
 }
 
 #[test]
-fn search_after_calibration_uses_lower_ef_when_target_is_loose() {
-    // Calibrate, then search with recall_target=0.95. If the curve says ef=k
-    // already achieves >=0.95, the resolver should pick that smaller ef.
+fn calibrated_search_meets_target_on_independent_queries() {
     let dim = 64;
-    let (_dir, db, coll) = build(12_000, dim);
+    let k = 10;
+    let (_dir, db, coll, points) = build(12_000, dim);
+    db.calibrate_collection(coll, k, 16).expect("calibrate");
 
-    db.calibrate_collection(coll, 10, 16).expect("calibrate");
+    // These queries are not stored vectors or calibration probes. Returning k
+    // hits does not establish recall; compare every result to an exact oracle.
+    let queries = 32;
+    let mut matched = 0;
+    for seed in 90_000..90_000 + queries {
+        let query = lcg_vector(seed, dim);
+        let expected = exact_ids(&points, &query, k);
+        let response = db
+            .search(
+                coll,
+                SearchRequest {
+                    graph: None,
+                    vector: query,
+                    vector_name: None,
+                    k,
+                    filter: None,
+                    budget_ms: None,
+                    consistency: None,
+                    ef_search: None,
+                    recall_target: Some(0.95),
+                    with_payload: Some(false),
+                },
+            )
+            .expect("search");
+        let returned: HashSet<_> = response.hits.iter().map(|hit| hit.id.as_str()).collect();
+        assert_eq!(returned.len(), k, "short or duplicate results");
+        matched += expected
+            .iter()
+            .filter(|id| returned.contains(id.as_str()))
+            .count();
+    }
+    let mean = matched as f64 / (queries as usize * k) as f64;
+    assert!(
+        mean >= 0.95,
+        "held-out mean recall@{k} {mean:.6} < .95 ({matched} gold hits)"
+    );
+}
 
-    // Two queries: one with the loose target, one without — both should
-    // return valid hits and the loose-target search should be no slower
-    // than the strict one. We can't easily measure latency here, so just
-    // confirm correctness and recall stays at the target floor.
-    let query = lcg_vector(99_999, dim);
-
-    let loose = db
-        .search(
-            coll,
-            SearchRequest {
-                graph: None,
-                vector: query.clone(),
-                vector_name: None,
-                k: 10,
-                filter: None,
-                budget_ms: None,
-                consistency: None,
-                ef_search: None,
-                recall_target: Some(0.95),
-                with_payload: Some(false),
-            },
-        )
-        .unwrap();
-    assert_eq!(loose.hits.len(), 10);
+#[test]
+fn calibration_rejects_zero_query_count_or_zero_k() {
+    let (_dir, db, coll, _) = build(128, 8);
+    for (k, samples) in [(0, 8), (10, 0)] {
+        assert!(
+            db.calibrate_collection(coll, k, samples).is_err(),
+            "empty calibration is unverified, not perfect recall: k={k} samples={samples}"
+        );
+    }
 }

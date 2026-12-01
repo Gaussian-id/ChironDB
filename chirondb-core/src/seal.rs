@@ -137,6 +137,15 @@ pub struct SealConfig {
     pub end_lsn: u64,
 }
 
+impl SealIndexKind {
+    /// A text-only collection (vector_dim 0) has no dense vectors to route or
+    /// rerank. It seals the base store with the flat H2QG carrier, never the
+    /// IVF/RaBitQ/Vamana stages that would train on zero-length vectors.
+    pub(crate) fn for_vector_dim(self, vector_dim: usize) -> Self {
+        if vector_dim == 0 { Self::Hnsw } else { self }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SealMarker {
     pub version: u32,
@@ -1011,9 +1020,9 @@ fn build_segment_with_encodings<I: VectorInput + ?Sized>(
     mut resume: Option<&mut ResumableSeal<'_>>,
 ) -> Result<SealWrite> {
     check_build_cancellation(&resume)?;
-    if config.vector_dim == 0 {
+    if config.vector_dim == 0 && matches!(config.index_kind, SealIndexKind::Algorithm2) {
         return Err(GaussError::InvalidRequest(
-            "cannot seal zero-dimensional vectors".to_string(),
+            "text-only segments seal the flat carrier; Algorithm-2 needs dense vectors".to_string(),
         ));
     }
     if config.end_lsn < config.base_lsn {
@@ -1607,11 +1616,7 @@ fn read_marker_inner(path: &Path, external_diskann_len: Option<u64>) -> Result<S
     };
     let valid_file_set =
         unique_names && valid_graph_group && (hnsw_file_set || algorithm2_file_set);
-    if !matches!(marker.version, 4..=15)
-        || marker.vector_dim == 0
-        || marker.end_lsn < marker.base_lsn
-        || !valid_file_set
-    {
+    if !matches!(marker.version, 4..=15) || marker.end_lsn < marker.base_lsn || !valid_file_set {
         return Err(GaussError::SegmentCorruption {
             path: path.display().to_string(),
             message: "invalid sealed-segment marker metadata or file set".to_string(),

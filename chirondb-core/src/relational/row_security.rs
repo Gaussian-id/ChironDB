@@ -434,7 +434,9 @@ pub(super) fn returning(
                 QueryProjectionSource::RecordRef { id_column, .. } => *id_column,
                 // RETURNING projects only stored columns. A precomputed value
                 // has no field lineage to authorize, so it must not pass.
-                QueryProjectionSource::Scalar(_) => return Err(SecurityError::Forbidden.into()),
+                QueryProjectionSource::Scalar(_) | QueryProjectionSource::Expression(_) => {
+                    return Err(SecurityError::Forbidden.into());
+                }
             };
             if !policy::field_allowed(
                 record,

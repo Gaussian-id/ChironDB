@@ -408,6 +408,7 @@ mod tests {
         let transaction_id = original.sql.transaction_id.clone();
         let edge_ids = original.edge_ids.clone();
         drop(original);
+        db.persist_deferred_projections().unwrap();
         let before = std::fs::read(db.transaction_journal.dir().join("000000.gdwal")).unwrap();
         let count = db.transaction_journal.committed().unwrap().len();
         for capacity in [1, 4096] {

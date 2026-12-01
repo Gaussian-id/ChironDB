@@ -46,14 +46,15 @@ fn change_checkpoint(writer: &AuditWriter, change: impl FnOnce(&mut Checkpoint))
     let mut state = writer.state.lock().unwrap();
     let checkpoint = state
         .registry
-        .disk
+        .disk_mut()
+        .unwrap()
         .load_checkpoint::<Checkpoint>()
         .unwrap()
         .unwrap();
     checkpoint
         .consume(|mut checkpoint| {
             change(&mut checkpoint);
-            state.registry.disk.publish_checkpoint(&checkpoint)
+            state.registry.disk_mut()?.publish_checkpoint(&checkpoint)
         })
         .unwrap();
 }
@@ -194,12 +195,13 @@ fn cached_terminal_is_rechecked_against_current_authoritative_commit() {
     let mut state = writer.state.lock().unwrap();
     let checkpoint = state
         .registry
-        .disk
+        .disk_mut()
+        .unwrap()
         .load_checkpoint::<Checkpoint>()
         .unwrap()
         .unwrap();
     state.registry.disk =
-        crate::relational::disk_map::DiskMap::new(&root.path().join("audit")).unwrap();
+        Some(crate::relational::disk_map::DiskMap::new(&root.path().join("audit")).unwrap());
     let entry = registry::Entry::Terminal(registry::Terminal {
         operation_id: committed.prepare.transaction_id.to_string(),
         sequence: 1,
@@ -207,12 +209,14 @@ fn cached_terminal_is_rechecked_against_current_authoritative_commit() {
     });
     state
         .registry
-        .disk
+        .disk_mut()
+        .unwrap()
         .insert_batch(|batch| batch.insert(&entry.key(), &entry))
         .unwrap();
     state
         .registry
-        .disk
+        .disk_mut()
+        .unwrap()
         .publish_checkpoint(&*checkpoint)
         .unwrap();
     drop(state);
@@ -324,6 +328,7 @@ fn cached_orphan_intent_is_closed_once_and_keeps_original_context() {
             None,
             Value::Null,
             true,
+            false,
         )
         .unwrap();
     writer.checkpoint_recovery().unwrap();

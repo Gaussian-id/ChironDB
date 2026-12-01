@@ -45,8 +45,75 @@ mod frontend;
 mod memory;
 mod output;
 mod protected;
+mod request_audit;
 mod scram;
 pub use protected::handle_protected_connection;
+
+// Native CancelRequest sets an atomic flag from a separate connection. Keep
+// queued simple queries responsive to it without taking extra CPU work slots.
+async fn acquire_legacy_pg_work(
+    auth: &AuthConfig,
+    principal: &Permission,
+    cancelled: &AtomicBool,
+) -> Option<crate::auth::WorkPermit> {
+    let cancellation = async {
+        while !cancelled.load(Ordering::Acquire) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        permit = auth.begin_work(principal) => {
+            permit.filter(|_| !cancelled.load(Ordering::Acquire))
+        }
+        () = cancellation => None,
+    }
+}
+
+async fn write_legacy_work_error<W: AsyncWrite + Unpin>(
+    db: &Db,
+    principal: &Permission,
+    writer: &mut W,
+    cancelled: bool,
+) -> io::Result<()> {
+    let (operation, outcome, code, state, message) = if cancelled {
+        (
+            "pgwire_work_cancel",
+            "cancelled",
+            "query_cancelled",
+            "57014",
+            "canceling statement due to user request",
+        )
+    } else {
+        (
+            "pgwire_work_limit",
+            "denied",
+            "resource_exhausted",
+            "53300",
+            "server overloaded",
+        )
+    };
+    if db
+        .audit_access_event(
+            "resource",
+            operation,
+            outcome,
+            None,
+            &principal.id,
+            principal.tenant_id.as_deref(),
+            "pgwire",
+            None,
+            Some(code),
+        )
+        .is_err()
+    {
+        return write_audit_unavailable(writer).await;
+    }
+    write_error_response(writer, "ERROR", state, message, None).await
+}
+
+#[cfg(test)]
+#[path = "wire_postgres/work_admission_tests.rs"]
+mod work_admission_tests;
 
 /// Postgres v3.0 protocol version constant.
 pub const PROTOCOL_V3: u32 = 196_608; // 0x00030000
@@ -157,6 +224,9 @@ struct NativeExecutionInput<'a> {
     result_formats: &'a [i16],
     cancellation: Arc<AtomicBool>,
     memory: &'a memory::SessionMemory,
+    /// Outside an explicit transaction only: acknowledge the request
+    /// envelope as a read when the statement succeeds as a pure read.
+    read_ack: Option<&'a request_audit::ResponseGate>,
 }
 
 #[derive(Clone, Debug)]
@@ -379,7 +449,13 @@ where
         return Ok(());
     }
 
-    let mut writer = SessionWriter::new(writer, &credential_session);
+    // Every response byte passes the gate that settles the current frame's
+    // request envelope (grouped only for a successful pure read).
+    let gate = request_audit::ResponseGate::default();
+    let mut writer = SessionWriter::new(
+        request_audit::GatedWriter::new(writer, gate.clone()),
+        &credential_session,
+    );
     let _session_memory = match frontend::session(&memory) {
         Ok(memory) => memory,
         Err((state, message)) => {
@@ -453,6 +529,15 @@ where
         // A connection, prepared statement, or portal never grants lasting authority.
         writer.authorize()?;
 
+        // Append the request envelope before native execution or any cached
+        // result publication; the gate settles it before the response leaves.
+        // Existing RBAC and mutation audits still apply.
+        if gate.record(&db, &principal, msg_type).is_err() {
+            write_error_response(&mut writer, "FATAL", "58030", "audit unavailable", None).await?;
+            writer.flush().await?;
+            return Ok(());
+        }
+
         match msg_type {
             b'Q' => {
                 // Simple query. Strip trailing NUL.
@@ -489,7 +574,9 @@ where
                         None,
                     )
                     .await?;
-                } else if let Some(_work_permit) = auth.try_begin_work(&principal) {
+                } else if let Some(_work_permit) =
+                    acquire_legacy_pg_work(&auth, &principal, &backend.state.cancelled).await
+                {
                     match parse_deallocate_query(sql) {
                         Ok(Some(_))
                             if relational_transaction
@@ -557,18 +644,23 @@ where
                                 &mut writer,
                                 sql,
                                 backend.state.cancelled.clone(),
+                                Some(&gate),
                             )
                             .await?;
                         }
                     }
+                } else if backend.state.cancelled.load(Ordering::Acquire) {
+                    if let Some(transaction) = relational_transaction.as_mut() {
+                        transaction.failed = true;
+                    }
+                    write_legacy_work_error(&db, &principal, &mut writer, true).await?;
                 } else {
                     metrics::counter!(
                         "gaussdb_work_limited_requests_total",
                         "transport" => "pgwire"
                     )
                     .increment(1);
-                    write_error_response(&mut writer, "ERROR", "53300", "server overloaded", None)
-                        .await?;
+                    write_legacy_work_error(&db, &principal, &mut writer, false).await?;
                 }
                 let transaction_status =
                     relational_transaction.as_ref().map_or(b'I', |transaction| {
@@ -760,6 +852,7 @@ where
                             }
                         };
                     writer.authorize()?;
+                    let in_transaction = relational_transaction.is_some();
                     let response = if let Some(transaction) = relational_transaction.as_ref() {
                         db.execute_sql_transaction_cancellable_owned(
                             &transaction.handle,
@@ -776,6 +869,13 @@ where
                     };
                     match response {
                         Ok(response) => {
+                            // Statement class was checked Read above; a read
+                            // inside an explicit transaction still waits.
+                            if !in_transaction
+                                && request_audit::pure_read_results(&response.results)
+                            {
+                                gate.acknowledge_read();
+                            }
                             if let Some(columns) = output::prepare(
                                 &mut writer,
                                 native_result_columns(&response.results),
@@ -882,6 +982,12 @@ where
                             }
                         }
                     } else if let Some(response) = &portal.described_response {
+                        if relational_transaction.is_none()
+                            && portal.statement.analysis.class == crate::SqlStatementClass::Read
+                            && request_audit::pure_read_results(&response.results)
+                        {
+                            gate.acknowledge_read();
+                        }
                         write_native_relational_results_formatted(
                             &mut writer,
                             &response.results,
@@ -957,6 +1063,7 @@ where
                                 result_formats: &portal.result_formats,
                                 cancellation: backend.state.cancelled.clone(),
                                 memory: &memory,
+                                read_ack: Some(&gate),
                             },
                         )
                         .await?;
@@ -1253,6 +1360,7 @@ where
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_query<W>(
     db: &Db,
     principal: &Permission,
@@ -1261,6 +1369,7 @@ async fn handle_query<W>(
     writer: &mut SessionWriter<'_, W>,
     sql: &str,
     cancellation: Arc<AtomicBool>,
+    read_ack: Option<&request_audit::ResponseGate>,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -1319,6 +1428,7 @@ where
                 result_formats: &[],
                 cancellation: cancellation.clone(),
                 memory,
+                read_ack,
             },
         )
         .await?;
@@ -1338,6 +1448,10 @@ where
         return Ok(());
     }
 
+    // Only a single-statement SELECT can be acknowledged as a read: in a
+    // batch, an earlier read's rows would leave before a later statement's
+    // outcome is known, so every batch waits for its envelope's fsync.
+    let read_ack = read_ack.filter(|_| stmts.len() == 1);
     for stmt in stmts {
         writer.authorize()?;
         if cancellation.load(Ordering::Acquire) {
@@ -1345,6 +1459,7 @@ where
             return Ok(());
         }
         let action = statement_action(&stmt);
+        let select = matches!(stmt, Statement::Select(_));
         let collection = statement_collection(&stmt).map(str::to_string);
         if !authorize_statement(principal, &stmt) {
             if db
@@ -1451,6 +1566,12 @@ where
         if audit_result.is_err() {
             write_audit_unavailable(writer).await?;
             return Ok(());
+        }
+        if let Some(gate) = read_ack
+            && select
+            && matches!(execution, Ok(QueryResponse::RowSet { .. }))
+        {
+            gate.acknowledge_read();
         }
         match execution {
             Ok(QueryResponse::RowSet { columns, rows, tag }) => {
@@ -1726,6 +1847,12 @@ where
             return Ok(false);
         }
     };
+    if let Some(gate) = input.read_ack
+        && action == Action::Read
+        && request_audit::pure_read_results(&response.results)
+    {
+        gate.acknowledge_read();
+    }
     write_native_relational_results_formatted(
         writer,
         &response.results,
@@ -1886,82 +2013,18 @@ async fn write_native_relational_error<W>(
 where
     W: AsyncWrite + Unpin,
 {
+    // SQLSTATE and constraint come from the one core classification, never
+    // from the message text, so a renamed message cannot change the class.
     let message = error.to_string();
-    let sqlstate = match error {
-        crate::GaussError::DuplicateKey => "23505",
-        crate::GaussError::InvalidRequest(_) if message.contains("query canceled") => "57014",
-        crate::GaussError::ResourceExhausted(_) | crate::GaussError::SqlLimitExceeded(_) => "53200",
-        crate::GaussError::CommitOutcomeUnknown { .. } => "40003",
-        crate::GaussError::CommitRejected { .. } => "40000",
-        crate::GaussError::WalUnavailable(_) if message.contains("server is shutting down") => {
-            "57P03"
-        }
-        crate::GaussError::AuditUnavailable(_)
-        | crate::GaussError::WalUnavailable(_)
-        | crate::GaussError::WalCorruption { .. } => "58030",
-        crate::GaussError::InvalidRequest(_) if message.contains("serialization conflict") => {
-            "40001"
-        }
-        crate::GaussError::InvalidRequest(_)
-            if message.contains("cannot affect row a second time")
-                || message.contains("scalar subquery returned more than one row") =>
-        {
-            "21000"
-        }
-        crate::GaussError::InvalidRequest(_)
-            if message.contains("unknown column")
-                || (message.contains("column ") && message.contains(" does not exist")) =>
-        {
-            "42703"
-        }
-        crate::GaussError::InvalidRequest(_)
-            if message.contains("column ") && message.contains(" already exists") =>
-        {
-            "42701"
-        }
-        crate::GaussError::InvalidRequest(_)
-            if message.contains("table ") && message.contains(" does not exist") =>
-        {
-            "42P01"
-        }
-        crate::GaussError::InvalidRequest(_)
-            if message.contains("table ") && message.contains(" already exists") =>
-        {
-            "42P07"
-        }
-        crate::GaussError::InvalidRequest(_)
-            if message.contains("constraint ") && message.contains(" does not exist") =>
-        {
-            "42704"
-        }
-        crate::GaussError::InvalidRequest(_)
-            if message.contains("constraint ") && message.contains(" already exists") =>
-        {
-            "42710"
-        }
-        crate::GaussError::InvalidRequest(_)
-            if message.contains("used by an index or constraint")
-                || ((message.contains("cannot drop constraint")
-                    || message.contains("cannot drop table")
-                    || message.contains("cannot drop index"))
-                    && message.contains("depends on it")) =>
-        {
-            "2BP01"
-        }
-        crate::GaussError::InvalidRequest(_)
-            if message.contains("foreign key ")
-                && message.contains(" restricts the referenced row change") =>
-        {
-            "23001"
-        }
-        crate::GaussError::InvalidRequest(_) if message.contains("foreign key") => "23503",
-        crate::GaussError::InvalidRequest(_) if message.contains("unique constraint") => "23505",
-        crate::GaussError::InvalidRequest(_) if message.contains("check constraint") => "23514",
-        crate::GaussError::InvalidRequest(_) if message.contains("cannot be NULL") => "23502",
-        crate::GaussError::InvalidRequest(_) if message.contains("unsupported SQL") => "0A000",
-        _ => "22000",
-    };
-    write_error_response(writer, "ERROR", sqlstate, &message, None).await
+    write_error_fields(
+        writer,
+        "ERROR",
+        error.postgres_sqlstate(),
+        &message,
+        None,
+        error.detail().constraint,
+    )
+    .await
 }
 
 fn authorize_statement(principal: &Permission, statement: &Statement) -> bool {
@@ -2428,18 +2491,17 @@ fn parse_native_parse_message_admitted(
         }
     } else {
         crate::RelationalEngine::analyze_statement(&sql).map_err(|error| {
-            (
-                if matches!(
-                    error,
-                    crate::GaussError::ResourceExhausted(_)
-                        | crate::GaussError::SqlLimitExceeded(_)
-                ) {
-                    "53200"
-                } else {
-                    "42601"
-                },
-                error.to_string(),
-            )
+            let sqlstate = if matches!(
+                error,
+                crate::GaussError::ResourceExhausted(_) | crate::GaussError::SqlLimitExceeded(_)
+            ) {
+                "53200"
+            } else {
+                // An unclassified analysis failure is a statement the
+                // analyzer could not read.
+                error.detail().sqlstate.unwrap_or("42601")
+            };
+            (sqlstate, error.to_string())
         })?
     };
     let explicit_pgvector = pgvector_parser::parse(&sql)
@@ -3172,12 +3234,28 @@ pub async fn write_error_response<W>(
 where
     W: AsyncWrite + Unpin,
 {
+    write_error_fields(writer, severity, sqlstate, message, hint, None).await
+}
+
+/// [`write_error_response`] plus the ErrorResponse constraint-name field (`n`).
+async fn write_error_fields<W>(
+    writer: &mut W,
+    severity: &str,
+    sqlstate: &str,
+    message: &str,
+    hint: Option<&str>,
+    constraint: Option<&str>,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
     let fields = [
         (b'S', Some(severity)),
         (b'V', Some(severity)),
         (b'C', Some(sqlstate)),
         (b'M', Some(message)),
         (b'H', hint),
+        (b'n', constraint),
     ];
     let length = fields
         .iter()
@@ -3386,12 +3464,15 @@ mod tests {
 
     #[tokio::test]
     async fn foreign_key_restrict_has_distinct_sqlstate_from_no_action() {
-        for (message, expected) in [
+        use chirondb_core::error::{SqlError, SqlErrorKind};
+        for (kind, message, expected) in [
             (
+                SqlErrorKind::RestrictViolation,
                 "foreign key fk_child_parent restricts the referenced row change",
                 b"C23001\0".as_slice(),
             ),
             (
+                SqlErrorKind::ForeignKeyViolation,
                 "foreign key fk_child_parent violated",
                 b"C23503\0".as_slice(),
             ),
@@ -3399,11 +3480,84 @@ mod tests {
             let mut buf = Vec::new();
             write_native_relational_error(
                 &mut buf,
-                &crate::GaussError::InvalidRequest(message.into()),
+                &SqlError::new(kind, Some("fk_child_parent"), message).into(),
             )
             .await
             .unwrap();
             assert!(buf[5..].windows(7).any(|window| window == expected));
+            // The ErrorResponse names the constraint in field `n`.
+            assert!(
+                buf[5..]
+                    .windows(17)
+                    .any(|window| window == b"nfk_child_parent\0")
+            );
+            let text = format!("Minvalid request: {message}\0");
+            assert!(buf[5..].windows(text.len()).any(|w| w == text.as_bytes()));
+        }
+    }
+
+    /// Message matching gave these the wrong SQLSTATE before 0.7.0.
+    #[tokio::test]
+    async fn previously_misclassified_errors_get_their_postgresql_sqlstate() {
+        use crate::GaussError::{InvalidRequest, ResourceExhausted, Security, SqlLimitExceeded};
+        for (error, expected) in [
+            // DDL reference to a missing table: was 23503.
+            (
+                InvalidRequest("foreign key references missing table missing".into()),
+                "42P01",
+            ),
+            // Unsupported clause: was 23503.
+            (
+                InvalidRequest(
+                    "unsupported SQL: NOT ENFORCED foreign keys are not supported".into(),
+                ),
+                "0A000",
+            ),
+            // Definition error: was 23505.
+            (
+                InvalidRequest("unique constraint requires at least one column".into()),
+                "22000",
+            ),
+            // Syntax error: was 22000.
+            (
+                InvalidRequest("SQL parse error: Expected: an SQL statement".into()),
+                "42601",
+            ),
+            // Missing or duplicate index: was 22000.
+            (
+                InvalidRequest("index missing_idx does not exist".into()),
+                "42704",
+            ),
+            (
+                InvalidRequest("index docs_idx already exists".into()),
+                "42P07",
+            ),
+            // Lock wait timeout: was 53200.
+            (
+                ResourceExhausted("relational intent wait exceeded 5000 ms".into()),
+                "55P03",
+            ),
+            // Caller's budget_ms: was 53200.
+            (
+                SqlLimitExceeded(
+                    "request exceeded budget_ms=1; it was canceled and nothing was committed"
+                        .into(),
+                ),
+                "57014",
+            ),
+            // Permission denied: was 22000.
+            (Security(crate::security::SecurityError::Forbidden), "42501"),
+        ] {
+            let mut buf = Vec::new();
+            write_native_relational_error(&mut buf, &error)
+                .await
+                .unwrap();
+            let field = format!("C{expected}\0");
+            assert!(
+                buf[5..].windows(7).any(|window| window == field.as_bytes()),
+                "{error}: {:?}",
+                String::from_utf8_lossy(&buf)
+            );
         }
     }
 

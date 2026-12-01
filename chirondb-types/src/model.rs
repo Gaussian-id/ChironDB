@@ -75,6 +75,44 @@ pub struct CollectionConfig {
     /// engine default for callers that use the protocol/default value.
     #[serde(default = "default_streamer_max_bytes")]
     pub streamer_max_bytes: usize,
+    /// BM25 analyzer for this collection's text postings and text queries.
+    /// Fixed at creation; `standard` (the default) keeps the original
+    /// tokenizer and is omitted from persisted configs.
+    #[serde(default, skip_serializing_if = "TextAnalyzer::is_standard")]
+    pub text_analyzer: TextAnalyzer,
+}
+
+/// How BM25 turns payload text and text queries into terms.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextAnalyzer {
+    /// Split on non-alphanumeric characters and ASCII-lowercase.
+    #[default]
+    Standard,
+    /// Possessive removal, Unicode lowercase, diacritic folding, English stop
+    /// words and the Snowball English stemmer.
+    English,
+}
+
+impl TextAnalyzer {
+    pub fn is_standard(&self) -> bool {
+        *self == Self::Standard
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::English => "english",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "" | "standard" => Some(Self::Standard),
+            "english" => Some(Self::English),
+            _ => None,
+        }
+    }
 }
 
 pub const DEFAULT_STREAMER_MAX_BYTES: usize = 1024 * 1024 * 1024;
@@ -283,7 +321,14 @@ fn default_merge() -> bool {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct DeleteByFilterRequest {
+    /// Absent means `null`, which matches every point and therefore requires
+    /// `match_all`.
+    #[serde(default)]
     pub filter: Filter,
+    /// Explicit opt-in to delete every point. Required when `filter` is empty,
+    /// `null` or absent; rejected together with a non-empty filter.
+    #[serde(default)]
+    pub match_all: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -631,6 +676,7 @@ mod sq8_default_tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         }
     }
 

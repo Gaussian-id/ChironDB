@@ -259,6 +259,18 @@ pub(crate) fn with_test_storage_pool<T>(
     memory::with_storage_pool(capacity, |pool| operation(&|| pool.used()))
 }
 
+/// Test-only: run with an isolated storage pool and observe how many owners
+/// hold its `Arc` (a stand-in for the shared refcount every holder touches).
+#[cfg(test)]
+pub(crate) fn with_test_storage_pool_handles<T>(
+    capacity: u64,
+    operation: impl FnOnce(&dyn Fn() -> usize) -> T,
+) -> T {
+    memory::with_storage_pool(capacity, |pool| {
+        operation(&|| std::sync::Arc::strong_count(&pool))
+    })
+}
+
 pub(crate) fn lease_root_bytes() -> u64 {
     memory::LEASE_ROOT_BYTES
 }

@@ -6,7 +6,7 @@ use crate::search::PointResolver;
 use crate::security::{AccessContext, Action, SecurityError, SecurityFilter};
 use crate::tenant::TenantScope;
 pub use chirondb_temporal::{Point as Observation, Value as SensorValue};
-use chirondb_temporal::{Segment, Series, encode_segment};
+use chirondb_temporal::{Segment, SegmentIndex, Series, encode_segment};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Seek, SeekFrom},
@@ -150,12 +150,58 @@ impl Seek for RunCursor<'_> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SEGMENT_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+fn open_run(file: &PersistentFile) -> Result<Segment<RunCursor<'_>>> {
+    #[cfg(test)]
+    SEGMENT_OPENS.with(|opens| opens.set(opens.get() + 1));
+    Ok(Segment::open(RunCursor { file, pos: 0 })?)
+}
+
+/// A sealed run and its validated index, parsed once when the run joins the
+/// state. Run files are content-addressed and never rewritten in place; `file`
+/// pins the mapped or authenticated bytes the index was parsed from, and every
+/// block read still checks its checksum (and AEAD tag when encrypted). The
+/// index lives exactly as long as the run's entry in `TemporalState::runs`.
+struct Run {
+    file: PersistentFile,
+    index: SegmentIndex,
+    // Last: the index is freed before its admission is released.
+    _memory: MetadataCharge,
+}
+impl Run {
+    fn open(file: PersistentFile) -> Result<Self> {
+        let mut memory = MetadataCharge::default();
+        memory.prepare((file.len() as u64).saturating_mul(4).saturating_add(262144))?;
+        let index = open_run(&file)?.into_index();
+        memory.prepare(index.heap_bytes())?;
+        Ok(Self {
+            file,
+            index,
+            _memory: memory,
+        })
+    }
+    fn cursor(&self) -> RunCursor<'_> {
+        RunCursor {
+            file: &self.file,
+            pos: 0,
+        }
+    }
+}
+impl std::fmt::Debug for Run {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Run").field("file", &self.file).finish()
+    }
+}
+
 type Rows = BTreeMap<Series, BTreeMap<i64, SensorValue>>;
 #[derive(Debug)]
 pub(super) struct TemporalState {
     dir: PathBuf,
     enabled: bool,
-    runs: Vec<(String, PersistentFile)>,
+    runs: Vec<(String, Run)>,
     hot: Rows,
     hot_bytes: usize,
     hot_reservations: Vec<MetadataCharge>,
@@ -206,10 +252,7 @@ impl TemporalState {
                 if crate::encryption::hex_digest(&digest.finalize()) != id {
                     return Err(invalid("temporal checkpoint run digest mismatch"));
                 }
-                let mut scratch = MetadataCharge::default();
-                scratch.prepare((f.len() as u64).saturating_mul(4).saturating_add(262144))?;
-                Segment::open(RunCursor { file: &f, pos: 0 })?;
-                state.runs.push((id, f));
+                state.runs.push((id, Run::open(f)?));
             }
         }
         Ok(state)
@@ -231,7 +274,8 @@ impl TemporalState {
         let path = self.dir.join(format!("{id}.ctsg"));
         durable_create_dir(&self.dir)?;
         atomic_write_persistent(&path, FileType::Segment, &bytes)?;
-        self.runs.push((id, PersistentFile::open(&path)?));
+        self.runs
+            .push((id, Run::open(PersistentFile::open(&path)?)?));
         self.hot.clear();
         self.hot_reservations.clear();
         self.hot_bytes = 0;
@@ -269,19 +313,15 @@ impl TemporalState {
             }
             Ok(())
         };
-        for (_, file) in &self.runs {
+        for (_, run) in &self.runs {
+            // The run's index is already admitted; reserve block scratch only.
             let mut scratch = MetadataCharge::default();
-            scratch.prepare(
-                (file.len() as u64)
-                    .saturating_mul(4)
-                    .saturating_add((max as u64) * 256 + 262144),
-            )?;
-            let mut reader = Segment::open(RunCursor { file, pos: 0 })?;
+            scratch.prepare((max as u64) * 256 + 262144)?;
             if let Some((lo, hi, n)) = range {
-                for p in reader.scan_limit(key, lo, hi, n)? {
+                for p in run.index.scan_limit(&mut run.cursor(), key, lo, hi, n)? {
                     insert(p)?;
                 }
-            } else if let Some(p) = reader.latest(key)? {
+            } else if let Some(p) = run.index.latest(&mut run.cursor(), key)? {
                 insert(p)?;
             }
         }
@@ -399,6 +439,8 @@ impl TemporalState {
     }
 }
 
+#[cfg(test)]
+mod cache_tests;
 #[cfg(test)]
 mod compaction_tests;
 

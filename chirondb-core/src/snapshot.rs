@@ -272,6 +272,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         };
         let mut marker = snapshot::SnapshotMarker::new(vec![
             SnapshotCollection::new(&config, 2, 128, 7, Some("sg-00000001".to_string())).unwrap(),

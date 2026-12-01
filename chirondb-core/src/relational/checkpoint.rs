@@ -65,7 +65,7 @@ pub(super) fn flush_recovery_prefix(
     write_relational_checkpoint(path, &persisted)?;
     crate::failpoint::check("relational_recovery.after_manifest")?;
     assert!(install_checkpoint_backings(
-        state, &persisted, backings, permit
+        state, &persisted, backings, permit, None
     ));
     drop(captured);
     cleanup_unreferenced_checkpoint_segments(
@@ -113,7 +113,7 @@ pub(super) fn stage_recovery_rows(
     let backings = prepare_checkpoint_backings(&staged, directory)?;
     let permit = state.tables.prepare_install()?;
     assert!(install_checkpoint_backings(
-        state, &staged, backings, permit
+        state, &staged, backings, permit, None
     ));
     let sequence = state.sequence;
     state.tables.try_update_all(|table| {
