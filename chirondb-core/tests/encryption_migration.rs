@@ -33,6 +33,7 @@ fn offline_migration_switches_to_verified_encrypted_generation() {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -96,6 +97,7 @@ fn offline_migration_switches_to_verified_encrypted_generation() {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(

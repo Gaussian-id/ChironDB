@@ -23,7 +23,7 @@ use std::{mem::size_of, time::Instant};
 
 pub(crate) enum Output {
     Transaction(crate::chironql_output::AtomicOutput),
-    Query(PublicationGuard, QueryResult),
+    Query(PublicationGuard, Box<QueryResult>),
     Data(AuthorizedOutput<ChironQlResponse>),
     Identity(AuthenticatedIdentity, ChironQlResponse),
     /// A mutation may revoke its own credential. Its acknowledgement contains
@@ -84,7 +84,7 @@ impl Output {
     pub(crate) fn publish<T>(self, publish: impl FnOnce(ChironQlResponse) -> T) -> Result<T> {
         match self {
             Self::Transaction(output) => output.publish(publish),
-            Self::Query(guard, output) => guard.publish(|| output.consume(publish))?,
+            Self::Query(guard, output) => guard.publish(|| (*output).consume(publish))?,
             Self::Data(output) => output.publish(publish),
             Self::Identity(identity, response) => {
                 let _lease = identity.publication_permit()?;
@@ -162,7 +162,9 @@ pub(crate) fn map_error(query_id: &str, failure: GaussError) -> ChironQlError {
             "security.budget_exceeded"
         }
         GaussError::PointNotFound(_) | GaussError::CollectionNotFound(_) => "security.not_found",
-        GaussError::InvalidRequest(_) | GaussError::DimensionMismatch { .. } => "security.invalid",
+        GaussError::InvalidRequest(_)
+        | GaussError::Sql(_)
+        | GaussError::DimensionMismatch { .. } => "security.invalid",
         _ => "security.unavailable",
     };
     error(query_id, code)
@@ -303,7 +305,7 @@ pub(crate) fn execute(
         };
         return Ok(Output::Query(
             PublicationGuard::Sql(sql_publication, Box::new(guard)),
-            QueryResult::new(response, memory),
+            Box::new(QueryResult::new(response, memory)),
         ));
     }
     let required = action(&statement).map_err(|()| {
@@ -373,7 +375,7 @@ pub(crate) fn execute(
             .map_err(|e| receiving::error(&query_id, e))?;
         return Ok(Output::Query(
             PublicationGuard::Data(context),
-            QueryResult::new(value, memory),
+            Box::new(QueryResult::new(value, memory)),
         ));
     }
     let result: Result<(AccessContext, ChironQlResponse)> = match statement {
@@ -512,7 +514,7 @@ pub(crate) fn execute(
                     .map_err(|failure| map_error(&query_id, failure))?;
                 return Err(error(&query_id, "chironql.confirmation_required"));
             }
-            db.delete_filter_authorized(&context, filter)
+            db.delete_filter_authorized(&context, filter, false)
                 .and_then(|output| {
                     receive(output, &mut memory, |count, memory| {
                         retrieval::affected(count, &query_id, memory)
@@ -532,7 +534,7 @@ pub(crate) fn execute(
         .map_err(|e| receiving::error(&query_id, e))?;
     Ok(Output::Query(
         PublicationGuard::Data(publication_context),
-        QueryResult::new(value, memory),
+        Box::new(QueryResult::new(value, memory)),
     ))
 }
 
@@ -634,7 +636,7 @@ fn execute_pipeline(
             .map_err(|e| receiving::error(query_id, e))?;
         return Ok(Output::Query(
             PublicationGuard::Multi(contexts),
-            QueryResult::new(value, memory),
+            Box::new(QueryResult::new(value, memory)),
         ));
     }
     let snapshot = db
@@ -876,7 +878,7 @@ fn execute_pipeline(
                 PublicationGuard::Multi(contexts)
             }),
         ),
-        QueryResult::new(result, memory),
+        Box::new(QueryResult::new(result, memory)),
     ))
 }
 
@@ -1076,7 +1078,7 @@ fn execute_security(
         memory.metadata(&response)?;
         return Ok(Output::Query(
             PublicationGuard::Sql(publication, Box::new(PublicationGuard::Identity(identity))),
-            QueryResult::new(response, memory),
+            Box::new(QueryResult::new(response, memory)),
         ));
     }
     let rows = match &statement.command {

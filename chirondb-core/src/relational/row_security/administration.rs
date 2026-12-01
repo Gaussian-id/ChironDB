@@ -73,7 +73,7 @@ impl RelationalEngine {
         delta: RelationalSecurityDelta,
         audit: &AuditContext,
     ) -> Result<RelationalExecution> {
-        let _admission = SQL_ADMISSION.acquire()?;
+        let admission = SQL_ADMISSION.acquire()?;
         let _identity = identity.publication_permit()?;
         if !identity.allows_installation(Action::PolicyManage)
             || (!delta.records.is_empty()
@@ -83,7 +83,7 @@ impl RelationalEngine {
             return Err(SecurityError::Forbidden.into());
         }
         enforce_serialized_limit(&delta, 8 * 1024 * 1024, "row security change")?;
-        self.wait_for_checkpoint_headroom()?;
+        let _admission = self.readmit_with_checkpoint_headroom(admission)?;
         let base = self.state.read().clone();
         let table = base
             .tables

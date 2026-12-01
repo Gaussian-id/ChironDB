@@ -44,17 +44,28 @@ impl<'a> OrderedReader<'a> {
         frontier: u64,
         snapshot: u64,
     ) -> Result<Option<RowVersion>> {
-        // Continue a cursor only for adjacent physical identities. A key
+        // Continue a cursor for adjacent physical identities, and for a later
+        // identity whose sparse block the cursor has not yet passed. A key
         // order that differs from insertion order still uses bounded seeks.
         if self
             .previous_id
             .and_then(|previous| previous.checked_add(1))
             != Some(id)
         {
-            #[cfg(test)]
-            ORDERED_SEEKS.with(|seeks| seeks.set(seeks.get() + 1));
-            self.cursor = Some(self.rows.locator.range_cursor_from(&id.to_be_bytes())?);
-            self.pending = None;
+            let seeked = match self.cursor.as_mut() {
+                Some(cursor) if self.previous_id.is_some_and(|previous| previous < id) => {
+                    cursor.advance_to(&id.to_be_bytes())?
+                }
+                _ => {
+                    self.cursor = Some(self.rows.locator.range_cursor_from(&id.to_be_bytes())?);
+                    true
+                }
+            };
+            if seeked {
+                #[cfg(test)]
+                ORDERED_SEEKS.with(|seeks| seeks.set(seeks.get() + 1));
+                self.pending = None;
+            }
         }
         self.previous_id = Some(id);
         loop {
@@ -281,8 +292,10 @@ pub(super) fn build(
     directory: &Path,
 ) -> Result<DiskRows> {
     let references = checkpoint_row_references(table);
-    let mut merge = runs::RunMerge::open(directory, SegmentKind::Row, references)?;
-    let sources = merge.readers();
+    // An open merge holds one record per run. Do not keep this one open
+    // through the ordered pass, which opens its own: with wide rows the two
+    // sets of heads are what a checkpoint runs out of storage memory on.
+    let sources = runs::RunMerge::open(directory, SegmentKind::Row, references)?.readers();
     let unordered = std::cell::Cell::new(false);
     let unordered_flag = &unordered;
     let ordered = checkpoint::sort::ordered_locator(directory, sequence, || {
@@ -305,6 +318,7 @@ pub(super) fn build(
     let locator = match ordered {
         Ok(run) => run.into_reader()?,
         Err(_) if unordered.get() => {
+            let mut merge = runs::RunMerge::open(directory, SegmentKind::Row, references)?;
             let mut sorter = checkpoint::sort::Sorter::locator(directory, sequence)?;
             while let Some(record) = merge.next_positioned() {
                 check_sql_cancelled()?;
@@ -319,7 +333,6 @@ pub(super) fn build(
         }
         Err(error) => return Err(error),
     };
-    drop(merge);
     let rows = DiskRows {
         locator,
         sources,

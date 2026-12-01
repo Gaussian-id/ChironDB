@@ -38,6 +38,7 @@ fn make_cfg(name: &str, dim: usize, index_kind: Option<&str>) -> CollectionConfi
         max_sparse_weight: None,
         index_kind: index_kind.map(str::to_string),
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     }
 }
 

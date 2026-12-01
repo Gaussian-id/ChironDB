@@ -10,7 +10,8 @@ use tokio_rustls::TlsAcceptor;
 use tokio_stream::{StreamExt, wrappers::TcpListenerStream};
 use tokio_util::sync::CancellationToken;
 use tonic::{
-    Request, Response, Status, service::interceptor::InterceptedService, transport::Server,
+    Request, Response, Status, metadata::MetadataValue, service::interceptor::InterceptedService,
+    transport::Server,
 };
 use tonic_web::GrpcWebLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -137,6 +138,34 @@ fn authorize_installation_grpc(
         },
     ))
 }
+
+fn authorize_vector_search_grpc(
+    db: &Db,
+    principal: &Permission,
+    collection: &str,
+    audit: Option<&crate::grpc_audit::SearchAudit>,
+) -> Result<(), Status> {
+    if let Some(audit) = audit
+        && authorize(principal, Action::Read, Some(collection)).is_ok()
+    {
+        return audit.authorize(
+            db,
+            collection,
+            &crate::audit::AuditContext {
+                principal_id: principal.id.clone(),
+                tenant_id: principal.tenant_id.clone(),
+                transport: "grpc".to_string(),
+                request_id: None,
+            },
+        );
+    }
+    // Denials and compatibility calls retain the synchronous audit path.
+    authorize_grpc(db, principal, Action::Read, Some(collection))
+}
+
+#[cfg(test)]
+#[path = "grpc_pipeline_tests.rs"]
+mod pipelined_audit_tests;
 
 fn authorize_graph_grpc(
     db: &Db,
@@ -945,11 +974,10 @@ impl pb::gauss_db_server::GaussDb for ChironDbService {
             Some(&request.get_ref().collection),
         )?;
         let request = request.into_inner();
-        let filter: crate::Filter = serde_json::from_str(&request.filter_json)
-            .map_err(|e| Status::invalid_argument(format!("invalid filter_json: {e}")))?;
+        let filter = delete_filter_from_json(&request.filter_json)?;
         let scope = principal.tenant_scope(principal.id.clone());
         self.db
-            .delete_by_filter_scoped(&request.collection, &filter, &scope)
+            .delete_by_filter_scoped(&request.collection, &filter, request.match_all, &scope)
             .map(|deleted| {
                 Response::new(pb::DeleteByFilterResponse {
                     deleted: deleted as u64,
@@ -963,19 +991,28 @@ impl pb::gauss_db_server::GaussDb for ChironDbService {
         request: Request<pb::SearchRequest>,
     ) -> Result<Response<pb::SearchResponse>, Status> {
         let principal = grpc_principal(&request)?;
-        authorize_grpc(
-            &self.db,
-            &principal,
-            Action::Read,
-            Some(&request.get_ref().collection),
-        )?;
-        if request
+        let graph = request
             .get_ref()
             .query
             .as_ref()
             .and_then(|query| query.graph_json.as_deref())
-            .is_some_and(|graph| !graph.trim().is_empty())
-        {
+            .is_some_and(|graph| !graph.trim().is_empty());
+        if graph {
+            authorize_grpc(
+                &self.db,
+                &principal,
+                Action::Read,
+                Some(&request.get_ref().collection),
+            )?;
+        } else {
+            authorize_vector_search_grpc(
+                &self.db,
+                &principal,
+                &request.get_ref().collection,
+                request.extensions().get::<crate::grpc_audit::SearchAudit>(),
+            )?;
+        }
+        if graph {
             authorize_graph_grpc(
                 &self.db,
                 &principal,
@@ -991,10 +1028,12 @@ impl pb::gauss_db_server::GaussDb for ChironDbService {
         let db = self.db.clone();
         let collection = request.collection;
         let scope = principal.tenant_scope(principal.id.clone());
+        let engine = std::time::Instant::now();
         let response = crate::dispatch::dispatch_search(move || {
             db.search_scoped(&collection, search_req, &scope)
-        })
-        .map_err(status_from_error)?;
+        });
+        crate::grpc_protected::observe_search_stage("engine", engine);
+        let response = response.map_err(status_from_error)?;
         search_response_to_proto(response)
             .map(Response::new)
             .map_err(status_from_error)
@@ -1053,11 +1092,15 @@ impl pb::gauss_db_server::GaussDb for ChironDbService {
         let request = request.into_inner();
         let query = text_hybrid_from_proto(&request)?;
         let db = self.db.clone();
-        let response = tokio::task::spawn_blocking(move || {
-            db.text_hybrid_search_scoped(&request.collection, query, &scope)
+        let response = crate::request_cancel::run_cancellable(None, move |cancelled| {
+            db.text_hybrid_search_request_cancellable_scoped(
+                &request.collection,
+                query,
+                &scope,
+                &cancelled,
+            )
         })
         .await
-        .map_err(|_| Status::internal("search worker failed"))?
         .map_err(status_from_error)?;
         search_response_to_proto(response)
             .map(Response::new)
@@ -2132,6 +2175,7 @@ macro_rules! impl_chiron_service {
                     return Ok(response);
                 }
                 let principal = grpc_principal(&request)?;
+                let budget = crate::request_cancel::grpc_timeout(request.metadata());
                 let request = sql_request_from_proto(request.into_inner())?;
                 crate::sql_security::authorize_request(&self.db, &principal, &request)
                     .map_err(status_from_error)?;
@@ -2142,11 +2186,11 @@ macro_rules! impl_chiron_service {
                     request_id: request.retry_id.clone(),
                 };
                 let db = self.db.clone();
-                let response = tokio::task::spawn_blocking(move || {
-                    db.execute_sql_with_audit_owned(request, &audit_context)
+                // A canceled call or an expired gRPC deadline stops the statement.
+                let response = crate::request_cancel::run_cancellable(budget, move |cancelled| {
+                    db.execute_sql_with_audit_cancellable_owned(request, &audit_context, cancelled)
                 })
                 .await
-                .map_err(|_| Status::unavailable("SQL worker failed"))?
                 .map_err(status_from_error)?;
                 {
                     let (message, admission) = crate::response_output::sql(response)?;
@@ -2262,6 +2306,7 @@ macro_rules! impl_chiron_service {
                     return Ok(response);
                 }
                 let principal = grpc_principal(&request)?;
+                let budget = crate::request_cancel::grpc_timeout(request.metadata());
                 let request = request.into_inner();
                 let sql_request = sql_request_from_proto(
                     request
@@ -2278,12 +2323,16 @@ macro_rules! impl_chiron_service {
                 };
                 let db = self.db.clone();
                 let handle = request.handle;
-                let response = tokio::task::spawn_blocking(move || {
-                    db.execute_sql_transaction_owned(&handle, sql_request, &audit_context)
+                let response = crate::request_cancel::run_cancellable(budget, move |cancelled| {
+                    db.execute_sql_transaction_cancellable_owned(
+                        &handle,
+                        sql_request,
+                        &audit_context,
+                        cancelled,
+                    )
                 })
-                    .await
-                    .map_err(|_| Status::unavailable("SQL transaction worker failed"))?
-                    .map_err(status_from_error)?;
+                .await
+                .map_err(status_from_error)?;
                 {
                     let (message, admission) = crate::response_output::sql(response)?;
                     let mut response = Response::new(message);
@@ -2793,6 +2842,10 @@ pub(crate) fn collection_config_from_proto(
         max_sparse_weight: config.max_sparse_weight,
         index_kind: None,
         streamer_max_bytes: usize_from_u64(config.streamer_max_bytes, "streamer_max_bytes")?,
+        text_analyzer: chirondb_core::model::TextAnalyzer::parse(&config.text_analyzer)
+            .ok_or_else(|| {
+                Status::invalid_argument(format!("unknown text_analyzer: {}", config.text_analyzer))
+            })?,
     })
 }
 
@@ -2822,6 +2875,11 @@ pub(crate) fn collection_config_to_proto(config: CollectionConfig) -> pb::Collec
         max_sparse_nnz: config.max_sparse_nnz,
         max_sparse_weight: config.max_sparse_weight,
         streamer_max_bytes: config.streamer_max_bytes as u64,
+        text_analyzer: if config.text_analyzer.is_standard() {
+            String::new()
+        } else {
+            config.text_analyzer.as_str().to_string()
+        },
     }
 }
 
@@ -3029,7 +3087,49 @@ pub(crate) fn optional_usize_from_u64(value: u64, name: &str) -> Result<Option<u
     }
 }
 
+/// An empty `filter_json` is an absent filter (`null`), so `match_all=true`
+/// can be sent without one. The engine applies the match-all rule.
+pub(crate) fn delete_filter_from_json(filter_json: &str) -> Result<crate::Filter, Status> {
+    if filter_json.is_empty() {
+        return Ok(crate::Filter::default());
+    }
+    serde_json::from_str(filter_json)
+        .map_err(|e| Status::invalid_argument(format!("invalid filter_json: {e}")))
+}
+
+/// gRPC metadata keys that carry [`GaussError::detail`] next to the
+/// unchanged status code and message.
+pub(crate) const ERROR_CODE_METADATA: &str = "chirondb-error-code";
+pub(crate) const ERROR_SQLSTATE_METADATA: &str = "chirondb-sqlstate";
+pub(crate) const ERROR_CONSTRAINT_METADATA: &str = "chirondb-constraint";
+pub(crate) const ERROR_RETRYABLE_METADATA: &str = "chirondb-retryable";
+
 pub(crate) fn status_from_error(error: GaussError) -> Status {
+    let detail = error.detail();
+    let (code, sqlstate, retryable) = (detail.code, detail.sqlstate, detail.retryable);
+    let constraint = detail.constraint.map(str::to_string);
+    let mut status = status_for_error(error);
+    let metadata = status.metadata_mut();
+    metadata.insert(ERROR_CODE_METADATA, MetadataValue::from_static(code));
+    if let Some(sqlstate) = sqlstate {
+        metadata.insert(
+            ERROR_SQLSTATE_METADATA,
+            MetadataValue::from_static(sqlstate),
+        );
+    }
+    // A constraint name that is not visible ASCII cannot be ASCII metadata;
+    // the message still names it.
+    if let Some(value) = constraint.and_then(|name| MetadataValue::try_from(name).ok()) {
+        metadata.insert(ERROR_CONSTRAINT_METADATA, value);
+    }
+    metadata.insert(
+        ERROR_RETRYABLE_METADATA,
+        MetadataValue::from_static(if retryable { "true" } else { "false" }),
+    );
+    status
+}
+
+fn status_for_error(error: GaussError) -> Status {
     match error {
         GaussError::Security(error) => {
             use chirondb_core::security::SecurityError;
@@ -3055,7 +3155,8 @@ pub(crate) fn status_from_error(error: GaussError) -> Status {
         GaussError::CollectionExists(_)
         | GaussError::DimensionMismatch { .. }
         | GaussError::InvalidCollectionName(_)
-        | GaussError::InvalidRequest(_) => Status::invalid_argument(error.to_string()),
+        | GaussError::InvalidRequest(_)
+        | GaussError::Sql(_) => Status::invalid_argument(error.to_string()),
         GaussError::ResourceExhausted(_) | GaussError::SqlLimitExceeded(_) => {
             Status::resource_exhausted(error.to_string())
         }
@@ -3222,6 +3323,64 @@ mod tests {
             assert_eq!(status.code(), Code::ResourceExhausted);
             assert_eq!(status.message(), "resource exhausted: limit");
         }
+    }
+
+    #[test]
+    fn engine_error_detail_travels_in_status_metadata() {
+        use super::{
+            ERROR_CODE_METADATA, ERROR_CONSTRAINT_METADATA, ERROR_RETRYABLE_METADATA,
+            ERROR_SQLSTATE_METADATA,
+        };
+        use chirondb_core::error::{SqlError, SqlErrorKind};
+        let status = status_from_error(
+            SqlError::new(
+                SqlErrorKind::UniqueViolation,
+                Some("t3_name_key"),
+                "unique constraint t3_name_key violated",
+            )
+            .into(),
+        );
+        // Code and message are what clients saw before 0.7.0.
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert_eq!(
+            status.message(),
+            "invalid request: unique constraint t3_name_key violated"
+        );
+        let metadata = status.metadata();
+        let text = |key: &str| metadata.get(key).unwrap().to_str().unwrap().to_string();
+        assert_eq!(text(ERROR_CODE_METADATA), "sql.unique_violation");
+        assert_eq!(text(ERROR_SQLSTATE_METADATA), "23505");
+        assert_eq!(text(ERROR_CONSTRAINT_METADATA), "t3_name_key");
+        assert_eq!(text(ERROR_RETRYABLE_METADATA), "false");
+        // ChironWire carries the same fields in `error_details_json`.
+        let wire = crate::wire::error_response_for_test(7, status);
+        assert_eq!(wire.error_code, "INVALID_ARGUMENT");
+        let details: serde_json::Value =
+            serde_json::from_str(wire.error_details_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            details,
+            serde_json::json!({
+                "error": "invalid request: unique constraint t3_name_key violated",
+                "code": "sql.unique_violation",
+                "sqlstate": "23505",
+                "constraint": "t3_name_key",
+                "retryable": false,
+            })
+        );
+
+        let conflict = status_from_error(
+            SqlError::new(
+                SqlErrorKind::SerializationFailure,
+                None,
+                "serialization conflict: relational snapshot 1 is stale at 2; retry the transaction",
+            )
+            .into(),
+        );
+        assert_eq!(conflict.code(), Code::InvalidArgument);
+        let metadata = conflict.metadata();
+        assert_eq!(metadata.get(ERROR_SQLSTATE_METADATA).unwrap(), "40001");
+        assert_eq!(metadata.get(ERROR_RETRYABLE_METADATA).unwrap(), "true");
+        assert!(metadata.get(ERROR_CONSTRAINT_METADATA).is_none());
     }
 
     #[test]

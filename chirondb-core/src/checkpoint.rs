@@ -306,6 +306,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         };
         let checkpoint = checkpoint::CollectionCheckpoint::new(
             &config,
@@ -345,6 +346,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         };
         let mut checkpoint =
             checkpoint::CollectionCheckpoint::new(&config, 3, 512, 11, Some("sg-new".to_string()))
@@ -399,6 +401,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         };
         let checkpoint = checkpoint::CollectionCheckpoint::new(&config, 1, 0, 0, None).unwrap();
         checkpoint::write_checkpoint(&collection_dir, &checkpoint).unwrap();

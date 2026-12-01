@@ -248,7 +248,7 @@ fn protected_query_epoch_revoke_precedes_json_publication() {
     memory.metadata(&raw).unwrap();
     let queued = crate::chironql_protected::Output::Query(
         crate::chironql_protected::PublicationGuard::Identity(identity.clone()),
-        QueryResult::new(raw, memory),
+        Box::new(QueryResult::new(raw, memory)),
     );
     authority
         .revoke_credential(&identity, identity.revision(), &key.id)

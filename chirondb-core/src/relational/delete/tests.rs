@@ -170,9 +170,9 @@ fn full_table_delete_replaces_ten_thousand_wide_rows_without_retaining_images() 
 }
 
 #[test]
-fn full_delete_keeps_single_row_budget_fk_actions_and_returning_contracts() {
+fn full_delete_keeps_fk_actions_and_returning_contracts_and_deletes_wide_rows() {
     if run_isolated(
-        "relational::delete::tests::full_delete_keeps_single_row_budget_fk_actions_and_returning_contracts",
+        "relational::delete::tests::full_delete_keeps_fk_actions_and_returning_contracts_and_deletes_wide_rows",
     ) {
         return;
     }
@@ -230,17 +230,19 @@ fn full_delete_keeps_single_row_budget_fk_actions_and_returning_contracts() {
             retry_id: None,
         })
         .unwrap();
+    // A row wider than half the operator budget used to be undeletable: the
+    // full-table path charged its decoded image. Only identities are charged
+    // now, so any row the server accepted can be deleted.
     let revision = engine.ml_source_revision("wide").unwrap().unwrap().revision;
-    let error = engine
+    let deleted = engine
         .execute(request("DELETE FROM wide".into()))
-        .err()
-        .unwrap();
-    assert!(matches!(&error, GaussError::SqlLimitExceeded(_)));
-    assert!(
-        error.to_string().contains("SQL operator memory budget"),
-        "{error}"
-    );
-    assert_eq!(
+        .unwrap()
+        .response;
+    assert!(matches!(
+        &deleted.results[0],
+        SqlResult::Mutation { affected_rows: 2 }
+    ));
+    assert_ne!(
         engine.ml_source_revision("wide").unwrap().unwrap().revision,
         revision
     );
@@ -249,6 +251,6 @@ fn full_delete_keeps_single_row_budget_fk_actions_and_returning_contracts() {
         .unwrap()
         .response;
     assert!(
-        matches!(&result.results[0], SqlResult::Rows { rows, .. } if rows == &vec![vec![RelationalValue::Integer(2)]])
+        matches!(&result.results[0], SqlResult::Rows { rows, .. } if rows == &vec![vec![RelationalValue::Integer(0)]])
     );
 }

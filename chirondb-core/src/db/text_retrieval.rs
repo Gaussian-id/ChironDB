@@ -38,21 +38,53 @@ impl Db {
         )
     }
 
+    /// Like [`Self::text_hybrid_search_scoped`], but also stops when the
+    /// caller's `request_cancelled` flag is raised (client disconnect or an
+    /// adapter deadline). Shutdown still cancels the search.
+    pub fn text_hybrid_search_request_cancellable_scoped(
+        &self,
+        collection_name: &str,
+        request: TextHybridSearchRequest,
+        scope: &TenantScope,
+        request_cancelled: &AtomicBool,
+    ) -> Result<SearchResponse> {
+        self.text_hybrid_search_with_flags_scoped(
+            collection_name,
+            request,
+            scope,
+            &[self.build_lifecycle.cancellation(), request_cancelled],
+        )
+    }
+
     /// Cancellation is cooperative throughout candidate selection and postings.
     pub fn text_hybrid_search_with_cancellation_scoped(
         &self,
         collection_name: &str,
-        mut request: TextHybridSearchRequest,
+        request: TextHybridSearchRequest,
         scope: &TenantScope,
         cancelled: &AtomicBool,
     ) -> Result<SearchResponse> {
+        self.text_hybrid_search_with_flags_scoped(collection_name, request, scope, &[cancelled])
+    }
+
+    fn text_hybrid_search_with_flags_scoped(
+        &self,
+        collection_name: &str,
+        mut request: TextHybridSearchRequest,
+        scope: &TenantScope,
+        flags: &[&AtomicBool],
+    ) -> Result<SearchResponse> {
+        let cancelled = &CancelledAny(flags);
         let started = Instant::now();
         let budget = Duration::from_millis(request.budget_ms.unwrap_or(30_000));
+        // `cancelled` may be the database-wide build flag; it is only read here.
+        // Budget exhaustion belongs to this request alone and latches locally.
+        let budget_exhausted = AtomicBool::new(false);
         let stopped = || {
             if started.elapsed() >= budget {
-                cancelled.store(true, Ordering::Relaxed);
+                budget_exhausted.store(true, Ordering::Relaxed);
             }
-            cancelled.load(Ordering::Relaxed)
+            budget_exhausted.load(Ordering::Relaxed) || cancelled.load(Ordering::Relaxed)
         };
         let enforcement = self.tenant_enforcement();
         request.filter = scope.scope_filter(enforcement, request.filter)?;
@@ -155,7 +187,9 @@ impl Db {
                 recall_target,
                 Some(&admitted),
                 Some(&ordinal_filter),
-                Some(cancelled),
+                // The dense walk polls one flag; the per-point `stopped()`
+                // check below observes every flag, including the request's.
+                flags.first().copied(),
             )? {
                 if stopped() {
                     break;
@@ -234,3 +268,12 @@ mod tests;
 
 #[cfg(test)]
 mod benchmark;
+
+/// Any of several cancellation flags; each is only read.
+struct CancelledAny<'a>(&'a [&'a AtomicBool]);
+
+impl CancelledAny<'_> {
+    fn load(&self, ordering: Ordering) -> bool {
+        self.0.iter().any(|flag| flag.load(ordering))
+    }
+}

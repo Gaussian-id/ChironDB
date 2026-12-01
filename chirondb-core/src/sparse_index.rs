@@ -174,6 +174,15 @@ pub(crate) struct SparseIndex {
     pub(crate) text: crate::bm25::TextIndex,
 }
 
+impl SparseIndex {
+    pub(crate) fn with_text_analyzer(analyzer: crate::model::TextAnalyzer) -> Self {
+        Self {
+            dimensions: HashMap::new(),
+            text: crate::bm25::TextIndex::with_analyzer(analyzer),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct SparsePosting {
     pub(crate) id: String,
@@ -197,15 +206,17 @@ pub(crate) struct SparsePostingBlock {
 
 #[cfg(test)]
 pub(crate) fn build_sparse_index(points: &HashMap<String, Point>) -> SparseIndex {
-    try_build_sparse_index_iter(points.values().map(Ok)).expect("in-memory sparse fixture")
+    try_build_sparse_index_iter(points.values().map(Ok), Default::default())
+        .expect("in-memory sparse fixture")
 }
 
 /// Iterator variant: builds from any live-point stream (multi-segment
 /// collections chain the streamer and every searcher store).
 pub(crate) fn try_build_sparse_index_iter<P: Borrow<Point>>(
     points: impl Iterator<Item = crate::Result<P>>,
+    analyzer: crate::model::TextAnalyzer,
 ) -> crate::Result<SparseIndex> {
-    let mut index = SparseIndex::default();
+    let mut index = SparseIndex::with_text_analyzer(analyzer);
     for point in points {
         let point = point?;
         let point = point.borrow();

@@ -30,17 +30,28 @@ def main():
         if name.startswith(("CHIRONDB_", "GAUSSDB_")) and name != "CHIRONDB_API_KEY":
             del env[name]
 
-    def request(method, path, body=None):
+    def send(method, path, body=None):
         connection = http.client.HTTPConnection("127.0.0.1", ports[0], timeout=10)
         try:
             connection.request(method, path, None if body is None else json.dumps(body),
                 {"Authorization": "Bearer " + env["CHIRONDB_API_KEY"], "Content-Type": "application/json"})
             response = connection.getresponse()
-            result = response.read()
-            assert response.status == 200, (path, response.status, result[:500])
-            return json.loads(result)
+            return response.status, response.read()
         finally:
             connection.close()
+
+    def request(method, path, body=None):
+        status, result = send(method, path, body)
+        assert status == 200, (path, status, result[:500])
+        return json.loads(result)
+
+    def ready():
+        # HTTP answers 503 {"status":"starting"} until recovery finishes.
+        status, result = send("GET", "/health")
+        if status == 503 and json.loads(result).get("status") == "starting":
+            return False
+        assert status == 200, ("/health", status, result[:500])
+        return True
 
     with tempfile.TemporaryDirectory(prefix="chirondb-binary-smoke-") as directory:
         command = [str(binaries / ("chirondb" + suffix)), "--data-dir", str(Path(directory) / "db"),
@@ -56,7 +67,9 @@ def main():
                         if server.poll() is not None:
                             raise RuntimeError("binary exited during startup")
                         try:
-                            request("GET", "/health")
+                            if not ready():
+                                time.sleep(0.05)
+                                continue
                             for name, endpoint in (("chirongrpcctl", f"http://127.0.0.1:{ports[1]}"),
                                                    ("chironwirectl", f"127.0.0.1:{ports[2]}")):
                                 subprocess.run([str(binaries / (name + suffix)), "--endpoint", endpoint, "health"],

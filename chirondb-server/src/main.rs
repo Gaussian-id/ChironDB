@@ -20,6 +20,7 @@ use chirondb::{
     rbac::{RbacConfig, Role},
     security_paths::StoragePolicy,
     segment::ColdObjectStoreConfig,
+    startup_gate::StartupGate,
     tenant::TenantEnforcement,
     tls, wire,
 };
@@ -41,6 +42,41 @@ enum TenantMode {
     Disabled,
     DryRun,
     Enforced,
+}
+
+/// Read-audit acknowledgement. Mirrors `audit::ReadAck`; kept separate so the
+/// CLI surface does not expose the internal type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum AuditReadAck {
+    Durable,
+    Grouped,
+}
+
+impl From<AuditReadAck> for chirondb::audit::ReadAck {
+    fn from(mode: AuditReadAck) -> Self {
+        match mode {
+            AuditReadAck::Durable => Self::Durable,
+            AuditReadAck::Grouped => Self::Grouped,
+        }
+    }
+}
+
+/// `grouped` trades the fsync wait of successful access records for a
+/// bounded crash-loss window, so the production security profile refuses it
+/// and defaults to `durable`. Any other installation defaults to `grouped`.
+fn audit_read_ack(
+    mode: Option<AuditReadAck>,
+    secure_profile: bool,
+) -> anyhow::Result<chirondb::audit::ReadAck> {
+    match mode {
+        Some(AuditReadAck::Grouped) if secure_profile => bail!(
+            "--audit-read-ack grouped is refused by the production security profile; \
+             it is for loopback, insecure-dev or benchmark listeners only"
+        ),
+        Some(mode) => Ok(mode.into()),
+        None if secure_profile => Ok(chirondb::audit::ReadAck::Durable),
+        None => Ok(chirondb::audit::ReadAck::Grouped),
+    }
 }
 
 impl From<TenantMode> for TenantEnforcement {
@@ -128,6 +164,18 @@ struct Args {
     /// to nobody. Backfill first, confirm with `dry-run`, then enforce.
     #[arg(long, value_enum, default_value_t = TenantMode::Disabled)]
     tenant_enforcement: TenantMode,
+    /// Acknowledgement of successful access audit records (authentication
+    /// and authorized reads): `durable` or `grouped`.
+    ///
+    /// `durable` publishes a response only after those records are fsynced.
+    /// `grouped` appends the same records in hash-chain order and fsyncs them
+    /// in the background, without waiting, while fewer than 1024 records are
+    /// unsynced: a crash can lose at most those records. Mutations, denials
+    /// and protected installations stay durable in both modes. Default:
+    /// `durable` under the production security profile (which refuses
+    /// `grouped`), `grouped` otherwise.
+    #[arg(long, value_enum)]
+    audit_read_ack: Option<AuditReadAck>,
     #[arg(long)]
     config: Option<PathBuf>,
     #[arg(long)]
@@ -489,6 +537,31 @@ fn install_shutdown_signals() -> anyhow::Result<tokio::sync::mpsc::UnboundedRece
 }
 
 #[cfg(test)]
+mod audit_read_ack_policy {
+    use super::{AuditReadAck, audit_read_ack};
+    use chirondb::audit::ReadAck;
+
+    #[test]
+    fn default_follows_the_profile_and_grouped_is_refused_by_secure_profile() {
+        assert_eq!(audit_read_ack(None, true).unwrap(), ReadAck::Durable);
+        assert_eq!(audit_read_ack(None, false).unwrap(), ReadAck::Grouped);
+        assert_eq!(
+            audit_read_ack(Some(AuditReadAck::Durable), true).unwrap(),
+            ReadAck::Durable
+        );
+        assert_eq!(
+            audit_read_ack(Some(AuditReadAck::Durable), false).unwrap(),
+            ReadAck::Durable
+        );
+        assert_eq!(
+            audit_read_ack(Some(AuditReadAck::Grouped), false).unwrap(),
+            ReadAck::Grouped
+        );
+        assert!(audit_read_ack(Some(AuditReadAck::Grouped), true).is_err());
+    }
+}
+
+#[cfg(test)]
 mod worker_thread_selection {
     use super::select_worker_threads;
 
@@ -530,6 +603,7 @@ async fn async_main() -> anyhow::Result<()> {
     let console_key_file = args.console_api_key_file.clone();
     let console_key_out = args.console_key_out.clone();
     let tenant_enforcement: TenantEnforcement = args.tenant_enforcement.into();
+    let audit_read_ack_mode = args.audit_read_ack;
     let log_target = if console_requested {
         observability::LogTarget::Stderr
     } else {
@@ -592,6 +666,7 @@ async fn async_main() -> anyhow::Result<()> {
     if secure_profile && tenant_enforcement != TenantEnforcement::Enforced {
         bail!("production listeners require --tenant-enforcement enforced after tenant migration");
     }
+    let read_ack = audit_read_ack(audit_read_ack_mode, secure_profile)?;
     if secure_profile && config.cluster.is_some() {
         bail!("production security profile supports a single node; cluster/Raft is not available");
     }
@@ -643,22 +718,75 @@ async fn async_main() -> anyhow::Result<()> {
         config.cold_object_store_url.as_deref(),
         &config.data_dir,
     )?;
-    let db = Db::open_with_cold_object_store_config(&config.data_dir, cold_object_store.clone())
-        .with_context(|| format!("failed to open data dir {}", config.data_dir.display()))?;
+    // Bind HTTP before recovery so a supervisor can tell "starting" from
+    // "dead": the gate answers 503 `starting` until the real router is
+    // installed on this same listener. gRPC and ChironWire bind after open.
+    let startup = StartupGate::new();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let http_listener = tokio::net::TcpListener::bind(config.listen_http)
+        .await
+        .with_context(|| format!("failed to bind HTTP listener {}", config.listen_http))?;
+    let http_server = {
+        let gate = startup.router(reloadable_tls.is_some());
+        let tls = reloadable_tls.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            match tls {
+                Some(tls) => api::serve_tls_router_until(
+                    http_listener,
+                    tls,
+                    gate,
+                    shutdown,
+                    PROTOCOL_DRAIN_DEADLINE,
+                )
+                .await
+                .context("https server failed"),
+                None => api::serve_router_until(http_listener, gate, shutdown)
+                    .await
+                    .context("http server failed"),
+            }
+        })
+    };
+    // The task outlives the `servers` future; stop it with the other
+    // listeners once the protocol drain is over.
+    let http_abort = http_server.abort_handle();
+    tracing::info!(
+        listen_http = %config.listen_http,
+        "HTTP listener bound; answering 503 starting while the database opens"
+    );
+    let db = Db::open_with_cold_object_store_config_and_phases(
+        &config.data_dir,
+        cold_object_store.clone(),
+        &|phase| startup.set_phase(phase.as_str()),
+    )
+    .with_context(|| format!("failed to open data dir {}", config.data_dir.display()))?;
     let tls_reloader = reloadable_tls
         .as_ref()
         .map(|tls| tls.spawn_reloader(db.clone()));
     if secure_profile {
-        db.validate_protected_admission().context(
-            "production admission requires durable identity and verified protected collections",
-        )?;
-        chirondb::audit::verify_hash_chain(&config.data_dir)
-            .context("secure startup refused an invalid audit chain")?;
+        startup_phase(&startup, "protected_admission", || {
+            db.validate_protected_admission().context(
+                "production admission requires durable identity and verified protected collections",
+            )
+        })?;
+        startup_phase(&startup, "audit_chain", || {
+            chirondb::audit::verify_hash_chain(&config.data_dir)
+                .context("secure startup refused an invalid audit chain")
+        })?;
     }
     db.set_max_points_per_collection(max_points_per_collection);
     db.set_default_with_payload(config.default_with_payload);
     db.set_intra_query_parallel(config.intra_query_parallel);
     db.set_tenant_enforcement(tenant_enforcement);
+    db.set_audit_read_ack(read_ack);
+    if db.audit_read_ack() == chirondb::audit::ReadAck::Grouped {
+        tracing::info!(
+            "grouped access-audit acknowledgement is active: successful authentication and \
+             read responses do not wait for their audit fsync; a crash may lose up to 1024 \
+             such records. Use --audit-read-ack durable to wait"
+        );
+        metrics::gauge!("chirondb_audit_read_ack_grouped").set(1.0);
+    }
     if tenant_enforcement != TenantEnforcement::Disabled {
         // Worth a line in the log: it changes what every request can see.
         tracing::warn!(
@@ -878,9 +1006,11 @@ async fn async_main() -> anyhow::Result<()> {
         }
     }
 
-    chirondb::ml_runtime::initialize(&db)
-        .map_err(anyhow::Error::msg)
-        .context("failed to recover ML refresh scheduler")?;
+    startup_phase(&startup, "ml_runtime", || {
+        chirondb::ml_runtime::initialize(&db)
+            .map_err(anyhow::Error::msg)
+            .context("failed to recover ML refresh scheduler")
+    })?;
 
     let http_db = db.clone();
     let grpc_db = db.clone();
@@ -897,36 +1027,21 @@ async fn async_main() -> anyhow::Result<()> {
         cors_origins: config.cors_origins.clone(),
         storage_policy: storage_policy.clone(),
     };
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let http_shutdown = shutdown.clone();
+    startup_phase(&startup, "http_router", || {
+        startup.open(match http_tls {
+            Some(_) => api::tls_router_with_options(http_db, http_auth, http_options),
+            None => api::router_with_options(http_db, http_auth, http_options),
+        })
+    });
+    tracing::info!(
+        duration_ms = startup.elapsed().as_millis() as u64,
+        "ChironDB startup finished; HTTP serving, gRPC and ChironWire binding now"
+    );
     let grpc_shutdown = shutdown.clone();
     let wire_shutdown = shutdown.clone();
     let servers = async {
         tokio::try_join!(
-            async {
-                match http_tls {
-                    Some(tls) => api::serve_tls_config_with_options_until(
-                        http_db,
-                        http_auth,
-                        config.listen_http,
-                        tls,
-                        http_options,
-                        http_shutdown,
-                        PROTOCOL_DRAIN_DEADLINE,
-                    )
-                    .await
-                    .context("https server failed"),
-                    None => api::serve_with_options_until(
-                        http_db,
-                        http_auth,
-                        config.listen_http,
-                        http_options,
-                        http_shutdown,
-                    )
-                    .await
-                    .context("http server failed"),
-                }
-            },
+            async { http_server.await.context("http server task failed")? },
             async {
                 match grpc_tls {
                     Some(tls) => grpc::serve_tls_config_with_options_until(
@@ -1021,6 +1136,7 @@ async fn async_main() -> anyhow::Result<()> {
             );
         }
     }
+    http_abort.abort();
     shutdown_db.cancel_shutdown_work();
     let finalization_deadline = process_deadline
         .checked_sub(FINALIZATION_RESERVE)
@@ -1045,6 +1161,19 @@ async fn async_main() -> anyhow::Result<()> {
     }
     tracing::info!(?report, "ChironDB shutdown completed");
     Ok(())
+}
+
+/// Report `phase` on `/health` while `work` runs, then log its duration.
+fn startup_phase<T>(gate: &StartupGate, phase: &'static str, work: impl FnOnce() -> T) -> T {
+    gate.set_phase(phase);
+    let started = Instant::now();
+    let result = work();
+    tracing::info!(
+        phase,
+        duration_ms = started.elapsed().as_millis() as u64,
+        "startup phase finished"
+    );
+    result
 }
 
 fn spawn_auto_compaction(
@@ -1761,6 +1890,7 @@ cors_origin = ["http://127.0.0.1:3000"]
             console_key_out: None,
             console_role: super::ConsoleRole::ReadWrite,
             tenant_enforcement: super::TenantMode::Disabled,
+            audit_read_ack: None,
             collection: None,
             config: Some(config_path),
             listen_http: None,
@@ -1842,6 +1972,7 @@ auto_compact_interval_secs = 2
             console_key_out: None,
             console_role: super::ConsoleRole::ReadWrite,
             tenant_enforcement: super::TenantMode::Disabled,
+            audit_read_ack: None,
             collection: None,
             config: Some(config_path),
             listen_http: Some("127.0.0.1:27401".parse().unwrap()),

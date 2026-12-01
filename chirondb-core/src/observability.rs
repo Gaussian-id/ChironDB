@@ -289,6 +289,7 @@ fn otel_enabled_from_env() -> bool {
 /// Process and cache gauges are sampled when metrics/health are observed,
 /// rather than adding procfs/syscall work to every durable mutation.
 pub(crate) fn refresh_runtime_gauges() {
+    crate::relational::publish_pool_gauges();
     let profile = crate::resource_profile::current();
     metrics::gauge!("chirondb_resource_effective_memory_bytes")
         .set(profile.effective_memory_bytes as f64);

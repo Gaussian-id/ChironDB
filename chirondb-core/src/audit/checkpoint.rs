@@ -100,7 +100,7 @@ pub(super) fn publish(
         active_digest: suffix.finalize().into(),
     };
     crate::failpoint::check("audit_checkpoint.before_publish")?;
-    registry.disk.publish_checkpoint(&checkpoint)?;
+    registry.disk_mut()?.publish_checkpoint(&checkpoint)?;
     crate::failpoint::check("audit_checkpoint.after_publish")?;
     metrics::counter!("chirondb_audit_checkpoints_total").increment(1);
     Ok(())
@@ -210,7 +210,7 @@ pub(super) fn recover(
         return Ok(None);
     };
     let load = (|| {
-        let Some(c): Option<Owned<Checkpoint>> = registry.disk.load_checkpoint()? else {
+        let Some(c): Option<Owned<Checkpoint>> = registry.disk_mut()?.load_checkpoint()? else {
             return Ok(None);
         };
         if c.version != 1
@@ -226,7 +226,7 @@ pub(super) fn recover(
             return Err(invalid("audit recovery checkpoint prefix changed"));
         }
         let authority = journal.storage_projection_authority()?;
-        for record in registry.disk.cursor()? {
+        for record in registry.disk()?.cursor()? {
             let record = record?;
             let entry = record.decode::<registry::Entry>()?;
             if record.key() != entry.key() {
@@ -254,9 +254,9 @@ pub(super) fn recover(
         Err(error) => {
             tracing::warn!(%error, "discarding audit checkpoint; validating full log");
             metrics::counter!("chirondb_audit_checkpoint_fallbacks_total").increment(1);
-            registry.disk = crate::relational::disk_map::DiskMap::new(
+            registry.disk = Some(crate::relational::disk_map::DiskMap::scratch(
                 audit_log_path(root).parent().expect("audit directory"),
-            )?;
+            )?);
             Ok(None)
         }
     }

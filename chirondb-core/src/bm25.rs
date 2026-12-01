@@ -2,8 +2,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::{
-    filter::tokenize,
-    model::Point,
+    model::{Point, TextAnalyzer},
     search::{AdmittedVec, BorrowedMap, RankedHeap, SparseSearchOutcome},
 };
 
@@ -15,6 +14,7 @@ const B: f64 = 0.75;
 #[derive(Debug, Default)]
 pub(crate) struct TextIndex {
     fields: HashMap<String, Field>,
+    analyzer: TextAnalyzer,
 }
 
 #[derive(Debug, Default)]
@@ -61,15 +61,23 @@ impl Statistics {
     }
 }
 
-fn frequencies(text: &str) -> BTreeMap<String, u32> {
+fn frequencies(analyzer: TextAnalyzer, text: &str) -> BTreeMap<String, u32> {
     let mut terms = BTreeMap::new();
-    for term in tokenize(text) {
+    for term in crate::text_analyzer::analyze(analyzer, text) {
         *terms.entry(term).or_default() += 1;
     }
     terms
 }
 
 impl TextIndex {
+    /// An empty index whose postings and queries use `analyzer`.
+    pub(crate) fn with_analyzer(analyzer: TextAnalyzer) -> Self {
+        Self {
+            fields: HashMap::new(),
+            analyzer,
+        }
+    }
+
     pub(crate) fn insert(&mut self, point: &Point) {
         let Some(payload) = point.payload.as_object() else {
             return;
@@ -82,7 +90,7 @@ impl TextIndex {
         for (name, value) in payload {
             let Some(text) = value.as_str() else { continue };
             let field = self.fields.entry(name.clone()).or_default();
-            let terms = frequencies(text);
+            let terms = frequencies(self.analyzer, text);
             let length = terms.values().map(|tf| *tf as usize).sum();
             field.all.insert(length, &terms);
             field
@@ -119,7 +127,7 @@ impl TextIndex {
             let Some(document) = field.documents.remove(&point.id) else {
                 continue;
             };
-            let terms = frequencies(text);
+            let terms = frequencies(self.analyzer, text);
             field.all.remove(document.length, &terms);
             if let Some(stats) = field.tenants.get_mut(&document.tenant) {
                 stats.remove(document.length, &terms);
@@ -190,7 +198,7 @@ impl TextIndex {
         let Some(stats) = stats else {
             return Ok(empty_outcome());
         };
-        let terms = query::Terms::new(query)?;
+        let terms = query::Terms::analyzed(query, self.analyzer)?;
         rank_postings(
             field,
             &terms,
@@ -235,7 +243,7 @@ impl TextIndex {
         let Some(field) = self.fields.get(field) else {
             return Ok(empty_outcome());
         };
-        let terms = query::Terms::new(query)?;
+        let terms = query::Terms::analyzed(query, self.analyzer)?;
         if limit == 0 || terms.is_empty() {
             return Ok(empty_outcome());
         }

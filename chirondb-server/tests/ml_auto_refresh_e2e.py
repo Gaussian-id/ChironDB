@@ -110,9 +110,15 @@ class Daemon:
         self.process = subprocess.Popen(command, env=env, stdout=self.log, stderr=self.log)
         def ready():
             assert self.process.poll() is None, f"server exited; inspect server-{self.starts}.log"
+            # HTTP answers 503 {"status":"starting"} until recovery finishes.
             try:
-                return self.request("GET", "/health")
-            except (OSError, urllib.error.URLError):
+                with urllib.request.urlopen(self.base + "/health", timeout=15) as response:
+                    return json.load(response)
+            except urllib.error.HTTPError as error:
+                body = json.loads(error.read())
+                assert error.code == 503 and body.get("status") == "starting", (error.code, body)
+                return False
+            except OSError:
                 return False
         eventually(ready, "server readiness", 90)
 

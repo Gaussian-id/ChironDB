@@ -34,6 +34,31 @@ const AUDIT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 const AUDIT_QUEUE_CAPACITY: usize = 8192;
 const AUDIT_GROUP_COMMIT_MAX: usize = 128;
 const AUDIT_GROUP_COMMIT_DELAY: Duration = Duration::from_millis(1);
+/// Under [`ReadAck::Grouped`], at most this many appended records may be
+/// unsynced before a read acknowledgement waits again. It bounds both the
+/// crash-loss window and memory pinned by a slow or stalled audit disk.
+pub const AUDIT_GROUPED_UNSYNCED_MAX: u64 = 1024;
+
+/// How a successful read request's audit records are acknowledged before its
+/// response is published. Mutations, authentication failures, authorization
+/// denials and every non-read event stay durable before their response in
+/// both modes; only callers of [`AuditReceipt::acknowledge_read`] consult it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReadAck {
+    /// Wait for the group-commit fsync covering the request's records.
+    #[default]
+    Durable,
+    /// Append in hash-chain order and start the group commit, but publish
+    /// without waiting while the writer is healthy and fewer than
+    /// [`AUDIT_GROUPED_UNSYNCED_MAX`] records are unsynced. A crash can lose
+    /// at most those unsynced read records; the chain still verifies.
+    Grouped,
+}
+/// Relaxed (standard) installations: no request waits for an audit fsync, so
+/// the group waits longer and does not compete with commit fsyncs for the
+/// device on every request (`F_FULLFSYNC` on macOS flushes the whole drive).
+const RELAXED_GROUP_COMMIT_DELAY: Duration = Duration::from_millis(50);
+const RELAXED_GROUP_COMMIT_MAX: usize = 4096;
 
 static AUDIT_APPEND_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -112,6 +137,53 @@ struct AuditSlot {
     pending: Arc<AtomicUsize>,
 }
 
+/// An appended audit event whose durable acknowledgement can be joined with
+/// the next event in the same request. Dropping an unconsumed receipt still
+/// waits, including when a request is cancelled before its handler runs.
+#[derive(Debug)]
+pub struct AuditReceipt {
+    writer: Arc<AuditWriter>,
+    sequence: u64,
+    awaited: bool,
+    _slot: AuditSlot,
+}
+
+impl AuditReceipt {
+    /// Start the durability barrier without waiting on the calling thread.
+    /// Read-only work may overlap it, but the owner must still wait (or drop
+    /// this receipt) before publishing its response.
+    pub fn request_durability(&self) {
+        self.writer.urge_group_commit();
+    }
+
+    pub fn wait(mut self) -> Result<()> {
+        self.awaited = true;
+        self.writer.wait_for_sequence(self.sequence)
+    }
+
+    /// Acknowledge a successful read's record under the writer's
+    /// [`ReadAck`]. `Durable` is exactly [`Self::wait`]. `Grouped` refuses a
+    /// failed or closed writer, starts the group commit and returns without
+    /// waiting unless the unsynced backlog has reached its cap.
+    pub fn acknowledge_read(mut self) -> Result<()> {
+        if self.writer.read_ack() == ReadAck::Durable {
+            return self.wait();
+        }
+        self.awaited = true;
+        self.writer.acknowledge_grouped(self.sequence)
+    }
+}
+
+impl Drop for AuditReceipt {
+    fn drop(&mut self) {
+        if !self.awaited
+            && let Err(error) = self.writer.wait_for_sequence(self.sequence)
+        {
+            tracing::error!(%error, "cancelled request audit acknowledgement failed");
+        }
+    }
+}
+
 impl Drop for AuditSlot {
     fn drop(&mut self) {
         self.pending.fetch_sub(1, Ordering::Release);
@@ -119,13 +191,25 @@ impl Drop for AuditSlot {
 }
 
 impl AuditOperation {
-    pub fn success(mut self, details: Value) -> Result<()> {
+    pub fn success(self, details: Value) -> Result<()> {
+        self.succeed(details, false)
+    }
+
+    /// Success of a mutation whose transaction-journal decision is already
+    /// durable. That decision carries the canonical audit projection, which
+    /// recovery re-materializes, so a standard installation does not wait for
+    /// this record's fsync. See [`AuditWriter::append`].
+    pub(crate) fn success_journaled(self, details: Value) -> Result<()> {
+        self.succeed(details, true)
+    }
+
+    fn succeed(mut self, details: Value, journal_covered: bool) -> Result<()> {
         let intent = self
             .intent
             .as_ref()
             .ok_or_else(|| invalid("audit operation is already complete"))?;
         self.writer
-            .finish(intent, "success", None, details)
+            .finish_with_coverage(intent, "success", None, details, journal_covered)
             .map_err(audit_unavailable)?;
         self.intent = None;
         Ok(())
@@ -169,6 +253,8 @@ pub struct AuditWriter {
     pending: Arc<AtomicUsize>,
     group_committer: GroupCommitter,
     closed: AtomicBool,
+    grouped_reads: AtomicBool,
+    relaxed: Arc<AtomicBool>,
     // Last: registry files and their temporary owners drop before the root lease.
     journal: Option<Arc<crate::transaction_journal::TransactionJournal>>,
 }
@@ -190,11 +276,17 @@ struct GroupCommitter {
 #[derive(Debug)]
 struct WriterState {
     file: File,
+    /// Replaced when a root replacement installs another verified chain and
+    /// file. A group fsync of the previous file must not advance the new
+    /// chain; the committer holds a clone only for the duration of its sync.
+    root_epoch: Arc<()>,
     path: PathBuf,
     sequence: u64,
     previous_hash: String,
     durable_sequence: u64,
     group_pending: usize,
+    /// A caller is blocked on durability: commit the group now.
+    urgent: bool,
     group_started: Option<Instant>,
     writer_error: Option<String>,
     preappend_unavailable: bool,
@@ -202,6 +294,50 @@ struct WriterState {
 }
 
 impl AuditWriter {
+    /// Operator policy for read acknowledgements; see [`ReadAck`].
+    pub fn set_read_ack(&self, ack: ReadAck) {
+        self.grouped_reads
+            .store(ack == ReadAck::Grouped, Ordering::Release);
+    }
+
+    /// Protected installations (not relaxed) always acknowledge durably.
+    pub fn read_ack(&self) -> ReadAck {
+        if self.grouped_reads.load(Ordering::Acquire) && self.relaxed.load(Ordering::Acquire) {
+            ReadAck::Grouped
+        } else {
+            ReadAck::Durable
+        }
+    }
+
+    fn acknowledge_grouped(&self, sequence: u64) -> Result<()> {
+        let backlog = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| invalid("audit writer lock poisoned"))?;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(GaussError::AuditUnavailable(
+                    "audit writer is shutting down".to_string(),
+                ));
+            }
+            // Fail closed: once any group sync failed, no read is answered.
+            if let Some(error) = state.writer_error.as_deref() {
+                return Err(audit_unavailable(invalid(error.to_string())));
+            }
+            if state.durable_sequence >= sequence {
+                return Ok(());
+            }
+            state.sequence.saturating_sub(state.durable_sequence)
+        };
+        self.wake_group_committer();
+        if backlog >= AUDIT_GROUPED_UNSYNCED_MAX {
+            metrics::counter!("chirondb_audit_grouped_read_backpressure_total").increment(1);
+            return self.wait_for_sequence(sequence);
+        }
+        metrics::counter!("chirondb_audit_grouped_read_acks_total").increment(1);
+        Ok(())
+    }
+
     /// Append/fsync/rotation failures latch until verified recovery; a failed
     /// pre-append preparation clears only after another append succeeds.
     /// Probes inspect this state without attempting an audited operation.
@@ -260,11 +396,13 @@ impl AuditWriter {
         sync_recovered_audit(&file, &path)?;
         let state = Arc::new(Mutex::new(WriterState {
             file,
+            root_epoch: Arc::new(()),
             path,
             sequence,
             previous_hash,
             durable_sequence: sequence,
             group_pending: 0,
+            urgent: false,
             group_started: None,
             writer_error: None,
             preappend_unavailable: false,
@@ -273,11 +411,13 @@ impl AuditWriter {
         let commit = Arc::new(Condvar::new());
         let signal = Arc::new((Mutex::new(GroupCommitSignal::default()), Condvar::new()));
         let wakeups = Arc::new(AtomicUsize::new(0));
+        let relaxed = Arc::new(AtomicBool::new(false));
         let handle = spawn_group_committer(
             Arc::downgrade(&state),
             Arc::downgrade(&commit),
             Arc::clone(&signal),
             Arc::clone(&wakeups),
+            Arc::clone(&relaxed),
         );
         let writer = Arc::new(Self {
             state,
@@ -289,10 +429,21 @@ impl AuditWriter {
                 wakeups,
             },
             closed: AtomicBool::new(false),
+            grouped_reads: AtomicBool::new(false),
+            relaxed,
             journal,
         });
         writer.recover_interrupted(root)?;
         Ok(writer)
+    }
+
+    /// Someone will wait for the current group: skip the relaxed window.
+    fn urge_group_commit(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.urgent = true;
+        }
+        self.commit.notify_all();
+        self.wake_group_committer();
     }
 
     fn wake_group_committer(&self) {
@@ -355,7 +506,13 @@ impl AuditWriter {
         let mut state = loop {
             crate::relational::check_sql_cancelled()?;
             match self.state.try_lock() {
-                Ok(state) => break state,
+                // Publication flushes and pins the disk map: never overlap a
+                // registry flush running outside the lock.
+                Ok(state) if !state.registry.flush_running() => break state,
+                Ok(state) => {
+                    drop(state);
+                    std::thread::sleep(Duration::from_millis(1))
+                }
                 Err(std::sync::TryLockError::WouldBlock) => {
                     std::thread::sleep(Duration::from_millis(1))
                 }
@@ -393,7 +550,15 @@ impl AuditWriter {
     ) -> Result<T> {
         let mut state = loop {
             match self.state.try_lock() {
-                Ok(state) => break state,
+                // A frozen frontier also excludes registry disk writes.
+                Ok(state) if !state.registry.flush_running() => break state,
+                Ok(state) => {
+                    drop(state);
+                    if Instant::now() >= deadline {
+                        return Err(invalid("audit frontier deadline exceeded"));
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 Err(std::sync::TryLockError::Poisoned(_)) => {
                     return Err(invalid("audit writer lock poisoned"));
                 }
@@ -455,10 +620,8 @@ impl AuditWriter {
             .append(true)
             .open(&path)?;
         sync_recovered_audit(&file, &path)?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| invalid("audit writer lock poisoned"))?;
+        // A running registry flush belongs to the registry replaced here.
+        let mut state = self.idle_registry()?;
         if self.closed.load(Ordering::Acquire) {
             return Err(GaussError::AuditUnavailable(
                 "audit writer is shutting down".to_string(),
@@ -466,11 +629,13 @@ impl AuditWriter {
         }
         *state = WriterState {
             file,
+            root_epoch: Arc::new(()),
             path,
             sequence,
             previous_hash,
             durable_sequence: sequence,
             group_pending: 0,
+            urgent: false,
             group_started: None,
             writer_error: None,
             preappend_unavailable: false,
@@ -524,6 +689,7 @@ impl AuditWriter {
             None,
             details,
             true,
+            false,
         )?;
         Ok(intent)
     }
@@ -571,6 +737,17 @@ impl AuditWriter {
         error_code: Option<&str>,
         details: Value,
     ) -> Result<()> {
+        self.finish_with_coverage(intent, outcome, error_code, details, false)
+    }
+
+    fn finish_with_coverage(
+        &self,
+        intent: &AuditIntent,
+        outcome: &str,
+        error_code: Option<&str>,
+        details: Value,
+        journal_covered: bool,
+    ) -> Result<()> {
         self.append(
             &intent.category,
             &intent.operation,
@@ -581,6 +758,7 @@ impl AuditWriter {
             error_code,
             details,
             true,
+            journal_covered,
         )
     }
 
@@ -591,6 +769,61 @@ impl AuditWriter {
         &self,
         transaction_id: crate::transaction_journal::TransactionId,
         audit: &crate::transaction_journal::TransactionAudit,
+    ) -> Result<()> {
+        self.project_committed_transaction_with(transaction_id, audit, true)
+    }
+
+    /// Append the projection without waiting for its fsync. The caller must
+    /// defer the journal's audit marker until [`Self::sync_appended`].
+    pub(crate) fn project_committed_transaction_deferred(
+        &self,
+        transaction_id: crate::transaction_journal::TransactionId,
+        audit: &crate::transaction_journal::TransactionAudit,
+    ) -> Result<()> {
+        self.project_committed_transaction_with(transaction_id, audit, false)
+    }
+
+    /// Standard installations use the relaxed group window and the policy in
+    /// [`Self::append`]: only successful access events (under
+    /// [`ReadAck::Grouped`]) and journal-covered mutation records skip the
+    /// wait. Protected installations stay blocking.
+    pub(crate) fn set_relaxed(&self, relaxed: bool) {
+        self.relaxed.store(relaxed, Ordering::Release);
+    }
+
+    /// Wait until every record appended so far is durable.
+    pub(crate) fn sync_appended(&self) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| invalid("audit writer lock poisoned"))?;
+        let frontier = state.sequence;
+        if state.durable_sequence < frontier && state.writer_error.is_none() {
+            if state.group_pending == 0 {
+                state.group_pending = 1;
+                state.group_started = Some(Instant::now());
+            }
+            state.urgent = true;
+            self.commit.notify_all();
+            self.wake_group_committer();
+        }
+        while state.durable_sequence < frontier && state.writer_error.is_none() {
+            state = self
+                .commit
+                .wait(state)
+                .map_err(|_| invalid("audit group commit lock poisoned"))?;
+        }
+        if let Some(error) = state.writer_error.as_deref() {
+            return Err(audit_unavailable(invalid(error.to_string())));
+        }
+        Ok(())
+    }
+
+    fn project_committed_transaction_with(
+        &self,
+        transaction_id: crate::transaction_journal::TransactionId,
+        audit: &crate::transaction_journal::TransactionAudit,
+        durable: bool,
     ) -> Result<()> {
         let mut id = [0; 36];
         let operation_id = transaction_id.encode_hyphenated(&mut id);
@@ -621,9 +854,11 @@ impl AuditWriter {
             &audit.context(),
             None,
             &audit.details,
+            durable,
             true,
-            true,
+            durable,
         )
+        .map(|_| ())
     }
 
     /// The recovered hash chain was synchronized before these IDs were
@@ -633,24 +868,89 @@ impl AuditWriter {
         &self,
         transaction_id: crate::transaction_journal::TransactionId,
     ) -> Result<bool> {
-        let state = self
+        let mut state = self
             .state
             .lock()
             .map_err(|_| invalid("audit writer lock poisoned"))?;
-        if self.closed.load(Ordering::Acquire) {
-            return Err(GaussError::AuditUnavailable(
-                "audit writer is shutting down".into(),
-            ));
-        }
-        if let Some(error) = &state.writer_error {
-            return Err(GaussError::AuditUnavailable(error.clone()));
-        }
         let mut id = [0; 36];
-        Ok(state.durable_sequence == state.sequence
-            && state
-                .registry
-                .terminal(transaction_id.encode_hyphenated(&mut id))?
-                .is_some())
+        let id = transaction_id.encode_hyphenated(&mut id);
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(GaussError::AuditUnavailable(
+                    "audit writer is shutting down".into(),
+                ));
+            }
+            if let Some(error) = &state.writer_error {
+                return Err(GaussError::AuditUnavailable(error.clone()));
+            }
+            let found = if state.registry.memory_terminal(id)?.is_some() {
+                true
+            } else if state.registry.flush_running() {
+                state = self
+                    .commit
+                    .wait(state)
+                    .map_err(|_| invalid("audit group commit lock poisoned"))?;
+                continue;
+            } else {
+                state.registry.terminal(id)?.is_some()
+            };
+            return Ok(state.durable_sequence == state.sequence && found);
+        }
+    }
+
+    /// The writer lock with no registry flush running, so the disk map is
+    /// present and every registry entry is visible to disk lookups.
+    fn idle_registry(&self) -> Result<std::sync::MutexGuard<'_, WriterState>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| invalid("audit writer lock poisoned"))?;
+        while state.registry.flush_running() {
+            state = self
+                .commit
+                .wait(state)
+                .map_err(|_| invalid("audit group commit lock poisoned"))?;
+        }
+        Ok(state)
+    }
+
+    /// Write full registry deltas to disk on the appending thread after it
+    /// released the writer lock; appends continue into the next delta. A
+    /// failure keeps the batch in memory (still visible to lookups) and makes
+    /// the next append retry it before writing any audit bytes, as before.
+    fn run_registry_flush(&self, mut flush: registry::Flush) {
+        loop {
+            let (result, panicked) =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| flush.run())) {
+                    Ok(result) => (result, false),
+                    Err(_) => (Err(invalid("audit registry flush panicked")), true),
+                };
+            let Ok(mut state) = self.state.lock() else {
+                // Poisoned: every waiter and later append already fails.
+                return;
+            };
+            let finished = state.registry.finish_flush(flush, result);
+            let next = match finished {
+                Ok(()) => state.registry.start_flush(),
+                Err(error) => {
+                    metrics::counter!("chirondb_audit_registry_flush_failures_total").increment(1);
+                    tracing::warn!(%error, "audit registry flush failed; next append retries it");
+                    // Readiness must not hide a disk-full registry flush.
+                    state.preappend_unavailable = true;
+                    // A panic poisoned the writer lock before this change.
+                    if panicked {
+                        state.writer_error = Some("audit registry flush failed".into());
+                    }
+                    None
+                }
+            };
+            self.commit.notify_all();
+            drop(state);
+            match next {
+                Some(next) => flush = next,
+                None => return,
+            }
+        }
     }
 
     pub fn record(&self, event: AuditEvent<'_>) -> Result<()> {
@@ -666,7 +966,58 @@ impl AuditWriter {
             event.error_code,
             event.details,
             event.durable,
+            false,
         )
+    }
+
+    /// Preserve append ordering and the existing bounded admission while
+    /// allowing a subsequent event to share this event's durability barrier.
+    /// Callers must wait before publishing a successful response. The receipt
+    /// also waits on drop, so parser errors and cancellation cannot discard it.
+    pub fn record_deferred(self: &Arc<Self>, event: AuditEvent<'_>) -> Result<AuditReceipt> {
+        let slot = self.reserve_slot()?;
+        let operation_id = uuid::Uuid::new_v4().to_string();
+        let sequence = self.append_inner(
+            event.category,
+            event.operation,
+            &operation_id,
+            event.outcome,
+            event.collection,
+            event.context,
+            event.error_code,
+            &event.details,
+            event.durable,
+            false,
+            false,
+        )?;
+        Ok(AuditReceipt {
+            writer: Arc::clone(self),
+            sequence,
+            awaited: false,
+            _slot: slot,
+        })
+    }
+
+    fn wait_for_sequence(&self, sequence: u64) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| invalid("audit writer lock poisoned"))?;
+        if state.durable_sequence < sequence && state.writer_error.is_none() {
+            state.urgent = true;
+            self.commit.notify_all();
+            self.wake_group_committer();
+        }
+        while state.durable_sequence < sequence && state.writer_error.is_none() {
+            state = self
+                .commit
+                .wait(state)
+                .map_err(|_| invalid("audit group commit lock poisoned"))?;
+        }
+        if let Some(error) = state.writer_error.as_deref() {
+            return Err(audit_unavailable(invalid(error.to_string())));
+        }
+        Ok(())
     }
 
     fn reserve_slot(&self) -> Result<AuditSlot> {
@@ -680,6 +1031,22 @@ impl AuditWriter {
         })
     }
 
+    /// The single acknowledgement policy for non-projection records.
+    ///
+    /// Protected installations: `durable` records fsync inline and all
+    /// others wait for their group fsync, as before. Standard (relaxed)
+    /// installations:
+    /// - intent records do not wait: the outcome record that follows them in
+    ///   the chain (or the abort record written on drop) decides the wait;
+    /// - the success record of a journal-covered mutation does not wait; the
+    ///   durable commit decision carries its canonical projection;
+    /// - a successful authentication or authorization event
+    ///   ([`is_successful_access`], `durable == false`) under
+    ///   [`ReadAck::Grouped`] does not wait, bounded by
+    ///   [`AUDIT_GROUPED_UNSYNCED_MAX`] and failing closed after a sync error;
+    /// - everything else (denials, failures, admin and non-journaled
+    ///   mutations, or reads under [`ReadAck::Durable`]) waits for an urgent
+    ///   group fsync before the caller may respond.
     #[allow(clippy::too_many_arguments)]
     fn append(
         &self,
@@ -692,19 +1059,41 @@ impl AuditWriter {
         error_code: Option<&str>,
         details: Value,
         durable: bool,
+        journal_covered: bool,
     ) -> Result<()> {
-        self.append_inner(
-            category,
-            operation,
-            operation_id,
-            outcome,
-            collection,
-            context,
-            error_code,
-            &details,
-            durable,
-            false,
-        )
+        let append = |durable, wait| {
+            self.append_inner(
+                category,
+                operation,
+                operation_id,
+                outcome,
+                collection,
+                context,
+                error_code,
+                &details,
+                durable,
+                false,
+                wait,
+            )
+        };
+        if !self.relaxed.load(Ordering::Acquire) {
+            return append(durable, true).map(|_| ());
+        }
+        // An intent never precedes a response on its own: the operation's
+        // outcome record follows it in the chain and decides the wait.
+        if outcome == "intent" || journal_covered {
+            append(false, false)?;
+            self.wake_group_committer();
+            return Ok(());
+        }
+        if !durable
+            && is_successful_access(category, outcome)
+            && self.read_ack() == ReadAck::Grouped
+        {
+            let sequence = append(false, false)?;
+            return self.acknowledge_grouped(sequence);
+        }
+        append(false, true).map(|_| ())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -720,23 +1109,80 @@ impl AuditWriter {
         details: &Value,
         durable: bool,
         once: bool,
-    ) -> Result<()> {
+        wait: bool,
+    ) -> Result<u64> {
+        let mut flush = None;
+        let appended = self.append_locked(
+            category,
+            operation,
+            operation_id,
+            outcome,
+            collection,
+            context,
+            error_code,
+            details,
+            durable,
+            once,
+            wait,
+            &mut flush,
+        );
+        // The writer lock is released: other appends proceed during the
+        // registry's merge, segment write and fsync.
+        if let Some(flush) = flush {
+            self.run_registry_flush(flush);
+        }
+        appended
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_locked(
+        &self,
+        category: &str,
+        operation: &str,
+        operation_id: &str,
+        outcome: &str,
+        collection: Option<&str>,
+        context: &AuditContext,
+        error_code: Option<&str>,
+        details: &Value,
+        durable: bool,
+        once: bool,
+        wait: bool,
+        flush: &mut Option<registry::Flush>,
+    ) -> Result<u64> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| invalid("audit writer lock poisoned"))?;
-        if self.closed.load(Ordering::Acquire) {
-            return Err(GaussError::AuditUnavailable(
-                "audit writer is shutting down".to_string(),
-            ));
-        }
-        if let Some(error) = state.writer_error.as_deref() {
-            return Err(audit_unavailable(invalid(error.to_string())));
-        }
         // Deduplication and append share this lock. A terminal ID may have
         // become visible before its group fsync, or before a failed sync.
         // Never acknowledge it merely because its bytes can be read back.
-        if once && let Some(existing) = state.registry.terminal(operation_id)? {
+        // Every wait here precedes the chain position this append takes.
+        let existing = loop {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(GaussError::AuditUnavailable(
+                    "audit writer is shutting down".to_string(),
+                ));
+            }
+            if let Some(error) = state.writer_error.as_deref() {
+                return Err(audit_unavailable(invalid(error.to_string())));
+            }
+            let flushing = state.registry.flush_running();
+            if state.registry.must_wait_for_flush() {
+                metrics::counter!("chirondb_audit_registry_backpressure_total").increment(1);
+            } else if !once {
+                break None;
+            } else if let Some(existing) = state.registry.memory_terminal(operation_id)? {
+                break Some(existing);
+            } else if !flushing {
+                break state.registry.terminal(operation_id)?;
+            }
+            state = self
+                .commit
+                .wait(state)
+                .map_err(|_| invalid("audit group commit lock poisoned"))?;
+        };
+        if let Some(existing) = existing {
             let record = AuditRecord {
                 schema_version: 2,
                 sequence: 0,
@@ -761,6 +1207,11 @@ impl AuditWriter {
                 ));
             }
             let frontier = state.sequence;
+            if state.durable_sequence < frontier {
+                state.urgent = true;
+                self.commit.notify_all();
+                self.wake_group_committer();
+            }
             while state.durable_sequence < frontier && state.writer_error.is_none() {
                 state = self
                     .commit
@@ -770,7 +1221,7 @@ impl AuditWriter {
             if let Some(error) = state.writer_error.as_deref() {
                 return Err(audit_unavailable(invalid(error.to_string())));
             }
-            return Ok(());
+            return Ok(frontier);
         }
         let rotate = (|| -> Result<()> {
             crate::failpoint::check("audit.before_rotate")?;
@@ -853,6 +1304,8 @@ impl AuditWriter {
             self.commit.notify_all();
             return Err(audit_unavailable(error));
         }
+        // Runs after this append releases the lock, whatever its outcome.
+        *flush = state.registry.start_flush();
         // Clear while this append still owns the writer lock. A group-commit
         // waiter must not later erase a newer preparation failure.
         state.preappend_unavailable = false;
@@ -874,8 +1327,15 @@ impl AuditWriter {
             }
             state.group_pending = state.group_pending.saturating_add(1);
             self.commit.notify_all();
-            self.wake_group_committer();
-            while state.durable_sequence < next && state.writer_error.is_none() {
+            // A deferred owner either appends the following request event or
+            // waits/drops its receipt. That boundary wakes the committer, so
+            // decoding need not race an unnecessary authentication-only sync.
+            if wait {
+                state.urgent = true;
+                self.commit.notify_all();
+                self.wake_group_committer();
+            }
+            while wait && state.durable_sequence < next && state.writer_error.is_none() {
                 state = self
                     .commit
                     .wait(state)
@@ -885,7 +1345,7 @@ impl AuditWriter {
                 return Err(audit_unavailable(invalid(error.to_string())));
             }
         }
-        Ok(())
+        Ok(next)
     }
 
     fn recover_interrupted(&self, _root: &Path) -> Result<()> {
@@ -927,6 +1387,7 @@ fn spawn_group_committer(
     commit: std::sync::Weak<Condvar>,
     signal: Arc<(Mutex<GroupCommitSignal>, Condvar)>,
     wakeups: Arc<AtomicUsize>,
+    relaxed: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("chirondb-audit-commit".to_string())
@@ -949,23 +1410,27 @@ fn spawn_group_committer(
                 wakeups.fetch_add(1, Ordering::AcqRel);
                 metrics::counter!("chirondb_audit_worker_wake_total").increment(1);
 
-                let Some(state) = state.upgrade() else {
+                let Some(state_lock) = state.upgrade() else {
                     return;
                 };
                 let Some(commit) = commit.upgrade() else {
                     return;
                 };
-                let mut state = match state.lock() {
+                let mut state = match state_lock.lock() {
                     Ok(state) => state,
                     Err(_) => return,
                 };
                 if state.group_pending == 0 {
                     continue;
                 }
-                while state.group_pending < AUDIT_GROUP_COMMIT_MAX {
+                let (delay, max) = if relaxed.load(Ordering::Acquire) && !state.urgent {
+                    (RELAXED_GROUP_COMMIT_DELAY, RELAXED_GROUP_COMMIT_MAX)
+                } else {
+                    (AUDIT_GROUP_COMMIT_DELAY, AUDIT_GROUP_COMMIT_MAX)
+                };
+                while state.group_pending < max && !state.urgent {
                     let started = state.group_started.unwrap_or_else(Instant::now);
-                    let Some(remaining) = AUDIT_GROUP_COMMIT_DELAY.checked_sub(started.elapsed())
-                    else {
+                    let Some(remaining) = delay.checked_sub(started.elapsed()) else {
                         break;
                     };
                     let waited = commit.wait_timeout(state, remaining);
@@ -977,11 +1442,41 @@ fn spawn_group_committer(
                         break;
                     }
                 }
-                match state.file.sync_all() {
+                // Sync a duplicate descriptor outside the writer lock, so
+                // appends continue during the fsync and join the next group.
+                // Rotation fsyncs the file it retires before renaming it.
+                let target = state.sequence;
+                let root_epoch = Arc::clone(&state.root_epoch);
+                state.urgent = false;
+                let file = state.file.try_clone();
+                drop(state);
+                let synced = crate::failpoint::check("audit.before_group_sync")
+                    .and_then(|()| file.and_then(|file| file.sync_all()).map_err(Into::into));
+                let mut state = match state_lock.lock() {
+                    Ok(state) => state,
+                    Err(_) => return,
+                };
+                let obsolete = !Arc::ptr_eq(&root_epoch, &state.root_epoch);
+                drop(root_epoch);
+                if obsolete {
+                    // Reload established and notified its own durable
+                    // frontier. This obsolete file no longer owns it.
+                    commit.notify_all();
+                    continue;
+                }
+                match synced {
                     Ok(()) => {
-                        state.durable_sequence = state.sequence;
-                        state.group_pending = 0;
-                        state.group_started = None;
+                        if state.durable_sequence < target {
+                            state.durable_sequence = target;
+                        }
+                        state.group_pending =
+                            usize::try_from(state.sequence.saturating_sub(state.durable_sequence))
+                                .unwrap_or(usize::MAX);
+                        if state.group_pending == 0 {
+                            state.group_started = None;
+                        } else {
+                            state.group_started = Some(Instant::now());
+                        }
                         metrics::counter!("chirondb_audit_worker_flush_total").increment(1);
                     }
                     Err(error) => {
@@ -995,6 +1490,13 @@ fn spawn_group_committer(
             }
         })
         .expect("spawn audit group committer")
+}
+
+/// Authentication and authorization records of a request that was let
+/// through. Denials, failures, admin events and request envelopes are not.
+fn is_successful_access(category: &str, outcome: &str) -> bool {
+    matches!(category, "authentication" | "authorization" | "access")
+        && matches!(outcome, "success" | "authorized")
 }
 
 pub fn audit_log_path(root: &Path) -> PathBuf {
@@ -1641,6 +2143,651 @@ mod tests {
         assert_eq!(records[1]["principal_id"], "alice");
         assert_eq!(records[1]["tenant_id"], "acme");
         assert_eq!(records[1]["outcome"], "success");
+    }
+
+    #[test]
+    fn deferred_authentication_is_durable_with_following_access_and_reopens() {
+        let temp = TempDir::new().unwrap();
+        let writer = AuditWriter::open(temp.path()).unwrap();
+        let context = AuditContext::embedded();
+        let event = |operation| AuditEvent {
+            category: "access",
+            operation,
+            outcome: "success",
+            collection: Some("docs"),
+            context: &context,
+            error_code: None,
+            details: Value::Null,
+            durable: false,
+        };
+        let receipt = writer.record_deferred(event("authenticate")).unwrap();
+        assert_eq!(writer.pending.load(Ordering::Acquire), 1);
+        writer.record(event("authorize")).unwrap();
+        receipt.wait().unwrap();
+        assert_eq!(writer.pending.load(Ordering::Acquire), 0);
+        assert_eq!(writer.state.lock().unwrap().durable_sequence, 2);
+        writer.flush_and_shutdown().unwrap();
+        drop(writer);
+        let reopened = AuditWriter::open(temp.path()).unwrap();
+        assert_eq!(reopened.state.lock().unwrap().durable_sequence, 2);
+        let records = records_for_test(temp.path()).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["operation"], "authenticate");
+        assert_eq!(records[1]["operation"], "authorize");
+        verify_hash_chain(temp.path()).unwrap();
+    }
+
+    #[test]
+    fn cancelled_deferred_audit_waits_and_releases_admission() {
+        let temp = TempDir::new().unwrap();
+        let writer = AuditWriter::open(temp.path()).unwrap();
+        let receipt = writer
+            .record_deferred(AuditEvent {
+                category: "authentication",
+                operation: "search",
+                outcome: "success",
+                collection: None,
+                context: &AuditContext::embedded(),
+                error_code: None,
+                details: Value::Null,
+                durable: false,
+            })
+            .unwrap();
+        drop(receipt);
+        assert_eq!(writer.state.lock().unwrap().durable_sequence, 1);
+        assert_eq!(writer.pending.load(Ordering::Acquire), 0);
+        verify_hash_chain(temp.path()).unwrap();
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn group_sync_does_not_hold_append_lock_or_acknowledge_later_writes() {
+        let temp = TempDir::new().unwrap();
+        let writer = AuditWriter::open(temp.path()).unwrap();
+        let marker = temp.path().join("marker");
+        let release = temp.path().join("release");
+        let _env = crate::failpoint::test_env("pause:audit.before_group_sync", &marker, &release);
+        let context = AuditContext::embedded();
+        let event = || AuditEvent {
+            category: "access",
+            operation: "search",
+            outcome: "success",
+            collection: None,
+            context: &context,
+            error_code: None,
+            details: Value::Null,
+            durable: false,
+        };
+        let first = writer.record_deferred(event()).unwrap();
+        let first_waiter = std::thread::spawn(move || first.wait());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let paused = marker.exists();
+        let (send, receive) = std::sync::mpsc::channel();
+        let append_writer = writer.clone();
+        let appender = std::thread::spawn(move || {
+            send.send(append_writer.record_deferred(AuditEvent {
+                category: "access",
+                operation: "later",
+                outcome: "success",
+                collection: None,
+                context: &AuditContext::embedded(),
+                error_code: None,
+                details: Value::Null,
+                durable: false,
+            }))
+            .unwrap();
+        });
+        let appended = receive.recv_timeout(Duration::from_secs(5));
+        // Release before assertions or receipt drops: a failed regression
+        // must not strand the worker at the deterministic storage boundary.
+        std::fs::write(&release, b"continue").unwrap();
+        first_waiter.join().unwrap().unwrap();
+        appender.join().unwrap();
+        assert!(paused, "group committer did not reach storage boundary");
+        let later = appended
+            .expect("an fsync must not block the append lock")
+            .unwrap();
+        {
+            let state = writer.state.lock().unwrap();
+            assert_eq!(state.sequence, 2);
+            assert_eq!(state.durable_sequence, 1);
+            assert_eq!(state.group_pending, 1);
+        }
+        later.wait().unwrap();
+        assert_eq!(writer.state.lock().unwrap().durable_sequence, 2);
+        assert_eq!(writer.pending.load(Ordering::Acquire), 0);
+        verify_hash_chain(temp.path()).unwrap();
+    }
+
+    fn grouped_read_event(context: &AuditContext) -> AuditEvent<'_> {
+        AuditEvent {
+            category: "access",
+            operation: "grpc_request",
+            outcome: "authorized",
+            collection: Some("docs"),
+            context,
+            error_code: None,
+            details: Value::Null,
+            durable: false,
+        }
+    }
+
+    #[test]
+    fn read_ack_defaults_to_durable_and_grouped_reads_become_durable() {
+        let temp = TempDir::new().unwrap();
+        let writer = AuditWriter::open(temp.path()).unwrap();
+        assert_eq!(writer.read_ack(), ReadAck::Durable);
+        let context = AuditContext::embedded();
+        writer
+            .record_deferred(grouped_read_event(&context))
+            .unwrap()
+            .acknowledge_read()
+            .unwrap();
+        // Durable mode is wait(): acknowledged means synced.
+        assert_eq!(writer.state.lock().unwrap().durable_sequence, 1);
+        writer.set_relaxed(true);
+        writer.set_read_ack(ReadAck::Grouped);
+        assert_eq!(writer.read_ack(), ReadAck::Grouped);
+        for _ in 0..10 {
+            writer
+                .record_deferred(grouped_read_event(&context))
+                .unwrap()
+                .acknowledge_read()
+                .unwrap();
+        }
+        assert_eq!(writer.pending.load(Ordering::Acquire), 0);
+        writer.flush_and_shutdown().unwrap();
+        drop(writer);
+        let reopened = AuditWriter::open(temp.path()).unwrap();
+        assert_eq!(reopened.state.lock().unwrap().durable_sequence, 11);
+        verify_hash_chain(temp.path()).unwrap();
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn grouped_read_ack_returns_before_group_sync_and_durable_waits() {
+        let temp = TempDir::new().unwrap();
+        let writer = AuditWriter::open(temp.path()).unwrap();
+        let marker = temp.path().join("marker");
+        let release = temp.path().join("release");
+        let _env = crate::failpoint::test_env("pause:audit.before_group_sync", &marker, &release);
+        let context = AuditContext::embedded();
+        writer.set_relaxed(true);
+        writer.set_read_ack(ReadAck::Grouped);
+        let grouped = writer
+            .record_deferred(grouped_read_event(&context))
+            .unwrap()
+            .acknowledge_read();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let paused = marker.exists();
+        let unsynced = writer.state.lock().unwrap().durable_sequence;
+        writer.set_read_ack(ReadAck::Durable);
+        let durable_writer = writer.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        let durable = std::thread::spawn(move || {
+            let context = AuditContext::embedded();
+            let receipt = durable_writer
+                .record_deferred(grouped_read_event(&context))
+                .unwrap();
+            send.send(receipt.acknowledge_read()).unwrap();
+        });
+        let early = receive.recv_timeout(Duration::from_millis(300));
+        std::fs::write(&release, b"continue").unwrap();
+        durable.join().unwrap();
+        assert!(paused, "group committer did not reach storage boundary");
+        grouped.expect("grouped read must not wait for the paused sync");
+        assert_eq!(unsynced, 0, "grouped ack returned before its fsync");
+        assert!(early.is_err(), "durable read returned before its fsync");
+        receive.recv().unwrap().unwrap();
+        writer.flush_and_shutdown().unwrap();
+        assert_eq!(writer.state.lock().unwrap().durable_sequence, 2);
+        verify_hash_chain(temp.path()).unwrap();
+    }
+
+    fn access_event<'a>(
+        context: &'a AuditContext,
+        category: &'a str,
+        outcome: &'a str,
+        durable: bool,
+    ) -> AuditEvent<'a> {
+        AuditEvent {
+            category,
+            operation: "policy",
+            outcome,
+            collection: Some("docs"),
+            context,
+            error_code: (outcome != "success").then_some("denied"),
+            details: Value::Null,
+            durable,
+        }
+    }
+
+    /// Spawn `work` and report whether it finished within 300 ms.
+    #[cfg(feature = "fault-injection")]
+    fn returns_early(work: impl FnOnce() -> Result<()> + Send + 'static) -> (bool, JoinHandle<()>) {
+        let (send, receive) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || send.send(work()).unwrap());
+        let early = receive.recv_timeout(Duration::from_millis(300));
+        let finished = early.is_ok();
+        if let Ok(result) = early {
+            result.unwrap();
+        }
+        (
+            finished,
+            std::thread::spawn(move || {
+                handle.join().unwrap();
+                if !finished {
+                    receive.recv().unwrap().unwrap();
+                }
+            }),
+        )
+    }
+
+    #[test]
+    fn protected_installations_always_acknowledge_reads_durably() {
+        let temp = TempDir::new().unwrap();
+        let writer = AuditWriter::open(temp.path()).unwrap();
+        writer.set_read_ack(ReadAck::Grouped);
+        assert_eq!(writer.read_ack(), ReadAck::Durable);
+        writer.set_relaxed(true);
+        assert_eq!(writer.read_ack(), ReadAck::Grouped);
+        let context = AuditContext::embedded();
+        writer.set_relaxed(false);
+        writer
+            .record(access_event(&context, "authentication", "success", false))
+            .unwrap();
+        assert_eq!(writer.state.lock().unwrap().durable_sequence, 1);
+    }
+
+    /// Standard installation, grouped acknowledgement: only successful access
+    /// events and journal-covered mutation records skip the fsync wait.
+    /// Denials, failures and unjournaled mutations stay durable before the
+    /// caller may respond, even while the group sync is stalled.
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn standard_profile_keeps_denials_and_unjournaled_mutations_durable() {
+        let temp = TempDir::new().unwrap();
+        let writer = AuditWriter::open(temp.path()).unwrap();
+        writer.set_relaxed(true);
+        writer.set_read_ack(ReadAck::Grouped);
+        let marker = temp.path().join("marker");
+        let release = temp.path().join("release");
+        let _env = crate::failpoint::test_env("pause:audit.before_group_sync", &marker, &release);
+        let context = AuditContext::embedded();
+        writer
+            .record(access_event(&context, "authentication", "success", false))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(marker.exists(), "group committer did not reach its sync");
+
+        let mut early = Vec::new();
+        let mut waiters = Vec::new();
+        for (label, category, outcome, durable) in [
+            ("authorized read", "access", "success", false),
+            ("authentication denial", "authentication", "denied", false),
+            ("authorization denial", "authorization", "denied", false),
+            ("failed read", "access", "failure", false),
+            ("admin event", "admin", "success", false),
+            ("unjournaled mutation", "mutation", "success", true),
+        ] {
+            let writer = writer.clone();
+            let (finished, waiter) = returns_early(move || {
+                let context = AuditContext::embedded();
+                writer.record(access_event(&context, category, outcome, durable))
+            });
+            early.push((label, finished));
+            waiters.push(waiter);
+        }
+        let journaled = {
+            let writer = writer.clone();
+            returns_early(move || {
+                writer
+                    .operation("upsert", Some("docs"), AuditContext::embedded())?
+                    .success_journaled(Value::Null)
+            })
+        };
+        let unjournaled = {
+            let writer = writer.clone();
+            returns_early(move || {
+                writer
+                    .operation("compact", Some("docs"), AuditContext::embedded())?
+                    .success(Value::Null)
+            })
+        };
+        std::fs::write(&release, b"continue").unwrap();
+        for waiter in waiters {
+            waiter.join().unwrap();
+        }
+        journaled.1.join().unwrap();
+        unjournaled.1.join().unwrap();
+        assert_eq!(
+            early,
+            vec![
+                ("authorized read", true),
+                ("authentication denial", false),
+                ("authorization denial", false),
+                ("failed read", false),
+                ("admin event", false),
+                ("unjournaled mutation", false),
+            ]
+        );
+        assert!(journaled.0, "a journal-covered success must not wait");
+        assert!(!unjournaled.0, "an unjournaled operation must wait");
+        writer.flush_and_shutdown().unwrap();
+        verify_hash_chain(temp.path()).unwrap();
+    }
+
+    /// Track A: a standard installation forced to `Durable` waits for the
+    /// fsync of a successful access record too.
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn standard_profile_durable_read_ack_waits_for_access_fsync() {
+        let temp = TempDir::new().unwrap();
+        let writer = AuditWriter::open(temp.path()).unwrap();
+        writer.set_relaxed(true);
+        writer.set_read_ack(ReadAck::Durable);
+        let marker = temp.path().join("marker");
+        let release = temp.path().join("release");
+        let _env = crate::failpoint::test_env("pause:audit.before_group_sync", &marker, &release);
+        let (finished, waiter) = {
+            let writer = writer.clone();
+            returns_early(move || {
+                let context = AuditContext::embedded();
+                writer.record(access_event(&context, "authentication", "success", false))
+            })
+        };
+        std::fs::write(&release, b"continue").unwrap();
+        waiter.join().unwrap();
+        assert!(
+            !finished,
+            "a durable acknowledgement returned before its fsync"
+        );
+        assert_eq!(writer.state.lock().unwrap().durable_sequence, 1);
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn grouped_read_backlog_cap_applies_backpressure() {
+        let temp = TempDir::new().unwrap();
+        let writer = AuditWriter::open(temp.path()).unwrap();
+        let marker = temp.path().join("marker");
+        let release = temp.path().join("release");
+        let _env = crate::failpoint::test_env("pause:audit.before_group_sync", &marker, &release);
+        writer.set_relaxed(true);
+        writer.set_read_ack(ReadAck::Grouped);
+        let context = AuditContext::embedded();
+        let mut immediate = Vec::new();
+        for _ in 1..AUDIT_GROUPED_UNSYNCED_MAX {
+            immediate.push(
+                writer
+                    .record_deferred(grouped_read_event(&context))
+                    .unwrap()
+                    .acknowledge_read(),
+            );
+        }
+        let capped_writer = writer.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        let capped = std::thread::spawn(move || {
+            let context = AuditContext::embedded();
+            let receipt = capped_writer
+                .record_deferred(grouped_read_event(&context))
+                .unwrap();
+            send.send(receipt.acknowledge_read()).unwrap();
+        });
+        let early = receive.recv_timeout(Duration::from_millis(300));
+        std::fs::write(&release, b"continue").unwrap();
+        capped.join().unwrap();
+        assert!(immediate.iter().all(Result::is_ok));
+        assert!(early.is_err(), "the capped read must wait for durability");
+        receive.recv().unwrap().unwrap();
+        writer.flush_and_shutdown().unwrap();
+        assert_eq!(
+            writer.state.lock().unwrap().durable_sequence,
+            AUDIT_GROUPED_UNSYNCED_MAX
+        );
+        verify_hash_chain(temp.path()).unwrap();
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn grouped_read_fails_closed_after_group_sync_failure() {
+        let temp = TempDir::new().unwrap();
+        let writer = AuditWriter::open(temp.path()).unwrap();
+        let marker = temp.path().join("marker");
+        let release = temp.path().join("release");
+        let _env = crate::failpoint::test_env("error:audit.before_group_sync", &marker, &release);
+        writer.set_relaxed(true);
+        writer.set_read_ack(ReadAck::Grouped);
+        let context = AuditContext::embedded();
+        // The first ack may return before the injected sync failure lands.
+        let _ = writer
+            .record_deferred(grouped_read_event(&context))
+            .unwrap()
+            .acknowledge_read();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while writer.is_available() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!writer.is_available(), "sync failure did not latch");
+        assert!(
+            writer
+                .record_deferred(grouped_read_event(&context))
+                .is_err()
+        );
+        assert_eq!(writer.state.lock().unwrap().durable_sequence, 0);
+        assert!(writer.flush_and_shutdown().is_err());
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn older_group_sync_cannot_regress_a_rotated_durable_append() {
+        let temp = TempDir::new().unwrap();
+        let writer = AuditWriter::open(temp.path()).unwrap();
+        let marker = temp.path().join("marker");
+        let release = temp.path().join("release");
+        let _env = crate::failpoint::test_env("pause:audit.before_group_sync", &marker, &release);
+        let first = writer
+            .record_deferred(AuditEvent {
+                category: "access",
+                operation: "first",
+                outcome: "success",
+                collection: None,
+                context: &AuditContext::embedded(),
+                error_code: None,
+                details: Value::Null,
+                durable: false,
+            })
+            .unwrap();
+        let first_waiter = std::thread::spawn(move || first.wait());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let paused = marker.exists();
+        let (send, receive) = std::sync::mpsc::channel();
+        let append_writer = writer.clone();
+        let appender = std::thread::spawn(move || {
+            rotate_if_needed_at(&mut append_writer.state.lock().unwrap(), 0).unwrap();
+            send.send(append_writer.record(AuditEvent {
+                category: "access",
+                operation: "new-file",
+                outcome: "success",
+                collection: None,
+                context: &AuditContext::embedded(),
+                error_code: None,
+                details: Value::Null,
+                durable: true,
+            }))
+            .unwrap();
+        });
+        let appended = receive.recv_timeout(Duration::from_secs(5));
+        std::fs::write(&release, b"continue").unwrap();
+        first_waiter.join().unwrap().unwrap();
+        appender.join().unwrap();
+        assert!(paused);
+        appended
+            .expect("a pinned old file must permit a new durable append")
+            .unwrap();
+        let state = writer.state.lock().unwrap();
+        assert_eq!(state.sequence, 2);
+        assert_eq!(state.durable_sequence, 2);
+        assert_eq!(state.group_pending, 0);
+        assert!(state.group_started.is_none());
+        drop(state);
+        verify_hash_chain(temp.path()).unwrap();
+        assert_eq!(records_for_test(temp.path()).unwrap().len(), 2);
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn root_reload_preserves_pending_receipts_during_an_old_file_sync() {
+        let temp = TempDir::new().unwrap();
+        let staged = TempDir::new().unwrap();
+        let writer = AuditWriter::open(temp.path()).unwrap();
+        let old_epoch = Arc::downgrade(&writer.state.lock().unwrap().root_epoch);
+        let marker = temp.path().join("marker");
+        let release = temp.path().join("release");
+        let _env = crate::failpoint::test_env("pause:audit.before_group_sync", &marker, &release);
+        let first = writer
+            .record_deferred(AuditEvent {
+                category: "access",
+                operation: "first",
+                outcome: "success",
+                collection: None,
+                context: &AuditContext::embedded(),
+                error_code: None,
+                details: Value::Null,
+                durable: false,
+            })
+            .unwrap();
+        let first_waiter = std::thread::spawn(move || first.wait());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let paused = marker.exists();
+        let (send, receive) = std::sync::mpsc::channel();
+        let append_writer = writer.clone();
+        let live_root = temp.path().to_owned();
+        let new_root = staged.path().to_owned();
+        let appender = std::thread::spawn(move || {
+            preserve_durable_log(&live_root, &new_root).unwrap();
+            append_writer.reload_after_root_swap(&new_root).unwrap();
+            send.send(append_writer.record_deferred(AuditEvent {
+                category: "access",
+                operation: "new-root",
+                outcome: "success",
+                collection: None,
+                context: &AuditContext::embedded(),
+                error_code: None,
+                details: Value::Null,
+                durable: false,
+            }))
+            .unwrap();
+        });
+        let appended = receive.recv_timeout(Duration::from_secs(5));
+        std::fs::write(&release, b"continue").unwrap();
+        first_waiter.join().unwrap().unwrap();
+        appender.join().unwrap();
+        assert!(paused);
+        let later = appended
+            .expect("verified reload must not wait for the obsolete file barrier")
+            .unwrap();
+        // Wait for the pinned old-root lease to drop, rather than guessing
+        // whether a fixed sleep gave its completion enough scheduler time.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while old_epoch.strong_count() != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(old_epoch.strong_count(), 0);
+        {
+            let state = writer.state.lock().unwrap();
+            assert_eq!(state.sequence, 2);
+            assert_eq!(state.durable_sequence, 1);
+            assert_eq!(state.group_pending, 1);
+        }
+        later.wait().unwrap();
+        assert_eq!(writer.state.lock().unwrap().durable_sequence, 2);
+        verify_hash_chain(staged.path()).unwrap();
+        assert_eq!(records_for_test(staged.path()).unwrap().len(), 2);
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn receipt_can_start_a_barrier_before_its_owner_waits() {
+        let temp = TempDir::new().unwrap();
+        let writer = AuditWriter::open(temp.path()).unwrap();
+        let marker = temp.path().join("marker");
+        let release = temp.path().join("release");
+        let _env = crate::failpoint::test_env("pause:audit.before_group_sync", &marker, &release);
+        let receipt = writer
+            .record_deferred(AuditEvent {
+                category: "access",
+                operation: "search",
+                outcome: "authorized",
+                collection: None,
+                context: &AuditContext::embedded(),
+                error_code: None,
+                details: Value::Null,
+                durable: false,
+            })
+            .unwrap();
+        receipt.request_durability();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let started = marker.exists();
+        let durable = writer
+            .state
+            .try_lock()
+            .map(|state| state.durable_sequence)
+            .ok();
+        std::fs::write(&release, b"continue").unwrap();
+        receipt.wait().unwrap();
+        assert!(
+            started,
+            "read CPU work must be able to overlap the storage barrier"
+        );
+        assert_eq!(durable, Some(0));
+        assert_eq!(writer.state.lock().unwrap().durable_sequence, 1);
+        verify_hash_chain(temp.path()).unwrap();
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn deferred_group_sync_failure_is_not_acknowledged() {
+        let temp = TempDir::new().unwrap();
+        let writer = AuditWriter::open(temp.path()).unwrap();
+        let marker = temp.path().join("marker");
+        let release = temp.path().join("release");
+        let _env = crate::failpoint::test_env("error:audit.before_group_sync", &marker, &release);
+        let receipt = writer
+            .record_deferred(AuditEvent {
+                category: "authentication",
+                operation: "search",
+                outcome: "success",
+                collection: None,
+                context: &AuditContext::embedded(),
+                error_code: None,
+                details: Value::Null,
+                durable: false,
+            })
+            .unwrap();
+        assert!(receipt.wait().is_err());
+        assert!(!writer.is_available());
+        assert_eq!(writer.state.lock().unwrap().durable_sequence, 0);
+        assert_eq!(writer.pending.load(Ordering::Acquire), 0);
+        assert!(writer.flush_and_shutdown().is_err());
     }
 
     #[test]

@@ -40,6 +40,7 @@ fn seeded_db(path: &Path) -> Db {
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     })
     .expect("create collection");
     db.upsert(
@@ -650,6 +651,7 @@ async fn tenant_scope_rejects_cross_tenant_edges_without_explicit_cross_write() 
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     })
     .expect("create collection");
     db.set_tenant_enforcement(TenantEnforcement::Enforced);

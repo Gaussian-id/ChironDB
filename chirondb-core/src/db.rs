@@ -31,7 +31,6 @@ use crate::{
         write_checkpoint, write_segments_manifest,
     },
     data_dir_lock::DataDirLock,
-    distance_soa::soa_top_k,
     error::{GaussError, Result},
     fs_util::{
         copy_dir_contents, directory_size, durable_create_dir, durable_remove_dir_all,
@@ -50,14 +49,14 @@ use crate::{
     },
     restore_journal::{self, RestoreInstallMode, RestoreJournal, RestorePhase},
     segment::{
-        ColdMaterializeScope, ColdObjectStoreConfig, SoASegmentCache,
+        ColdMaterializeScope, ColdObjectStoreConfig,
         materialize_missing_cold_segments_from_object_store,
     },
     snapshot::{SnapshotMarker, read_snapshot_marker, write_snapshot_marker},
     snapshot_journal::{self, SnapshotJournal, SnapshotPhase},
     transaction_journal::{
-        CommittedTransaction, ProjectionKind, TransactionAudit, TransactionId, TransactionJournal,
-        TransactionStatus, TransactionTarget,
+        CommittedTransaction, MarkerTarget, ProjectionKind, TransactionAudit, TransactionId,
+        TransactionJournal, TransactionStatus, TransactionTarget,
     },
     wal::{FrozenWalArchive, Wal, WalEntry, WalRecord, prune_archives},
     wal_archive::{
@@ -68,8 +67,14 @@ use crate::{
     },
 };
 
+#[cfg(any(test, feature = "benchmark-internals"))]
+mod benchmark_recall;
 mod build_admission;
 mod build_lifecycle;
+#[cfg(any(test, feature = "benchmark-internals"))]
+pub use benchmark_recall::{
+    BenchmarkMutableH2qgCapture, BenchmarkPolicyReceipt, BenchmarkSearchResult,
+};
 mod candidate_reads;
 mod catalog_reads;
 pub use catalog_reads::CollectionNameSnapshot;
@@ -83,6 +88,11 @@ mod graph_shadow;
 mod graph_snapshot;
 mod maintenance;
 mod mutation_reads;
+mod recall;
+pub use recall::{
+    RecallCalibrationReport, RecallHealth, RecallMonitoring, RecallObservation, RecallStatusReport,
+    RecallUnverifiedReason,
+};
 mod protected_backup;
 pub use protected_backup::{
     ProtectedBackupManifest, ProtectedJournalArchiveManifest, ProtectedRestoreReceipt,
@@ -108,6 +118,7 @@ mod snapshot_compat;
 mod snapshot_control;
 mod startup;
 pub use snapshot_compat::{SnapshotConversionReceipt, convert_legacy_snapshot};
+pub use startup::OpenPhase;
 mod transaction_recovery;
 #[cfg(test)]
 use transaction_recovery::recover_transaction_storage_projections;
@@ -165,6 +176,7 @@ struct ShutdownLifecycle {
 #[derive(Clone, Debug)]
 pub struct Db {
     inner: Arc<RwLock<DbInner>>,
+    recall_monitor: Arc<recall::MonitorConfig>,
     data_dir: PathBuf,
     graph_identity: Arc<GraphIdentityStore>,
     maintenance_barrier: Arc<RwLock<()>>,
@@ -417,6 +429,18 @@ struct WalFlushCoordinator {
     handle: StdMutex<Option<JoinHandle<()>>>,
     #[cfg_attr(not(test), allow(dead_code, reason = "test-only idle wake assertion"))]
     wakeups: Arc<std::sync::atomic::AtomicUsize>,
+    after_flush: AfterFlush,
+}
+
+/// Runs after each background WAL flush: makes deferred commit decisions and
+/// projection markers durable (see `transaction_journal::deferred`).
+#[derive(Clone)]
+struct AfterFlush(Arc<dyn Fn() -> Result<()> + Send + Sync>);
+
+impl std::fmt::Debug for AfterFlush {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("AfterFlush")
+    }
 }
 
 impl WalFlushCoordinator {
@@ -424,7 +448,10 @@ impl WalFlushCoordinator {
         inner: Weak<RwLock<DbInner>>,
         degraded: Arc<AtomicBool>,
         maintenance: Arc<AtomicBool>,
+        after_flush: Arc<dyn Fn() -> Result<()> + Send + Sync>,
     ) -> Arc<Self> {
+        let after_flush = AfterFlush(after_flush);
+        let worker_after_flush = after_flush.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let dirty = Arc::new(AtomicBool::new(false));
         let wake = Arc::new((StdMutex::new(()), Condvar::new()));
@@ -483,7 +510,9 @@ impl WalFlushCoordinator {
                     let Some(inner) = inner.upgrade() else {
                         break;
                     };
-                    if let Err(error) = flush_wals_inner(&inner) {
+                    if let Err(error) =
+                        flush_wals_inner(&inner).and_then(|()| (worker_after_flush.0)())
+                    {
                         degraded.store(true, Ordering::Release);
                         metrics::counter!(
                             "chirondb_wal_durability_failures_total",
@@ -504,6 +533,7 @@ impl WalFlushCoordinator {
             flush_gate,
             handle: StdMutex::new(Some(handle)),
             wakeups,
+            after_flush,
         })
     }
 
@@ -532,6 +562,10 @@ impl WalFlushCoordinator {
             .take()
         {
             let _ = handle.join();
+        }
+        // Leave nothing for recovery to redo after a clean shutdown.
+        if let Err(error) = (self.after_flush.0)() {
+            tracing::warn!(%error, "final deferred projection flush failed; recovery will redo it");
         }
     }
 
@@ -578,11 +612,23 @@ fn flush_wals_inner(inner: &Arc<RwLock<DbInner>>) -> Result<()> {
         inner.read().catalog_wal.sync()?;
     }
     for collection in collections {
-        let mut collection = collection.write();
-        if collection.wal.is_dirty() {
-            collection.wal.sync()?;
+        // Sync a duplicate descriptor outside the collection lock so writers
+        // to this collection are not stalled for the fsync.
+        let pending = {
+            let guard = collection.read();
+            guard
+                .wal
+                .is_dirty()
+                .then(|| guard.wal.detach_sync())
+                .transpose()?
+        };
+        if let Some(sync) = pending {
+            let result = sync.run();
+            collection.read().wal.finish_detached_sync(&sync, result)?;
         }
-        collection.overlays.publish_pending()?;
+        if collection.read().overlays.is_dirty() {
+            collection.write().overlays.publish_pending()?;
+        }
     }
     metrics::gauge!("chirondb_wal_unsynced_bytes").set(0.0);
     metrics::gauge!("chirondb_wal_oldest_unsynced_seconds").set(0.0);
@@ -667,11 +713,8 @@ struct Collection {
     wal_watermark: u64,
     schema_epoch: u64,
     last_segment_id: Option<String>,
-    /// PC-3: learned `(ef_search, recall)` curve for this collection. Built
-    /// by `Db::calibrate_collection`; consumed by the recall-target →
-    /// ef_search resolver in `Db::search`. `None` ⇒ fall back to the static
-    /// step curve in `h2qg::ef_search_for_recall_target`.
-    recall_curve: Option<Vec<(usize, f32)>>,
+    /// Process-local policy/evidence, scoped to k and the current mutation/index generation.
+    recall: recall::RecallState,
     /// PD-5: true if points were mutated since the last successful compact.
     /// When false, `compact_collection` skips the HNSW rebuild and segment
     /// write — the on-disk state is already current.
@@ -780,7 +823,10 @@ impl Collection {
     /// leaving a recovered WAL tail unindexed would exact-scan that entire
     /// tail on every query after restart.
     fn streamer_hnsw_required(&self) -> bool {
-        !self.streamer.points.is_empty() && self.live_points() >= crate::h2qg::HNSW_THRESHOLD
+        // Text-only collections have no dense vectors for a mutable graph.
+        self.config.vector_dim > 0
+            && !self.streamer.points.is_empty()
+            && self.live_points() >= crate::h2qg::HNSW_THRESHOLD
     }
 
     /// Pin the collection visibility authority once for one logical read.
@@ -1195,20 +1241,33 @@ impl Db {
         root: impl AsRef<Path>,
         cold_object_store: Option<ColdObjectStoreConfig>,
     ) -> Result<Self> {
-        Self::open_with_background_index_rebuild(root, cold_object_store, true)
+        Self::open_with_background_index_rebuild(root, cold_object_store, true, &|_| {})
+    }
+
+    /// [`Self::open_with_cold_object_store_config`] that calls `report` as
+    /// each [`OpenPhase`] starts and logs each phase's duration at INFO.
+    pub fn open_with_cold_object_store_config_and_phases(
+        root: impl AsRef<Path>,
+        cold_object_store: Option<ColdObjectStoreConfig>,
+        report: &dyn Fn(OpenPhase),
+    ) -> Result<Self> {
+        Self::open_with_background_index_rebuild(root, cold_object_store, true, report)
     }
 
     /// Recover committed content for a stopped-source maintenance operation
     /// without building the query-only mutable ANN index from its WAL tail.
     fn open_for_offline_maintenance(root: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with_background_index_rebuild(root, None, false)
+        Self::open_with_background_index_rebuild(root, None, false, &|_| {})
     }
 
     fn open_with_background_index_rebuild(
         root: impl AsRef<Path>,
         cold_object_store: Option<ColdObjectStoreConfig>,
         rebuild_indexes: bool,
+        report: &dyn Fn(OpenPhase),
     ) -> Result<Self> {
+        let mut phases = startup::OpenPhases::new(report);
+        phases.enter(OpenPhase::Preflight)?;
         let data_dir_lock = Arc::new(DataDirLock::acquire(root.as_ref())?);
         let data_dir = data_dir_lock.root().to_path_buf();
         startup::preflight(&data_dir)?;
@@ -1246,6 +1305,7 @@ impl Db {
         // boundary therefore leaves legacy binaries unable to mutate this
         // directory.
         activate_transaction_catalog_guard(&root)?;
+        phases.enter(OpenPhase::TransactionJournal)?;
         let transaction_journal =
             TransactionJournal::open_with_root_lease(&data_dir, Arc::clone(&data_dir_lock))?;
         let (root, common_frontier) = common_frontier::recover(
@@ -1261,9 +1321,11 @@ impl Db {
             &root,
             common_frontier,
         )?;
+        phases.enter(OpenPhase::Relational)?;
         let relational =
             crate::relational::RelationalEngine::open(&root, Arc::clone(&transaction_journal))?;
 
+        phases.enter(OpenPhase::Collections)?;
         let LoadedDbRoot {
             catalog_wal,
             collections,
@@ -1300,6 +1362,7 @@ impl Db {
             let watermark = recovered.catalog_wal.len()?;
             recovered.catalog_wal.drop_prefix(watermark)?;
         }
+        phases.enter(OpenPhase::Audit)?;
         let audit_writer =
             audit::AuditWriter::open_with_journal(&data_dir, Arc::clone(&transaction_journal))?;
         recover_transaction_audit_projections_after(
@@ -1307,6 +1370,7 @@ impl Db {
             &audit_writer,
             common_frontier,
         )?;
+        phases.enter(OpenPhase::Identity)?;
         let identity_authority = crate::security::IdentityAuthority::open_with_audit(
             &data_dir,
             Arc::clone(&audit_writer),
@@ -1339,13 +1403,41 @@ impl Db {
         }
         let durability_degraded = Arc::new(AtomicBool::new(false));
         let maintenance = Arc::new(AtomicBool::new(false));
+        // Recovery above ran with synchronous markers and blocking audit.
+        // From here a standard installation acknowledges after one group
+        // fsync of the commit decision; protected installations keep every
+        // projection and audit record synchronous.
+        let standard = identity_authority.is_none();
+        transaction_journal.set_defer_markers(standard);
+        audit_writer.set_relaxed(standard);
+        // Successful access events skip the fsync wait on a standard
+        // installation; the server can force `Durable` (Track A) and its
+        // production profile always does.
+        audit_writer.set_read_ack(if standard {
+            audit::ReadAck::Grouped
+        } else {
+            audit::ReadAck::Durable
+        });
         let wal_flusher = WalFlushCoordinator::spawn(
             Arc::downgrade(&inner),
             Arc::clone(&durability_degraded),
             Arc::clone(&maintenance),
+            {
+                // Weak: neither handle may extend the data-directory lease.
+                let journal = Arc::downgrade(&transaction_journal);
+                let audit = Arc::downgrade(&audit_writer);
+                Arc::new(move || {
+                    let (Some(journal), Some(audit)) = (journal.upgrade(), audit.upgrade()) else {
+                        return Ok(());
+                    };
+                    journal.sync_all_decisions()?;
+                    journal.persist_deferred_markers(|_| true, || audit.sync_appended())
+                })
+            },
         );
         let db = Self {
             inner,
+            recall_monitor: Arc::new(recall::MonitorConfig::default()),
             data_dir,
             graph_identity,
             _data_dir_lock: data_dir_lock,
@@ -1372,16 +1464,21 @@ impl Db {
             shutdown_lifecycle: Arc::new(ShutdownLifecycle::default()),
             ml_runtime_owner: Arc::new(ml_runtime_owner::MlRuntimeOwner::default()),
         };
+        for collection in db.inner.read().collections.values() {
+            collection.write().recall.monitor = Arc::clone(&db.recall_monitor);
+        }
         let checkpoint_lease: Arc<dyn Send + Sync + std::fmt::Debug> = db._data_dir_lock.clone();
         db.relational
             .read()
             .enable_background_checkpoints(checkpoint_lease);
         metrics::gauge!("chirondb_shutdown_phase").set(f64::from(SHUTDOWN_RUNNING));
+        phases.enter(OpenPhase::Indexes)?;
         if rebuild_indexes {
             db.rebuild_recovered_streamer_indexes();
         }
         db.resume_graph_handle_backfills();
         db.refresh_metrics();
+        phases.finish();
         Ok(db)
     }
 
@@ -1460,6 +1557,7 @@ impl Db {
         let inner = self.inner.write();
         for (_name, coll_arc) in inner.collections.iter() {
             let mut coll = coll_arc.write();
+            coll.recall.invalidate();
             coll.set_intra_query_parallel_on_indexes(self.intra_query_parallel.clone());
         }
     }
@@ -1482,6 +1580,7 @@ impl Db {
         let inner = self.inner.write();
         for (_name, coll_arc) in inner.collections.iter() {
             let mut coll = coll_arc.write();
+            coll.recall.invalidate();
             coll.set_cascade_on_indexes(self.cascade.clone());
         }
     }
@@ -2360,6 +2459,7 @@ impl Db {
                     entry: Box::new(entry),
                 })?;
                 operation_lsn = Some(lsn);
+                collection.recall.invalidate();
                 crate::failpoint::check("multi_model.after_collection_wal")?;
                 let Collection {
                     streamer,
@@ -2463,6 +2563,11 @@ impl Db {
 
     pub fn relational_tables(&self) -> Vec<crate::TableDefinition> {
         self.relational.read().table_definitions()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn relational_engine(&self) -> Arc<crate::RelationalEngine> {
+        Arc::clone(&self.relational.read())
     }
 
     /// Persist the source-watermark format before enabling automatic ML work.
@@ -2958,7 +3063,7 @@ impl Db {
     /// storage. Embedded users can call this before process shutdown; the
     /// server also has a 200 ms background coordinator.
     pub fn flush_wals(&self) -> Result<()> {
-        match flush_wals_inner(&self.inner) {
+        match flush_wals_inner(&self.inner).and_then(|()| self.persist_deferred_projections()) {
             Ok(()) => Ok(()),
             Err(error) => {
                 self.mark_durability_degraded("explicit_flush", &error);
@@ -3075,21 +3180,51 @@ impl Db {
                 self.mark_durability_degraded("transaction_decision", error);
             }
         })?;
+        collection.recall.invalidate();
         let transaction_id = transaction.prepare.transaction_id;
+        // The COMMIT decision is the durability point. On a standard
+        // installation the projection is appended without fsync and its
+        // marker deferred until the flusher (or a reclaim barrier) has synced
+        // this WAL; recovery re-projects a committed transaction whose marker
+        // is missing and drops a projection whose decision never became durable.
+        let defer = self.transaction_journal.defers_markers();
         let projection =
             crate::failpoint::check("transaction.before_storage_projection").and_then(|()| {
-                collection.wal.append(&WalEntry::TransactionApply {
+                let entry = WalEntry::TransactionApply {
                     transaction_id,
                     entry: Box::new(mutation),
-                })
+                };
+                if defer {
+                    collection.wal.append_no_sync(&entry)
+                } else {
+                    collection.wal.append(&entry)
+                }
             });
         let operation_lsn = match projection {
             Ok(lsn) => {
                 self.wal_flusher.request_flush();
-                if let Err(error) = self
-                    .transaction_journal
-                    .mark_projected(transaction_id, ProjectionKind::Storage)
-                {
+                let marked = if defer {
+                    // Weak: a collection can outlive its Db in background
+                    // work, and the journal owns the data-directory lease.
+                    let journal = Arc::downgrade(&self.transaction_journal);
+                    let target = MarkerTarget::Collection(collection_name.to_string());
+                    let barrier_target = target.clone();
+                    collection.wal.ensure_reclaim_barrier(|| {
+                        crate::wal::ReclaimBarrier::new(move || match journal.upgrade() {
+                            Some(journal) => journal.persist_target_markers(&barrier_target),
+                            None => Ok(()),
+                        })
+                    });
+                    self.transaction_journal.mark_storage_projected_deferred(
+                        transaction_id,
+                        target,
+                        &collection.wal,
+                    )
+                } else {
+                    self.transaction_journal
+                        .mark_projected(transaction_id, ProjectionKind::Storage)
+                };
+                if let Err(error) = marked {
                     self.mark_durability_degraded("transaction_storage_marker", &error);
                 }
                 lsn
@@ -3140,22 +3275,55 @@ impl Db {
         Ok((transaction, lsn, projected))
     }
 
+    /// Make every deferred commit decision and projection marker durable now
+    /// instead of at the next background flush.
+    pub(crate) fn persist_deferred_projections(&self) -> Result<()> {
+        self.transaction_journal.sync_all_decisions()?;
+        self.transaction_journal
+            .persist_deferred_markers(|_| true, || self.audit_writer.sync_appended())
+    }
+
     fn project_transaction_audit(&self, transaction: &CommittedTransaction) {
         let transaction_id = transaction.prepare.transaction_id;
+        let defer = self.transaction_journal.defers_markers();
         if let Err(error) =
             crate::failpoint::check("transaction.before_audit_projection").and_then(|()| {
-                self.audit_writer
-                    .project_committed_transaction(transaction_id, &transaction.prepare.audit)
+                if defer {
+                    self.audit_writer.project_committed_transaction_deferred(
+                        transaction_id,
+                        &transaction.prepare.audit,
+                    )
+                } else {
+                    self.audit_writer
+                        .project_committed_transaction(transaction_id, &transaction.prepare.audit)
+                }
             })
         {
             self.mark_durability_degraded("transaction_audit_projection", &error);
             return;
         }
-        if let Err(error) = self
-            .transaction_journal
-            .mark_projected(transaction_id, ProjectionKind::Audit)
-        {
+        let marked = if defer {
+            self.wal_flusher.request_flush();
+            self.transaction_journal
+                .mark_audit_projected_deferred(transaction_id)
+        } else {
+            self.transaction_journal
+                .mark_projected(transaction_id, ProjectionKind::Audit)
+        };
+        if let Err(error) = marked {
             self.mark_durability_degraded("transaction_audit_marker", &error);
+        }
+    }
+
+    /// [`Self::finish_committed_legacy_audit`] for a mutation whose journal
+    /// decision is durable; see [`audit::AuditOperation::success_journaled`].
+    fn finish_journaled_legacy_audit(
+        &self,
+        audit_operation: audit::AuditOperation,
+        details: Value,
+    ) {
+        if let Err(error) = audit_operation.success_journaled(details) {
+            self.mark_durability_degraded("legacy_audit_projection", &error);
         }
     }
 
@@ -3364,6 +3532,7 @@ impl Db {
             collection_name,
             filter,
             false,
+            false,
             MutationContext::client(audit::AuditContext::embedded()),
         )
     }
@@ -3377,6 +3546,7 @@ impl Db {
         self.delete_by_filter_unguarded(
             collection_name,
             filter,
+            false,
             true,
             MutationContext::client(audit::AuditContext::embedded()),
         )
@@ -3865,15 +4035,19 @@ impl Db {
         )
     }
 
+    /// `match_all` is the explicit opt-in a match-all `filter` needs; see
+    /// `Filter::validate_delete_selection`.
     pub fn delete_by_filter_scoped(
         &self,
         collection_name: &str,
         filter: &Filter,
+        match_all: bool,
         scope: &crate::tenant::TenantScope,
     ) -> Result<usize> {
         self.delete_by_filter_unguarded(
             collection_name,
             filter,
+            match_all,
             false,
             MutationContext::scoped(scope),
         )
@@ -3888,6 +4062,7 @@ impl Db {
         self.delete_by_filter_unguarded(
             collection_name,
             filter,
+            false,
             true,
             MutationContext::scoped(scope),
         )
@@ -4094,6 +4269,7 @@ impl Db {
             (None, None) => {}
             _ => return Err(crate::security::SecurityError::Unavailable.into()),
         }
+        col.recall.invalidate();
         col.temporal = state.temporal;
         col.config = state.config;
         col.schema_epoch = state.schema_epoch;
@@ -4212,6 +4388,10 @@ impl Db {
             return Err(GaussError::CollectionNotFound(collection_name.to_string()));
         }
         let root = inner.root.clone();
+        // Recovery requires the storage of every unmarked committed
+        // transaction; mark this collection's projections before it goes.
+        self.transaction_journal
+            .persist_target_markers(&MarkerTarget::Collection(collection_name.to_string()))?;
         let mutation = if protected.is_some() {
             let previous = read_catalog(&root)?.security_revision;
             WalEntry::DropProtectedCollection {
@@ -4796,7 +4976,8 @@ impl Db {
                             metric: collection.config.metric,
                             hnsw_m: collection.config.hnsw_m,
                             hnsw_ef_construction: collection.config.hnsw_ef_construction,
-                            index_kind: crate::seal::SealIndexKind::Algorithm2,
+                            index_kind: crate::seal::SealIndexKind::Algorithm2
+                                .for_vector_dim(collection.config.vector_dim),
                             cascade: self.cascade.clone(),
                             intra_query_parallel: self.intra_query_parallel.clone(),
                         });
@@ -4890,8 +5071,10 @@ impl Db {
             }
             if let Some(transaction) = &committed_transaction {
                 self.project_transaction_audit(transaction);
+                self.finish_journaled_legacy_audit(audit_operation, audit_details);
+            } else {
+                self.finish_committed_legacy_audit(audit_operation, audit_details);
             }
-            self.finish_committed_legacy_audit(audit_operation, audit_details);
             if let Err(error) = crate::failpoint::check("db.after_upsert_durable") {
                 self.mark_durability_degraded("upsert_acknowledgement", &error);
             }
@@ -5463,6 +5646,7 @@ impl Db {
         &self,
         collection_name: &str,
         filter: &crate::Filter,
+        match_all: bool,
         with_edges_acknowledged: bool,
         context: MutationContext,
     ) -> Result<usize> {
@@ -5471,6 +5655,9 @@ impl Db {
             scope,
             ..
         } = context;
+        filter
+            .validate_delete_selection(match_all)
+            .map_err(GaussError::InvalidRequest)?;
         let enforcement = self.tenant_enforcement();
         let _lifecycle = self.lifecycle_gate.read();
         self.ensure_storage_mutations_available()?;
@@ -5885,6 +6072,9 @@ impl Db {
         let coll = self.get_coll(collection_name)?;
         let collection = coll.read();
 
+        if request.vector.is_some() {
+            reject_dense_search_on_text_only(&collection.config)?;
+        }
         if let Some(vector) = &request.vector
             && vector.len() != collection.config.vector_dim
         {
@@ -6331,6 +6521,7 @@ impl Db {
             &guard
         };
         let budget = request.budget_ms.map(Duration::from_millis);
+        reject_dense_search_on_text_only(&collection.config)?;
         if request.vector.len() != collection.config.vector_dim {
             return Err(GaussError::DimensionMismatch {
                 expected: collection.config.vector_dim,
@@ -6379,7 +6570,19 @@ impl Db {
             excluded,
             eligible: &payload_string_filter,
             should_stop: &should_stop,
-            parallel: budget.is_none(),
+            // Bounded ANN candidate lists score serially: entering the small
+            // shared search pool costs more than it saves and blocks
+            // concurrent searches behind each other. Exhaustive scans keep the
+            // parallel flush.
+            parallel: budget.is_none()
+                && crate::search::fan_out_scans_exhaustively(
+                    collection.global_backend(),
+                    &collection.streamer,
+                    collection.sealing.as_deref(),
+                    &collection.searchers,
+                    collection.live_points(),
+                    request.vector_name.as_deref(),
+                ),
             payload_free: request.filter.is_none()
                 || (payload_candidates.is_some()
                     && crate::search::indexed_filter_is_exact(request.filter.as_ref())),
@@ -6447,45 +6650,19 @@ impl Db {
                 vector_name = request.vector_name.as_deref().unwrap_or("default")
             )
             .entered();
-            // PA-1 + PC-3 + W0: explicit ef_search wins; else resolve an
-            // effective recall target and map it through the calibration curve
-            // (learned via Db::calibrate_collection when available, otherwise
-            // the static step curve). The target precedence is:
-            //   request.recall_target  (caller opt-in)
-            //   → config.recall_sla    (P3 contract — e.g. 1.0 keeps exact recall)
-            //   → DEFAULT_RECALL_TARGET (W0: 0.97 throughput default)
-            // so an unconfigured collection runs at 0.97 while a contracted
-            // collection still meets its SLA.
-            // Qdrant semantics: an explicit ef below k under-fills the beam
-            // and returns fewer than k hits, so clamp to at least effective_k.
-            let resolved_recall_target = request
-                .recall_target
-                .or(collection.config.recall_sla)
-                .unwrap_or(crate::h2qg::DEFAULT_RECALL_TARGET);
-            let resolved_ef_search = request
-                .ef_search
-                .or(collection.config.hnsw_ef_search.filter(|value| *value != 0))
-                .map(|x| (x as usize).max(candidate_k))
-                .or_else(|| {
-                    let ef = if let Some(curve) = collection.recall_curve.as_ref() {
-                        ef_search_from_curve(curve, resolved_recall_target).unwrap_or_else(|| {
-                            crate::h2qg::ef_search_for_recall_target(
-                                candidate_k,
-                                resolved_recall_target,
-                                collection.live_points(),
-                                collection.config.vector_dim,
-                            )
-                        })
-                    } else {
-                        crate::h2qg::ef_search_for_recall_target(
-                            candidate_k,
-                            resolved_recall_target,
-                            collection.live_points(),
-                            collection.config.vector_dim,
-                        )
-                    };
-                    Some(ef)
-                });
+            // A held-out default-vector curve cannot certify filtered, named,
+            // recommendation, or differently sized candidate populations.
+            let (resolved_recall_target, resolved_ef) = recall::resolve(
+                collection,
+                candidate_k,
+                request.ef_search,
+                request.recall_target,
+                request.vector_name.is_none()
+                    && request.filter.is_none()
+                    && request.budget_ms.is_none()
+                    && excluded.is_empty(),
+            );
+            let resolved_ef_search = Some(resolved_ef);
 
             crate::search::visit_fan_out_candidates(
                 collection.global_backend(),
@@ -6608,13 +6785,32 @@ impl Db {
                 streamer_indexed + searcher_indexed
             }
         };
-        Ok(IndexStatusResponse {
+        let response = IndexStatusResponse {
             build_in_flight: collection.index_build_in_flight
                 || collection.generation_build_in_flight
                 || collection.sealing.is_some(),
             indexed_points,
             total_points: collection.live_points(),
-        })
+        };
+        #[cfg(any(test, feature = "benchmark-internals"))]
+        let receipt = collection
+            .streamer
+            .hnsw
+            .as_ref()
+            .and_then(crate::h2qg::H2qgIndex::benchmark_build_receipt);
+        #[cfg(any(test, feature = "benchmark-internals"))]
+        let storage = crate::benchmark_build_receipt::StorageSnapshot::capture(
+            &collection.streamer,
+            collection.sealing.as_deref(),
+            &collection.searchers,
+            collection.overlays.current_ref(),
+            collection.id_index.len(),
+            &response,
+        );
+        drop(collection);
+        #[cfg(any(test, feature = "benchmark-internals"))]
+        crate::benchmark_build_receipt::emit_status(collection_name, receipt.as_ref(), &storage);
+        Ok(response)
     }
 
     /// Return whether the collection currently has a frozen streamer being
@@ -6686,20 +6882,9 @@ impl Db {
         })
     }
 
-    /// PC-3: build the per-collection `(ef_search, recall)` curve.
-    ///
-    /// Strategy: sample `samples` query vectors uniformly from the collection's
-    /// existing points (so the data distribution matches production). For each
-    /// query, compute exact brute-force top-`k` as ground truth, then run the
-    /// HNSW search at each candidate `ef_search`. Recall at each ef_search is
-    /// the fraction of exact hits recovered.
-    ///
-    /// Output: the curve is cached on the collection (in-memory only, not
-    /// persisted — recompute on restart). Subsequent search calls with a
-    /// `recall_target` pick the smallest `ef_search` that meets the target.
-    ///
-    /// Returns the curve as `Vec<(ef_search, recall)>` sorted ascending by
-    /// ef_search. No-op on flat collections (recall is always 1.0 there).
+    /// Build a diagnostic curve using stored-point probes. The legacy HTTP
+    /// shape is preserved, but self-query recall is not held-out SLA evidence.
+    /// Use `calibrate_collection_with_queries` for independent validation.
     pub fn calibrate_collection(
         &self,
         collection_name: &str,
@@ -6707,160 +6892,52 @@ impl Db {
         samples: usize,
     ) -> Result<Vec<(usize, f32)>> {
         let _lifecycle = self.lifecycle_gate.read();
-        self.calibrate_collection_unguarded(collection_name, k, samples)
+        self.calibrate_sampled(collection_name, k, samples)
     }
 
-    fn calibrate_collection_unguarded(
-        &self,
-        collection_name: &str,
-        k: usize,
-        samples: usize,
-    ) -> Result<Vec<(usize, f32)>> {
-        let _admission = self.maintenance_barrier.read();
-        let mut operation_metrics = OperationGuard::start("calibrate");
-        let coll = self.get_coll(collection_name)?;
-
-        // Snapshot collection state under read lock.
-        let (config, points_snapshot, h2qg_present) = {
-            let collection = coll.read();
-            (
-                collection.config.clone(),
-                collection
-                    .iter_live()
-                    .map(|point| point.map(Cow::into_owned))
-                    .collect::<Result<Vec<Point>>>()?,
-                collection.streamer.hnsw.is_some()
-                    || collection
-                        .searchers
-                        .iter()
-                        .any(|s| s.index.as_backend().is_some()),
-            )
-        };
-
-        if !h2qg_present || points_snapshot.len() < k {
-            // Flat path → recall is always 1.0 regardless of ef_search.
-            let curve = vec![(k.max(1), 1.0_f32)];
-            let mut collection = coll.write();
-            collection.recall_curve = Some(curve.clone());
-            operation_metrics.succeed();
-            return Ok(curve);
-        }
-
-        // Candidate ef_search values: cover the same grid as the step calibrator.
-        let efs: Vec<usize> = [k, k * 2, k * 4, k * 8, k * 16]
-            .into_iter()
-            .map(|v| v.max(16))
-            .collect();
-
-        // Sample queries from the point set (deterministic via stride).
-        let stride = (points_snapshot.len() / samples.max(1)).max(1);
-        let sample_points: Vec<&Point> = points_snapshot
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| i % stride == 0)
-            .map(|(_, p)| p)
-            .take(samples)
-            .collect();
-
-        // The exact top-k ground truth doesn't depend on `ef` — computing it
-        // once per query (instead of once per (ef, query) pair) drops 5
-        // redundant O(N) passes down to 1. The pass itself is now a
-        // contiguous SoA batch scan (`soa_top_k`) instead of a scattered
-        // per-`Point` walk — the genuine full-scan use case the SoA kernel
-        // was built for (P2E).
-        let soa_cache = SoASegmentCache::from_points(&points_snapshot)?;
-        let exact_ids_per_query: Vec<std::collections::HashSet<String>> = sample_points
-            .iter()
-            .map(|q| {
-                soa_top_k(&soa_cache, &q.vector, k, config.metric)
-                    .map(|hits| {
-                        hits.iter()
-                            .map(|hit| soa_cache.ids()[hit.index].clone())
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            })
-            .collect();
-
-        let mut curve: Vec<(usize, f32)> = Vec::with_capacity(efs.len());
-        for ef in &efs {
-            let mut total = 0.0_f64;
-            for (q, exact_ids) in sample_points.iter().zip(exact_ids_per_query.iter()) {
-                let req = SearchRequest {
-                    graph: None,
-                    vector: q.vector.clone(),
-                    vector_name: None,
-                    k,
-                    filter: None,
-                    budget_ms: None,
-                    consistency: None,
-                    ef_search: Some(*ef as u32),
-                    recall_target: None,
-                    with_payload: Some(false),
-                };
-                let result = self.search_excluding(
-                    collection_name,
-                    req,
-                    &std::collections::HashSet::new(),
-                    None,
-                )?;
-                let hits = result
-                    .hits
-                    .iter()
-                    .filter(|h| exact_ids.contains(h.id.as_str()))
-                    .count();
-                total += hits as f64 / k.max(1) as f64;
-            }
-            let avg = (total / sample_points.len().max(1) as f64) as f32;
-            curve.push((*ef, avg));
-        }
-
-        {
-            let mut collection = coll.write();
-            collection.recall_curve = Some(curve.clone());
-        }
-        operation_metrics.succeed();
-        Ok(curve)
-    }
-
-    /// P3 — run a fresh calibration and decide whether the collection's
-    /// contracted `recall_sla` is still being met at the engine's active
-    /// `ef_search` choice. Emits a `recall_sla_breach` audit event when a
-    /// drift is detected so the audit chain has a durable record of the
-    /// violation.
-    ///
-    /// Returns `Ok(None)` when:
-    /// - the collection has no `recall_sla` (monitoring disabled)
-    /// - the collection is below the HNSW threshold (flat path → recall=1.0)
-    /// - the SLA is being met at the active ef
-    ///
-    /// Returns `Ok(Some(report))` and writes the audit event when a breach is
-    /// detected. The drift monitor in `chirondb-server::main::spawn_drift_monitor`
-    /// calls this on every collection on a fixed cadence.
+    /// Measure the default k=10 policy using registered held-out queries.
+    /// `None` means no configured SLA or a measured healthy policy. Unknown
+    /// evidence is audited and returned as an error, never reported healthy.
     pub fn check_recall_drift(&self, collection_name: &str) -> Result<Option<RecallDriftReport>> {
+        self.require_recall_scope()?;
         let _lifecycle = self.lifecycle_gate.read();
-        let coll = self.get_coll(collection_name)?;
-        let (recall_sla, configured_ef, point_count, vector_dim) = {
-            let collection = coll.read();
-            (
-                collection.config.recall_sla,
-                collection.config.hnsw_ef_search.filter(|value| *value != 0),
-                collection.live_points(),
-                collection.config.vector_dim,
-            )
-        };
-        let Some(sla) = recall_sla else {
+        if self
+            .get_coll(collection_name)?
+            .read()
+            .config
+            .recall_sla
+            .is_none()
+        {
             return Ok(None);
+        }
+        let status = match self.check_recall_status_unguarded(collection_name, 10) {
+            Ok(status) => status,
+            Err(error) => {
+                self.audit_success(
+                    "recall_sla_unverified",
+                    Some(collection_name),
+                    serde_json::json!({
+                        "reason": "measurement_failed", "error": error.to_string(), "k": 10,
+                    }),
+                )?;
+                return Err(error);
+            }
         };
-        // k=10 / samples=32 matches the operating point used by VectorDBBench
-        // and the ann-benchmarks Recall@10 metric. Cheap enough to run every
-        // few minutes; the calibrator already short-circuits flat-mode.
-        let calibration_k: usize = 10;
-        let curve = self.calibrate_collection_unguarded(collection_name, calibration_k, 32)?;
-        let active_ef = configured_ef.map(|v| v as usize).unwrap_or_else(|| {
-            crate::h2qg::default_ef_search(calibration_k, point_count, vector_dim)
-        });
-        let Some(report) = evaluate_recall_drift(&curve, sla, active_ef) else {
+        if status.health == RecallHealth::Unverified {
+            self.audit_success(
+                "recall_sla_unverified",
+                Some(collection_name),
+                serde_json::json!({
+                    "reason": format!("{:?}", status.reason), "k": status.k,
+                    "active_ef": status.active_ef, "generation": status.generation,
+                }),
+            )?;
+            return Err(GaussError::InvalidRequest(format!(
+                "recall SLA is unverified: {:?}",
+                status.reason
+            )));
+        }
+        let Some(report) = status.drift() else {
             return Ok(None);
         };
         self.ensure_storage_mutations_available()?;
@@ -6868,11 +6945,10 @@ impl Db {
             "recall_sla_breach",
             Some(collection_name),
             serde_json::json!({
-                "sla": report.sla,
-                "active_ef": report.active_ef,
+                "sla": report.sla, "active_ef": report.active_ef,
                 "observed_recall_at_active_ef": report.observed_recall_at_active_ef,
-                "ef_search_needed": report.ef_search_needed,
-                "k": calibration_k,
+                "ef_search_needed": report.ef_search_needed, "k": status.k,
+                "validation_queries": status.validation_queries, "generation": status.generation,
             }),
         )?;
         Ok(Some(report))
@@ -7085,7 +7161,7 @@ impl Db {
                 // for the graph-only cut and exposes no backend choice.
                 crate::seal::SealIndexKind::Hnsw
             } else {
-                crate::seal::SealIndexKind::Algorithm2
+                crate::seal::SealIndexKind::Algorithm2.for_vector_dim(collection.config.vector_dim)
             };
             PendingSeal {
                 coll: Arc::clone(&coll),
@@ -7501,6 +7577,7 @@ impl Db {
                             .insert(id.clone(), crate::searcher::SegLoc::Searcher(0));
                     }
                 }
+                collection.recall.invalidate();
                 collection.searchers = vec![new_searcher];
                 collection.rebuild_payload_fallback()?;
                 if input.frozen.is_some() {
@@ -7593,6 +7670,7 @@ impl Db {
                 crate::fs_util::fault_injection::crash_hook(
                     crate::fs_util::fault_injection::HOOK_COMPACT_AFTER_MANIFEST_PUBLISH,
                 )?;
+                collection.recall.invalidate();
                 collection.searchers.clear();
                 collection.id_index.clear();
                 collection.streamer = crate::streamer::Streamer::with_base_lsn(0);
@@ -7846,6 +7924,7 @@ impl Db {
                             crate::searcher::SegLoc::Streamer => {}
                         }
                     }
+                    collection.recall.invalidate();
                     collection.searchers = replacement;
                 } else {
                     for (id, snapshot_location) in &input.entries {
@@ -7855,6 +7934,7 @@ impl Db {
                                 .insert(id.clone(), crate::searcher::SegLoc::Searcher(0));
                         }
                     }
+                    collection.recall.invalidate();
                     collection.searchers = vec![merged_searcher];
                 }
                 collection.rebuild_payload_fallback()?;
@@ -7937,6 +8017,8 @@ impl Db {
                 let final_dir = searchers_dir.join(&segment_id);
                 let tmp_dir =
                     searchers_dir.join(format!(".{segment_id}.tmp-{}", std::process::id()));
+                let index_kind = crate::seal::SealIndexKind::Algorithm2
+                    .for_vector_dim(collection.config.vector_dim);
                 let marker = {
                     let input = MergeInput::new(&collection);
                     crate::seal::build_segment(
@@ -7947,7 +8029,7 @@ impl Db {
                             metric: collection.config.metric,
                             hnsw_m: collection.config.hnsw_m,
                             hnsw_ef_construction: collection.config.hnsw_ef_construction,
-                            index_kind: crate::seal::SealIndexKind::Algorithm2,
+                            index_kind,
                             base_lsn: 0,
                             end_lsn: last_applied_lsn,
                         },
@@ -7966,16 +8048,11 @@ impl Db {
                 )?;
 
                 let store = Arc::new(crate::seal::V4Store::open(&final_dir)?);
-                let index = crate::searcher::SegmentIndex::Ivf(Box::new(
-                    crate::index::ivf_segment::IvfSegmentIndex::open(
-                        &final_dir,
-                        Arc::clone(&store),
-                        collection.config.metric,
-                    )?,
-                ));
-                let named_index = crate::searcher::load_named_algorithm2_indexes(
+                let (index, named_index) = crate::searcher::open_sealed_index(
                     &final_dir,
+                    &store,
                     collection.config.metric,
+                    index_kind,
                 )?;
                 let compact_h2qg_cells = index
                     .as_backend()
@@ -8045,6 +8122,7 @@ impl Db {
                 crate::fs_util::fault_injection::crash_hook(
                     crate::fs_util::fault_injection::HOOK_COMPACT_AFTER_MANIFEST_PUBLISH,
                 )?;
+                collection.recall.invalidate();
                 collection.searchers = vec![new_searcher];
                 collection.id_index = id_index;
                 collection.streamer = crate::streamer::Streamer::with_base_lsn(0);
@@ -8197,6 +8275,7 @@ impl Db {
                     let point = point?;
                     id_index.insert(point.id.clone(), crate::searcher::SegLoc::Searcher(0));
                 }
+                collection.recall.invalidate();
                 collection.searchers = vec![new_searcher];
                 collection.id_index = id_index;
                 collection.rebuild_payload_fallback()?;
@@ -9217,6 +9296,9 @@ impl Db {
         let (old_catalog_wal, old_collections) = {
             let mut inner = self.inner.write();
             let old_catalog_wal = std::mem::replace(&mut inner.catalog_wal, catalog_wal);
+            for collection in collections.values() {
+                collection.write().recall.monitor = Arc::clone(&self.recall_monitor);
+            }
             let old_collections = std::mem::replace(&mut inner.collections, collections);
             (old_catalog_wal, old_collections)
         };
@@ -9588,6 +9670,9 @@ impl Db {
             let mut inner = self.inner.write();
             inner.root = destination.clone();
             let old_catalog_wal = std::mem::replace(&mut inner.catalog_wal, catalog_wal);
+            for collection in collections.values() {
+                collection.write().recall.monitor = Arc::clone(&self.recall_monitor);
+            }
             let old_collections = std::mem::replace(&mut inner.collections, collections);
             (old_catalog_wal, old_collections)
         };
@@ -10009,6 +10094,84 @@ impl Db {
             .map_err(audit::audit_unavailable)
     }
 
+    /// Append a successful authentication event now, retaining its mandatory
+    /// durable acknowledgement until the request's authorization event or
+    /// transport error is ready. No credential material is retained.
+    pub fn audit_authentication_deferred(
+        &self,
+        operation: &str,
+        context: &audit::AuditContext,
+    ) -> Result<audit::AuditReceipt> {
+        self.audit_writer
+            .record_deferred(audit::AuditEvent {
+                category: "authentication",
+                operation,
+                outcome: "success",
+                collection: None,
+                context,
+                error_code: None,
+                details: Value::Null,
+                durable: false,
+            })
+            .map_err(audit::audit_unavailable)
+    }
+
+    /// The transport has already authorized a read. Append that decision now
+    /// and let its CPU work overlap the barrier; the transport must join the
+    /// receipt before publishing any response, including errors.
+    /// Operator policy for successful read acknowledgements; see
+    /// [`audit::ReadAck`]. Defaults to `Durable`.
+    pub fn set_audit_read_ack(&self, ack: audit::ReadAck) {
+        self.audit_writer.set_read_ack(ack);
+    }
+
+    pub fn audit_read_ack(&self) -> audit::ReadAck {
+        self.audit_writer.read_ack()
+    }
+
+    pub fn audit_authorized_read_deferred(
+        &self,
+        operation: &str,
+        collection: &str,
+        context: &audit::AuditContext,
+    ) -> Result<audit::AuditReceipt> {
+        self.audit_writer
+            .record_deferred(audit::AuditEvent {
+                category: "access",
+                operation,
+                outcome: "authorized",
+                collection: Some(collection),
+                context,
+                error_code: None,
+                details: Value::Null,
+                durable: false,
+            })
+            .map_err(audit::audit_unavailable)
+    }
+
+    /// Append a transport request envelope (`access`/`received`) in chain
+    /// order before execution, without waiting. The transport must settle the
+    /// receipt before publishing any response: `acknowledge_read` only for a
+    /// statement that completed as a successful pure read, `wait` otherwise.
+    pub fn audit_request_received_deferred(
+        &self,
+        operation: &str,
+        context: &audit::AuditContext,
+    ) -> Result<audit::AuditReceipt> {
+        self.audit_writer
+            .record_deferred(audit::AuditEvent {
+                category: "access",
+                operation,
+                outcome: "received",
+                collection: None,
+                context,
+                error_code: None,
+                details: Value::Null,
+                durable: false,
+            })
+            .map_err(audit::audit_unavailable)
+    }
+
     fn audit_success(
         &self,
         operation: &str,
@@ -10129,10 +10292,12 @@ impl Drop for Db {
         if Arc::strong_count(&self.ml_runtime_owner) == 1 {
             self.ml_runtime_owner.stop();
         }
-        // The worker keeps only a Weak reference to `inner`, so this is the
-        // final externally-owned handle. Flush first, then stop and join the
-        // coordinator while the collection files are still alive.
-        if Arc::strong_count(&self.inner) == 1 {
+        // Only `Db` clones own the coordinator, so this is the final handle.
+        // `inner` cannot answer that: the flush worker upgrades its Weak
+        // reference for the length of each background flush. Flush first, then
+        // stop and join the coordinator while the collection files, the audit
+        // writer and the transaction journal are still alive.
+        if Arc::strong_count(&self.wal_flusher) == 1 {
             if !self
                 .relational
                 .read()
@@ -10185,10 +10350,13 @@ fn validate_config(config: &CollectionConfig) -> Result<()> {
     {
         return Err(GaussError::InvalidCollectionName(config.name.clone()));
     }
-    if config.vector_dim == 0 || config.vector_dim > MAX_VECTOR_DIM {
+    if config.vector_dim > MAX_VECTOR_DIM {
         return Err(GaussError::InvalidRequest(format!(
-            "vector_dim must be in 1..={MAX_VECTOR_DIM}"
+            "vector_dim must be in 0..={MAX_VECTOR_DIM} (0 creates a text-only collection)"
         )));
+    }
+    if config.vector_dim == 0 {
+        validate_text_only_config(config)?;
     }
     for field in config.payload_schema.keys() {
         validate_payload_field(field)?;
@@ -10581,7 +10749,7 @@ fn load_restore_collections(
                 last_segment_id: checkpoint
                     .as_ref()
                     .and_then(|checkpoint| checkpoint.segment_id.clone()),
-                recall_curve: None,
+                recall: Default::default(),
                 hnsw_dirty: true,
                 index_build_in_flight: false,
                 generation_build_in_flight: false,
@@ -10677,7 +10845,9 @@ fn ef_search_from_curve(curve: &[(usize, f32)], target: f32) -> Option<usize> {
         .map(|(ef, _)| *ef)
 }
 
-/// P3 — pure helper: given a fresh `(ef_search, recall)` curve, the contracted
+/// Legacy curve interpolation helper (diagnostic only). The live SLA monitor
+/// uses exact measured work through `check_recall_status`, never this proxy.
+/// Given a fresh `(ef_search, recall)` curve, the contracted
 /// `recall_sla`, and the `active_ef` the engine would pick today, decide
 /// whether a drift has occurred. Returns `Some` when the SLA is no longer
 /// reachable at `active_ef`, including which ef the curve says we now need.
@@ -10813,6 +10983,7 @@ fn freeze_streamer_for_seal(
     collection: &mut Collection,
     end_lsn: u64,
 ) -> Arc<crate::streamer::Streamer> {
+    collection.recall.invalidate();
     let frozen = Arc::new(std::mem::replace(
         &mut collection.streamer,
         crate::streamer::Streamer::with_base_lsn(end_lsn),
@@ -11259,6 +11430,7 @@ fn run_segment_seal(seal: &PendingSeal) -> Result<()> {
             mutable.attach_sealed_adjacency(published);
         }
     }
+    collection.recall.invalidate();
     collection.searchers.push(new_searcher);
     for id in seal.frozen.points.keys() {
         if collection.id_index.get(id) == Some(&crate::searcher::SegLoc::Sealing) {
@@ -11308,6 +11480,7 @@ fn run_segment_seal(seal: &PendingSeal) -> Result<()> {
     // one build for that current generation so queries and benchmark
     // readiness cannot remain on an ANN-sized flat tail indefinitely.
     let pending_build = if collection.streamer.points.len() >= crate::h2qg::HNSW_THRESHOLD
+        && collection.config.vector_dim > 0
         && collection.sealing.is_none()
         && collection.streamer.hnsw.is_none()
         && !collection.index_build_in_flight
@@ -11640,6 +11813,7 @@ struct PendingIndexBuild {
 /// the next compaction to drop stale entries.
 fn spawn_index_build(pending: PendingIndexBuild) {
     let cleanup_collection = Arc::clone(&pending.coll);
+    let shutdown = Arc::clone(&pending.lifecycle);
     let Some(task_guard) = pending.lifecycle.register() else {
         cleanup_collection.write().index_build_in_flight = false;
         return;
@@ -11730,6 +11904,7 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                             IndexBackend::insert_point(&mut backend, &point, vector_dim)?;
                         }
                     }
+                    collection.recall.invalidate();
                     collection.rabitq = Some(backend);
                     collection.index_build_in_flight = false;
                 }
@@ -11749,6 +11924,7 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                             IndexBackend::insert_point(&mut backend, &point, vector_dim)?;
                         }
                     }
+                    collection.recall.invalidate();
                     collection.vamana = Some(backend);
                     collection.index_build_in_flight = false;
                 }
@@ -11771,6 +11947,7 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                             IndexBackend::insert_point(&mut backend, &point, vector_dim)?;
                         }
                     }
+                    collection.recall.invalidate();
                     collection.ivf = Some(backend);
                     collection.index_build_in_flight = false;
                 }
@@ -11790,7 +11967,30 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                                 "mutable HNSW build cancelled during shutdown".to_string(),
                             )
                         })?;
+                    // The one initial receipt pass runs off-lock. Later receipt
+                    // snapshots clone SHA state and never traverse the graph.
+                    #[cfg(any(test, feature = "benchmark-internals"))]
+                    let receipt_collection_name = coll.read().config.name.clone();
+                    #[cfg(any(test, feature = "benchmark-internals"))]
+                    {
+                        index.benchmark_begin_build_receipt(streamer_base_lsn, owned_points.len());
+                        crate::benchmark_build_receipt::emit(
+                            "snapshot_ready",
+                            &receipt_collection_name,
+                            index.benchmark_build_receipt().as_ref(),
+                        );
+                    }
+                    #[cfg(any(test, feature = "benchmark-internals"))]
+                    let emit_retired = |index: &crate::h2qg::H2qgIndex| {
+                        crate::benchmark_build_receipt::emit(
+                            "retired_stale_generation",
+                            &receipt_collection_name,
+                            index.benchmark_build_receipt().as_ref(),
+                        );
+                    };
                     if !streamer_generation_is_current(&coll, streamer_base_lsn) {
+                        #[cfg(any(test, feature = "benchmark-internals"))]
+                        emit_retired(&index);
                         drop(index);
                         restart_h2qg_build_for_current_streamer(
                             coll,
@@ -11816,6 +12016,8 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                             let collection = coll.read();
                             if collection.streamer.base_lsn != streamer_base_lsn {
                                 drop(collection);
+                                #[cfg(any(test, feature = "benchmark-internals"))]
+                                emit_retired(&index);
                                 drop(index);
                                 restart_h2qg_build_for_current_streamer(
                                     coll,
@@ -11846,6 +12048,8 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                             if position % INDEX_BUILD_LOCK_BACKFILL_MAX == 0
                                 && !streamer_generation_is_current(&coll, streamer_base_lsn)
                             {
+                                #[cfg(any(test, feature = "benchmark-internals"))]
+                                emit_retired(&index);
                                 drop(index);
                                 restart_h2qg_build_for_current_streamer(
                                     coll,
@@ -11867,6 +12071,8 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                     }
                     if collection.streamer.base_lsn != streamer_base_lsn {
                         drop(collection);
+                        #[cfg(any(test, feature = "benchmark-internals"))]
+                        emit_retired(&index);
                         drop(index);
                         restart_h2qg_build_for_current_streamer(
                             coll,
@@ -11877,13 +12083,27 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                         );
                         return Ok(());
                     }
+                    #[cfg(any(test, feature = "benchmark-internals"))]
+                    index.benchmark_enter_locked_catchup();
                     for (id, point) in collection.streamer.points.iter() {
                         if !index.contains(id) {
                             index.insert_point(point, vector_dim)?;
                         }
                     }
+                    collection.recall.invalidate();
+                    #[cfg(any(test, feature = "benchmark-internals"))]
+                    index.benchmark_mark_installed();
+                    #[cfg(any(test, feature = "benchmark-internals"))]
+                    let installed_receipt = index.benchmark_build_receipt();
                     collection.streamer.hnsw = Some(index);
                     collection.index_build_in_flight = false;
+                    drop(collection);
+                    #[cfg(any(test, feature = "benchmark-internals"))]
+                    crate::benchmark_build_receipt::emit(
+                        "installed",
+                        &receipt_collection_name,
+                        installed_receipt.as_ref(),
+                    );
                 }
             }
             Ok(())
@@ -11892,7 +12112,13 @@ fn spawn_index_build(pending: PendingIndexBuild) {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 cleanup_coll.write().index_build_in_flight = false;
-                tracing::error!(%error, "background mutable index build failed");
+                // Shutdown cancels in-flight builds on purpose; recovery
+                // rebuilds the index, so this is not an operator alert.
+                if shutdown.is_cancelled() {
+                    tracing::info!(%error, "background mutable index build stopped by shutdown");
+                } else {
+                    tracing::error!(%error, "background mutable index build failed");
+                }
             }
             Err(_) => {
                 cleanup_coll.write().index_build_in_flight = false;
@@ -11944,6 +12170,49 @@ fn restart_h2qg_build_for_current_streamer(
     if let Some(replacement) = replacement {
         spawn_index_build(replacement);
     }
+}
+
+/// `vector_dim = 0` declares a text-only collection: points carry payload
+/// (BM25 postings, filters, graph) and no dense vector, so every dense index
+/// knob is meaningless and rejected rather than silently ignored.
+fn validate_text_only_config(config: &CollectionConfig) -> Result<()> {
+    let rejected = if !config.named_vector_dims.is_empty() {
+        Some("named vectors")
+    } else if config.hnsw_m.is_some()
+        || config.hnsw_ef_construction.is_some()
+        || config.hnsw_ef_search.is_some()
+    {
+        Some("HNSW parameters")
+    } else if config.recall_sla.is_some() {
+        Some("recall_sla")
+    } else if config.max_vector_norm.is_some() {
+        Some("max_vector_norm")
+    } else if config
+        .quantization
+        .as_deref()
+        .is_some_and(|quantization| !quantization.eq_ignore_ascii_case("none"))
+    {
+        Some("quantization")
+    } else {
+        None
+    };
+    match rejected {
+        Some(setting) => Err(GaussError::InvalidRequest(format!(
+            "a text-only collection (vector_dim 0) cannot set {setting}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Dense search needs dense vectors; a text-only collection answers text search.
+fn reject_dense_search_on_text_only(config: &CollectionConfig) -> Result<()> {
+    if config.vector_dim == 0 {
+        return Err(GaussError::InvalidRequest(format!(
+            "collection {} is text-only (vector_dim 0); use text search",
+            config.name
+        )));
+    }
+    Ok(())
 }
 
 fn validate_point(config: &CollectionConfig, point: &Point) -> Result<()> {
@@ -13112,7 +13381,7 @@ fn load_db_root_with_journal(
                 last_segment_id: checkpoint
                     .as_ref()
                     .and_then(|checkpoint| checkpoint.segment_id.clone()),
-                recall_curve: None,
+                recall: Default::default(),
                 hnsw_dirty: true,
                 index_build_in_flight: false,
                 generation_build_in_flight: false,
@@ -13511,6 +13780,7 @@ fn load_collection_state_with_journal(
                         .bitmap(&searcher.id),
                 )
             })),
+        config.text_analyzer,
     )?;
     let security = security_checkpoint
         .map(|stored| -> Result<_> {
@@ -14450,9 +14720,11 @@ fn should_hard_link_snapshot_file(root: &Path, path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod delete_filter_candidates;
     mod dense_streaming;
     mod encryption_lifecycle;
     mod graph_archive;
+    mod graph_backfill_pending;
     mod graph_compaction;
     mod graph_maintenance;
     mod graph_pitr;
@@ -14602,6 +14874,7 @@ mod tests {
             flush_gate: Arc::new(super::StdMutex::new(())),
             handle: super::StdMutex::new(None),
             wakeups: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            after_flush: super::AfterFlush(Arc::new(|| Ok(()))),
         });
         // Hold the worker's predicate lock in the check-to-wait window.
         let guard = coordinator.wake.0.lock().unwrap();
@@ -14818,6 +15091,8 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let db = Db::open(temp.path()).unwrap();
         db.create_collection(ls_vec_config("sync_failure")).unwrap();
+        // The injected fault hits the next fsync; settle deferred markers first.
+        db.persist_deferred_projections().unwrap();
         let collection = db
             .inner
             .read()
@@ -14882,7 +15157,7 @@ mod tests {
     }
 
     use super::{
-        Collection, Db, PendingSeal, freeze_streamer_for_seal, restore_failed_seal,
+        Collection, Db, PendingSeal, RecallHealth, freeze_streamer_for_seal, restore_failed_seal,
         run_segment_seal,
     };
     use crate::payload_index::{build_payload_index, payload_filter_candidates};
@@ -15065,6 +15340,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         }
     }
 
@@ -16256,7 +16532,16 @@ mod tests {
                     true,
                 )
                 .unwrap_err();
-            assert!(matches!(error, GaussError::WalUnavailable(_)));
+            // PREPARE and COMMIT share one fsync: a failed write is refused
+            // outright, a failed fsync leaves the decision's outcome unknown.
+            if failure == "write" {
+                assert!(matches!(error, GaussError::WalUnavailable(_)), "{error:?}");
+            } else {
+                assert!(
+                    matches!(error, GaussError::CommitOutcomeUnknown { .. }),
+                    "{error:?}"
+                );
+            }
             assert_eq!(db.count("docs", None).unwrap().count, 0);
             assert!(!db.durability_ready());
             assert!(matches!(
@@ -19968,6 +20253,7 @@ mod tests {
             db.delete_by_filter_scoped(
                 "docs",
                 &Filter(json!({"private":"by-filter-payload"})),
+                false,
                 &scope
             )
             .unwrap(),
@@ -20829,16 +21115,32 @@ mod tests {
                 }
                 assert_eq!(mutations.len(), EDGE_BATCH_SIZE);
                 let coll = db.get_coll("docs").unwrap();
-                db.commit_graph_batch_locked(
-                    &mut coll.write(),
-                    GraphBatch {
-                        graph_epoch: crate::graph::GraphEpoch::INITIAL,
-                        edge_mutations: mutations,
-                        ..GraphBatch::default()
-                    },
-                    false,
-                )
-                .unwrap();
+                let batch = GraphBatch {
+                    graph_epoch: crate::graph::GraphEpoch::INITIAL,
+                    edge_mutations: mutations,
+                    ..GraphBatch::default()
+                };
+                // A `wait=false` commit keeps its decoded PREPARE charged to
+                // the storage pool until the background WAL flusher persists
+                // its marker. A writer that outruns the flusher is refused
+                // before PREPARE with retryable memory back-pressure; retry it
+                // as a client would.
+                let mut retries = 0;
+                loop {
+                    match db.commit_graph_batch_locked(&mut coll.write(), batch.clone(), false) {
+                        Ok(_) => break,
+                        Err(error)
+                            if error.detail().code == "sql.resource_exhausted.memory_pressure"
+                                && retries < 500 =>
+                        {
+                            retries += 1;
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        Err(error) => {
+                            panic!("graph batch {batch_index} after {retries} retries: {error}")
+                        }
+                    }
+                }
 
                 if seal_boundary {
                     let seal = prepare_forced_graph_vector_seal(&db, temp.path(), "docs");
@@ -20978,7 +21280,8 @@ mod tests {
         assert!(receipt.durable);
         let coll = db.get_coll("docs").unwrap();
         let collection = coll.read();
-        assert!(!collection.wal.is_dirty());
+        // The receipt is durable through the journal decision; the WAL
+        // projection itself is synced by the flusher before its marker.
         assert_eq!(
             collection.graph_mutable.as_ref().unwrap().live_edge_count(),
             1
@@ -22281,7 +22584,7 @@ mod tests {
         db.set_tenant_enforcement(crate::tenant::TenantEnforcement::Enforced);
         let wal_before = coll.read().wal.len().unwrap();
         let error = db
-            .delete_by_filter_scoped("docs", &filter, &scope)
+            .delete_by_filter_scoped("docs", &filter, false, &scope)
             .unwrap_err();
         assert!(error.to_string().contains("graph.edges_exist"), "{error}");
         assert_eq!(coll.read().wal.len().unwrap(), wal_before);
@@ -22734,27 +23037,8 @@ mod tests {
         db.set_payload("docs", "p000", json!({"version": "suffix"}), false)
             .unwrap();
         db.delete("docs", &["p001".to_string()]).unwrap();
-        // The payload update fills the one-byte successor streamer. Until
-        // the frozen leg finishes sealing, cgroup pressure legitimately rejects
-        // this next upsert before its WAL append. Exercise the client's bounded
-        // retry contract instead of assuming this fixture owns an idle machine.
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            match db.upsert("docs", vec![ls_vec_point("p002", -1.0, "suffix")]) {
-                Ok(_) => break,
-                Err(GaussError::ResourceExhausted(message))
-                    if message
-                        == "both mutable streamers are full under cgroup memory pressure; retry after the background segment seal completes" =>
-                {
-                    assert!(Instant::now() < deadline, "streamer pressure did not clear");
-                    let unchanged = db.get_points("docs", &["p002".to_string()]).unwrap();
-                    assert_eq!(unchanged[0].payload, json!({"version": "sealed"}));
-                    eprintln!("retrying pre-WAL streamer pressure rejection");
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                outcome => panic!("unexpected suffix upsert outcome: {outcome:?}"),
-            }
-        }
+        db.upsert("docs", vec![ls_vec_point("p002", -1.0, "suffix")])
+            .unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -23050,6 +23334,17 @@ mod tests {
 
         let curve = db.calibrate_collection("docs", 10, 8).unwrap();
         assert!(!curve.is_empty());
+        assert_eq!(
+            db.recall_status("docs", 10).unwrap().health,
+            RecallHealth::Unverified
+        );
+        assert!(db.check_recall_drift("docs").is_err());
+        let fitting: Vec<_> = (0..8).map(|i| vec![i as f32 + 0.25, 0.01]).collect();
+        let validation: Vec<_> = (0..8).map(|i| vec![i as f32 + 30.25, 0.01]).collect();
+        let measured = db
+            .calibrate_collection_with_queries("docs", 10, &fitting, &validation)
+            .unwrap();
+        assert_eq!(measured.validation.health, RecallHealth::Healthy);
         assert!(db.check_recall_drift("docs").unwrap().is_none());
     }
 
@@ -24267,6 +24562,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -24326,6 +24622,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -24368,6 +24665,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -24419,6 +24717,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -24462,6 +24761,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -24503,6 +24803,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -24547,6 +24848,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -24576,10 +24878,32 @@ mod tests {
             ],
         )
         .unwrap();
+        for match_all in [json!({}), serde_json::Value::Null] {
+            let error = db
+                .delete_by_filter("col", &crate::Filter(match_all))
+                .unwrap_err();
+            assert!(
+                matches!(&error, GaussError::InvalidRequest(message) if message.contains("match_all")),
+                "{error}"
+            );
+        }
+        let scope = crate::tenant::TenantScope::system();
         let filter: crate::Filter = serde_json::from_value(json!({"keep": false})).unwrap();
+        assert!(matches!(
+            db.delete_by_filter_scoped("col", &filter, true, &scope),
+            Err(GaussError::InvalidRequest(_))
+        ));
+        assert_eq!(db.count("col", None).unwrap().count, 3);
         let deleted = db.delete_by_filter("col", &filter).unwrap();
         assert_eq!(deleted, 2);
         assert_eq!(db.count("col", None).unwrap().count, 1);
+        let all = crate::Filter::default();
+        assert_eq!(
+            db.delete_by_filter_scoped("col", &all, true, &scope)
+                .unwrap(),
+            1
+        );
+        assert_eq!(db.count("col", None).unwrap().count, 0);
     }
 
     #[test]
@@ -24604,6 +24928,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -25014,6 +25339,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         let bulk: Vec<Point> = (0..crate::h2qg::HNSW_THRESHOLD + 10)
@@ -25132,6 +25458,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -25251,6 +25578,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -25379,6 +25707,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         for id in ["first", "second", "third"] {
@@ -25463,6 +25792,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
 
@@ -25858,6 +26188,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -25981,6 +26312,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -26039,6 +26371,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -26172,6 +26505,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -26453,6 +26787,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
 
@@ -26574,6 +26909,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -26656,6 +26992,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -26731,6 +27068,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.snapshot(snapshot.path()).unwrap();
@@ -26822,6 +27160,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.snapshot(snapshot.path()).unwrap();
@@ -26910,6 +27249,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -26988,6 +27328,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.snapshot(snapshot.path()).unwrap();
@@ -27068,6 +27409,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.snapshot(snapshot.path()).unwrap();
@@ -27139,6 +27481,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
 
@@ -27199,6 +27542,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
 
@@ -27247,6 +27591,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
 
@@ -27322,6 +27667,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
 
@@ -27395,6 +27741,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         drop(db);
@@ -27427,6 +27774,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -27518,6 +27866,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
 
@@ -27635,6 +27984,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -27715,6 +28065,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
 
@@ -27814,6 +28165,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -27884,6 +28236,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.snapshot(snapshot.path()).unwrap();
@@ -27921,6 +28274,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -28032,6 +28386,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -28123,6 +28478,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         audit::verify_hash_chain(temp.path()).unwrap();
@@ -28167,6 +28523,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -28357,6 +28714,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -28443,6 +28801,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -28577,6 +28936,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
 
@@ -28660,6 +29020,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
 
@@ -28787,6 +29148,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -28922,6 +29284,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -29041,6 +29404,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -29125,6 +29489,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -29184,6 +29549,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -29295,6 +29661,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -29395,6 +29762,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
 
@@ -29463,6 +29831,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
 
@@ -29552,6 +29921,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -29620,6 +29990,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -29687,6 +30058,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
 
@@ -29754,6 +30126,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
 
@@ -29822,6 +30195,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -29937,6 +30311,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -30087,6 +30462,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -30140,6 +30516,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
 
@@ -30207,6 +30584,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -30379,6 +30757,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(
@@ -30617,6 +30996,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
 
@@ -30651,7 +31031,10 @@ mod tests {
         );
     }
 
-    const BACKGROUND_INDEX_TEST_TIMEOUT: Duration = Duration::from_secs(90);
+    // Readiness is setup, not the foreground concurrency or recall assertion.
+    // Debug graph construction on bounded CI workers needs a separate ceiling.
+    const BACKGROUND_INDEX_TEST_TIMEOUT: Duration =
+        Duration::from_secs(if cfg!(debug_assertions) { 600 } else { 90 });
 
     fn run_background_index_fixture_in_child(name: &str) -> bool {
         const CHILD: &str = "CHIRONDB_BACKGROUND_INDEX_TEST_CHILD";
@@ -30691,6 +31074,49 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn ann_rerank_scores_serially_and_exhaustive_scans_keep_the_search_pool() {
+        if run_background_index_fixture_in_child(stringify!(
+            ann_rerank_scores_serially_and_exhaustive_scans_keep_the_search_pool
+        )) {
+            return;
+        }
+        let flushes = || crate::search::SEARCH_POOL_FLUSHES.with(std::cell::Cell::get);
+        let temp = TempDir::new().unwrap();
+        let db = Db::open(temp.path()).unwrap();
+        for (name, count) in [("hot", crate::h2qg::HNSW_THRESHOLD + 5), ("flat", 300)] {
+            db.create_collection(ls_vec_config(name)).unwrap();
+            db.upsert(
+                name,
+                (0..count)
+                    .map(|index| ls_vec_point(&format!("p{index:05}"), index as f32, name))
+                    .collect(),
+            )
+            .unwrap();
+        }
+        wait_for_h2qg(&db.get_coll("hot").unwrap(), BACKGROUND_INDEX_TEST_TIMEOUT);
+        // k exceeds one rerank batch, so the old ANN path flushed in parallel.
+        let search = |name: &str| {
+            let before = flushes();
+            let response = db.search(name, ls_vec_search(4_321.0, 200)).unwrap();
+            assert!(!response.degraded);
+            assert_eq!(response.hits.len(), 200);
+            assert!(response.searched >= 200);
+            (response, flushes() - before)
+        };
+        let (indexed, indexed_flushes) = search("hot");
+        assert_eq!(
+            indexed_flushes, 0,
+            "a bounded ANN rerank entered SEARCH_POOL"
+        );
+        assert_eq!(indexed.hits[0].id, "p04321");
+        let (_, flat_flushes) = search("flat");
+        assert!(
+            flat_flushes > 0,
+            "an exhaustive scan must keep its parallel flush"
+        );
     }
 
     #[test]
@@ -30896,6 +31322,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .unwrap();
 
@@ -30943,6 +31370,74 @@ mod tests {
             h2qg.contains("extra"),
             "point inserted during the background build must be backfilled into the index"
         );
+        let receipt = h2qg.benchmark_build_receipt().unwrap();
+        let graph = h2qg.diagnostic_graph_stats().unwrap();
+        assert!(receipt.available);
+        assert_eq!(receipt.streamer_base_lsn, guard.streamer.base_lsn);
+        assert_eq!(
+            receipt.current_graph_nodes,
+            crate::h2qg::HNSW_THRESHOLD + 11
+        );
+        assert_eq!(receipt.snapshot_input_count, receipt.snapshot_graph_nodes);
+        assert_eq!(
+            receipt.snapshot_graph_nodes
+                + receipt.off_lock_catchup_insertions
+                + receipt.locked_catchup_insertions,
+            receipt.installed_graph_nodes.unwrap()
+        );
+        assert_eq!(
+            receipt.installed_graph_nodes.unwrap() + receipt.post_install_insertions,
+            receipt.current_graph_nodes
+        );
+        assert_eq!(
+            receipt.current_order_sha256,
+            Some(graph.insertion_order_sha256)
+        );
+        assert_eq!(
+            receipt.current_level_assignment_sha256,
+            Some(graph.level_assignment_sha256)
+        );
+        drop(guard);
+        let duplicate = Point {
+            id: "extra".into(),
+            vector: vec![1.0; 8],
+            vectors: Default::default(),
+            sparse_vector: None,
+            payload: serde_json::Value::Null,
+        };
+        db.upsert("bulk", vec![duplicate.clone()]).unwrap();
+        let after_duplicate = coll
+            .read()
+            .streamer
+            .hnsw
+            .as_ref()
+            .unwrap()
+            .benchmark_build_receipt();
+        assert_eq!(
+            serde_json::to_value(after_duplicate).unwrap(),
+            serde_json::to_value(Some(&receipt)).unwrap()
+        );
+        let mut live = duplicate;
+        live.id = "after-install".into();
+        db.upsert("bulk", vec![live]).unwrap();
+        let after_live = coll
+            .read()
+            .streamer
+            .hnsw
+            .as_ref()
+            .unwrap()
+            .benchmark_build_receipt()
+            .unwrap();
+        assert_eq!(
+            after_live.post_install_insertions,
+            receipt.post_install_insertions + 1
+        );
+        let status = db.index_status("bulk").unwrap();
+        assert_eq!(
+            after_live.current_unique_indexed_points,
+            status.indexed_points
+        );
+        assert_eq!(status.indexed_points, status.total_points);
     }
 
     #[test]
@@ -31007,6 +31502,11 @@ mod tests {
             !h2qg.contains("old-00000"),
             "sealed-generation ids must not leak into the replacement streamer index"
         );
+        let receipt = h2qg.benchmark_build_receipt().unwrap();
+        assert!(receipt.available);
+        assert_eq!(receipt.streamer_base_lsn, next_base_lsn);
+        assert_eq!(receipt.installed_unique_indexed_points, Some(64));
+        assert_eq!(receipt.current_graph_nodes, 64);
     }
 
     #[test]

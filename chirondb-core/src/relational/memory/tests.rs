@@ -1169,3 +1169,32 @@ fn order_by_using_operator_fails_closed() {
         ]
     );
 }
+
+#[test]
+fn hot_pool_gauge_is_published_from_its_counter_not_per_charge() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let pool = Pool::storage(1 << 20);
+    let gauge = |rendered: &str| {
+        rendered
+            .lines()
+            .find(|line| line.starts_with("chirondb_relational_storage_reserved_bytes "))
+            .map(str::to_owned)
+    };
+    metrics::with_local_recorder(&recorder, || {
+        pool.acquire(4096).unwrap();
+        // The per-charge path no longer touches the metrics registry.
+        assert_eq!(gauge(&handle.render()), None);
+        pool.publish_gauge();
+        assert_eq!(
+            gauge(&handle.render()).as_deref(),
+            Some("chirondb_relational_storage_reserved_bytes 4096")
+        );
+        pool.release(4096);
+        pool.publish_gauge();
+        assert_eq!(
+            gauge(&handle.render()).as_deref(),
+            Some("chirondb_relational_storage_reserved_bytes 0")
+        );
+    });
+}

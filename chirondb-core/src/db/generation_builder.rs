@@ -233,7 +233,7 @@ pub(super) fn stage_graph_compaction(
         let index_kind = if input.entries.is_empty() {
             crate::seal::SealIndexKind::Hnsw
         } else {
-            crate::seal::SealIndexKind::Algorithm2
+            crate::seal::SealIndexKind::Algorithm2.for_vector_dim(config.vector_dim)
         };
         let marker = crate::seal::build_segment_resumable(
             &input,
@@ -533,10 +533,11 @@ pub(super) fn stage_lsvec_compaction(
             metric: config.metric,
             hnsw_m: config.hnsw_m,
             hnsw_ef_construction: config.hnsw_ef_construction,
-            index_kind: crate::seal::SealIndexKind::Algorithm2,
+            index_kind: crate::seal::SealIndexKind::Algorithm2.for_vector_dim(config.vector_dim),
             base_lsn: 0,
             end_lsn,
         };
+        let index_kind = seal_config.index_kind;
         let marker = if let Some(prior_graph) = prior_graph.as_ref() {
             crate::seal::build_segment_resumable_with_prior_graph(
                 &input,
@@ -561,15 +562,8 @@ pub(super) fn stage_lsvec_compaction(
         )?;
 
         let store = Arc::new(crate::seal::V4Store::open(&final_dir)?);
-        let index = crate::searcher::SegmentIndex::Ivf(Box::new(
-            crate::index::ivf_segment::IvfSegmentIndex::open(
-                &final_dir,
-                Arc::clone(&store),
-                config.metric,
-            )?,
-        ));
-        let named_index =
-            crate::searcher::load_named_algorithm2_indexes(&final_dir, config.metric)?;
+        let (index, named_index) =
+            crate::searcher::open_sealed_index(&final_dir, &store, config.metric, index_kind)?;
         Ok((marker, store, index, named_index))
     }));
 

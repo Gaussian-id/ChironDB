@@ -893,6 +893,7 @@ mod tests {
                 max_sparse_weight: None,
                 index_kind: None,
                 streamer_max_bytes: 0,
+                text_analyzer: Default::default(),
             },
         };
         let json = serde_json::to_string(&cmd).unwrap();
@@ -929,6 +930,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         };
         sm.apply(&RaftLogEntry {
             term: 1,
@@ -976,6 +978,7 @@ mod tests {
                     max_sparse_weight: None,
                     index_kind: None,
                     streamer_max_bytes: 0,
+                    text_analyzer: Default::default(),
                 },
             },
         });

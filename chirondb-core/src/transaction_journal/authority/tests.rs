@@ -46,6 +46,10 @@ fn batch(sequence: u64) -> crate::relational::RelationalBatch {
 /// Low-level fixture installs the same complete generation without onboarding
 /// a protected Db. Production activation goes through the offline reader fence.
 pub(crate) fn activate(journal: &TransactionJournal) {
+    // Offline migration reads a quiescent journal: publish deferred markers.
+    journal
+        .persist_deferred_markers(|_| true, || Ok(()))
+        .unwrap();
     let mut inner = journal.inner.lock().unwrap();
     let id = inner.claim_installation_id;
     let mut state = JournalState {

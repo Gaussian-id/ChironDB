@@ -304,6 +304,7 @@ fn main() -> Result<()> {
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     })
     .context("create drill collection")?;
 
@@ -629,6 +630,7 @@ fn run_recovery_tier(args: &Args, tier: RecoveryTier) -> Result<()> {
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     })
     .context("create fixed-tier collection")?;
 

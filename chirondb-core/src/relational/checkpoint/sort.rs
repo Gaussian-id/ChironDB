@@ -105,6 +105,7 @@ pub(in crate::relational) struct Sorter {
     // array also makes pathological overflow a resource error, not an allocation.
     levels: [Option<Run>; 64],
     directory: tempfile::TempDir,
+    durability: crate::fs_util::Durability,
     // Buffer allocations drop before their aggregate reservation.
     memory: memory::Charge,
     #[cfg(test)]
@@ -115,7 +116,13 @@ pub(in crate::relational) struct Sorter {
 
 impl Sorter {
     pub(in crate::relational) fn locator(directory: &Path, sequence: u64) -> Result<Self> {
-        Self::with_prefix(directory, SegmentKind::Row, sequence, LOCATOR_PREFIX)
+        Self::with_prefix(
+            directory,
+            SegmentKind::Row,
+            sequence,
+            LOCATOR_PREFIX,
+            crate::fs_util::Durability::Durable,
+        )
     }
 
     pub(in crate::relational) fn new(
@@ -123,7 +130,22 @@ impl Sorter {
         kind: SegmentKind,
         sequence: u64,
     ) -> Result<Self> {
-        Self::with_prefix(directory, kind, sequence, SCRATCH_PREFIX)
+        Self::with_durability(
+            directory,
+            kind,
+            sequence,
+            crate::fs_util::Durability::Durable,
+        )
+    }
+
+    /// A sorter whose runs and merges are written as its owner chose.
+    pub(in crate::relational) fn with_durability(
+        directory: &Path,
+        kind: SegmentKind,
+        sequence: u64,
+        durability: crate::fs_util::Durability,
+    ) -> Result<Self> {
+        Self::with_prefix(directory, kind, sequence, SCRATCH_PREFIX, durability)
     }
 
     fn with_prefix(
@@ -131,6 +153,7 @@ impl Sorter {
         kind: SegmentKind,
         sequence: u64,
         prefix: &str,
+        durability: crate::fs_util::Durability,
     ) -> Result<Self> {
         let byte_limit =
             (crate::resource_profile::current().sql_request_working_set_bytes / 16).max(1) as usize;
@@ -151,6 +174,7 @@ impl Sorter {
             directory: tempfile::Builder::new()
                 .prefix(prefix)
                 .tempdir_in(directory)?,
+            durability,
             memory,
             #[cfg(test)]
             peak_rows: 0,
@@ -203,7 +227,13 @@ impl Sorter {
         }
         self.buffer.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         let path = self.path()?;
-        let metadata = write_segment(&path, self.kind, self.sequence, &self.buffer)?;
+        let metadata = segment::write_segment_as(
+            &path,
+            self.kind,
+            self.sequence,
+            &self.buffer,
+            self.durability,
+        )?;
         self.buffer.clear();
         self.bytes = 0;
         self.memory
@@ -228,9 +258,13 @@ impl Sorter {
 
     fn merge(&mut self, left: Run, right: Run) -> Result<Run> {
         let path = self.path()?;
-        let metadata = segment::write_segment_stream(&path, self.kind, self.sequence, || {
-            Merge::open(&left.path, &right.path)
-        })?;
+        let metadata = segment::write_segment_stream_as(
+            &path,
+            self.kind,
+            self.sequence,
+            self.durability,
+            || Merge::open(&left.path, &right.path),
+        )?;
         let count = left
             .count
             .checked_add(right.count)
@@ -262,7 +296,7 @@ impl Sorter {
             Some(run) => run,
             None => {
                 let path = self.path()?;
-                write_segment(&path, self.kind, self.sequence, &[])?;
+                segment::write_segment_as(&path, self.kind, self.sequence, &[], self.durability)?;
                 Run { path, count: 0 }
             }
         };

@@ -662,6 +662,7 @@ pub fn run(config: &RunConfig) -> Result<AnnBenchmarkReport> {
         max_sparse_weight: None,
         index_kind: config.index_kind.clone(),
         streamer_max_bytes,
+        text_analyzer: Default::default(),
     }
     .normalize();
     let existing = db

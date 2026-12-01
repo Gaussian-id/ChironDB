@@ -31,6 +31,7 @@ fn make_db(points: usize, dim: usize) -> (Db, TempDir) {
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     })
     .unwrap();
     let batch: Vec<Point> = (0..points)

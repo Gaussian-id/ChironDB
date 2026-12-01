@@ -40,6 +40,7 @@ async fn start() -> (TempDir, String, tokio::task::JoinHandle<()>) {
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     })
     .expect("create collection");
     db.upsert(
@@ -253,6 +254,7 @@ async fn atomic_multimodel_transaction_runs_over_grpc() {
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     })
     .expect("collection");
     db.set_graph_lifecycle_scoped("chunks", true, true, &TenantScope::system())

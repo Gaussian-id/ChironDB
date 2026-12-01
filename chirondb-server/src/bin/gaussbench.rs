@@ -845,6 +845,7 @@ fn run_lifecycle(args: LifecycleArgs) -> Result<()> {
         max_sparse_weight: None,
         index_kind: Some(args.index_kind.clone()),
         streamer_max_bytes: args.streamer_max_bytes,
+        text_analyzer: Default::default(),
     })
     .context("create lifecycle collection")?;
 
@@ -992,6 +993,7 @@ fn run_synthetic(args: SyntheticArgs) -> Result<()> {
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     };
     db.create_collection(config)
         .context("create benchmark collection")?;
@@ -1507,6 +1509,7 @@ mod tests {
             max_sparse_weight: None,
             index_kind: Some("lsvec".to_string()),
             streamer_max_bytes: 1024 * 1024,
+            text_analyzer: Default::default(),
         })
         .unwrap();
         db.upsert(

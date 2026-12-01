@@ -13,12 +13,26 @@ impl Deref for Terms {
     }
 }
 impl Terms {
+    #[cfg(test)]
     pub(super) fn new(query: &str) -> Result<Self> {
+        Self::analyzed(query, crate::model::TextAnalyzer::Standard)
+    }
+
+    pub(super) fn analyzed(query: &str, analyzer: crate::model::TextAnalyzer) -> Result<Self> {
         let exhausted = || GaussError::ResourceExhausted("BM25 query terms memory is full".into());
-        let tokens = || {
-            query
-                .split(|ch: char| !ch.is_alphanumeric())
-                .filter(|s| !s.is_empty())
+        // Non-standard analyzers produce owned terms; the query itself is
+        // bounded (8 KiB at the API), so the transient list is too.
+        let analyzed =
+            (!analyzer.is_standard()).then(|| crate::text_analyzer::analyze(analyzer, query));
+        let tokens = || -> Box<dyn Iterator<Item = &str> + '_> {
+            match &analyzed {
+                Some(terms) => Box::new(terms.iter().map(String::as_str)),
+                None => Box::new(
+                    query
+                        .split(|ch: char| !ch.is_alphanumeric())
+                        .filter(|s| !s.is_empty()),
+                ),
+            }
         };
         let (count, text_bytes) = tokens().try_fold((0usize, 0u64), |(n, bytes), term| {
             Ok::<_, GaussError>((

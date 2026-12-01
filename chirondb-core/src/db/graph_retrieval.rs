@@ -454,7 +454,8 @@ pub(super) fn audit_error_code(error: &GaussError) -> &'static str {
         GaussError::DuplicateKey => "chirondb.duplicate_key",
         GaussError::DimensionMismatch { .. } => "chirondb.dimension_mismatch",
         GaussError::InvalidCollectionName(_) => "chirondb.invalid_collection_name",
-        GaussError::InvalidRequest(_) => "chirondb.invalid_request",
+        // Audit codes are persisted; SQL errors keep their pre-0.7.0 code.
+        GaussError::InvalidRequest(_) | GaussError::Sql(_) => "chirondb.invalid_request",
         GaussError::SqlRowPreconditionFailed { .. } => "chironql.sql_row_precondition_failed",
         GaussError::ResourceExhausted(_) | GaussError::SqlLimitExceeded(_) => {
             "chirondb.resource_exhausted"
@@ -3807,27 +3808,10 @@ fn materialize_progressive_ann_cursor(
             complete: collection.live_points() == 0,
         });
     }
-    let resolved_recall_target = recall_target
-        .or(collection.config.recall_sla)
-        .unwrap_or(crate::h2qg::DEFAULT_RECALL_TARGET);
-    let resolved_ef_search = ef_search
-        .or(collection.config.hnsw_ef_search)
-        .map(|ef| (ef as usize).max(candidate_cap))
-        .or_else(|| {
-            let ef = collection
-                .recall_curve
-                .as_ref()
-                .and_then(|curve| super::ef_search_from_curve(curve, resolved_recall_target))
-                .unwrap_or_else(|| {
-                    crate::h2qg::ef_search_for_recall_target(
-                        candidate_cap,
-                        resolved_recall_target,
-                        collection.live_points(),
-                        collection.config.vector_dim,
-                    )
-                });
-            Some(ef)
-        });
+    let (resolved_recall_target, resolved_ef) =
+        super::recall::resolve(collection, candidate_cap, ef_search, recall_target, false);
+    let resolved_ef_search = Some(resolved_ef);
+
     let resolver = CollectionReadResolver {
         collection,
         state: visibility,
@@ -4658,27 +4642,10 @@ fn score_dense_graph_filtered_locked(
     if limit == 0 || candidates.len() == 0 {
         return Ok((Default::default(), 0, 0));
     }
-    let resolved_recall_target = recall_target
-        .or(collection.config.recall_sla)
-        .unwrap_or(crate::h2qg::DEFAULT_RECALL_TARGET);
-    let resolved_ef_search = ef_search
-        .or(collection.config.hnsw_ef_search)
-        .map(|ef| (ef as usize).max(limit))
-        .or_else(|| {
-            let ef = collection
-                .recall_curve
-                .as_ref()
-                .and_then(|curve| super::ef_search_from_curve(curve, resolved_recall_target))
-                .unwrap_or_else(|| {
-                    crate::h2qg::ef_search_for_recall_target(
-                        limit,
-                        resolved_recall_target,
-                        collection.live_points(),
-                        collection.config.vector_dim,
-                    )
-                });
-            Some(ef)
-        });
+    let (resolved_recall_target, resolved_ef) =
+        super::recall::resolve(collection, limit, ef_search, recall_target, false);
+    let resolved_ef_search = Some(resolved_ef);
+
     let telemetry = GraphNavigationTelemetry::default();
     let string_filter = GraphStringFilter {
         candidates,

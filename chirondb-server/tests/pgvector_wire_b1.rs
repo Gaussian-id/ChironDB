@@ -501,3 +501,44 @@ async fn rt40_deeply_nested_sql_returns_error_and_connection_keeps_serving() {
         .expect("server must still answer after rejecting deep SQL");
     assert!(data_row.ends_with(b"2"));
 }
+
+#[tokio::test]
+async fn native_sql_reads_have_request_audit_before_response() {
+    let (db, dir) = make_db();
+    let port = spawn_server(db, AuthConfig::disabled()).await;
+    let mut stream = connect_without_auth(port).await;
+    for (index, sql) in [
+        "CREATE TABLE audited_reads (id BIGINT PRIMARY KEY)",
+        "INSERT INTO audited_reads VALUES (7)",
+        "SELECT id FROM audited_reads WHERE id = 7",
+        "SELECT id FROM audited_reads WHERE id = 7",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let responses = simple_query(&mut stream, sql).await;
+        assert!(!responses.iter().any(|(kind, _)| *kind == b'E'));
+        let text = std::fs::read_to_string(dir.path().join("audit/audit.jsonl")).unwrap();
+        let records = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let queries = records
+            .iter()
+            .filter(|row| row["operation"] == "pgwire_query")
+            .count();
+        // The count is checked while the same connection remains open.
+        assert_eq!(queries, index + 1);
+    }
+    let text = std::fs::read_to_string(dir.path().join("audit/audit.jsonl")).unwrap();
+    assert_eq!(
+        text.lines()
+            .filter(
+                |line| serde_json::from_str::<serde_json::Value>(line).unwrap()["operation"]
+                    == "pgwire_query"
+            )
+            .count(),
+        4
+    );
+    chirondb::audit::verify_hash_chain(dir.path()).unwrap();
+}

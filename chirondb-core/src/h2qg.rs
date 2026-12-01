@@ -523,6 +523,182 @@ struct InsertPlan {
     layer_candidates: Vec<(usize, Vec<(f32, usize)>)>,
 }
 
+/// Evidence-only construction controls. These never appear in collection config,
+/// persisted graph data, or default production builds.
+#[cfg(any(test, feature = "benchmark-internals"))]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum H2qgReciprocalPruning {
+    Nearest,
+    #[default]
+    Diverse,
+}
+
+#[cfg(any(test, feature = "benchmark-internals"))]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct H2qgDiagnosticConfig {
+    pub m: usize,
+    pub ef_construction: usize,
+    pub reciprocal_pruning: H2qgReciprocalPruning,
+}
+
+#[cfg(any(test, feature = "benchmark-internals"))]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum H2qgNewNodeDegree {
+    #[default]
+    TwoM,
+    M,
+}
+
+/// Isolated construction factors. Ordinary builds retain TwoM + refill=true.
+#[cfg(any(test, feature = "benchmark-internals"))]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct H2qgConstructionControls {
+    pub new_layer_zero_neighbors: H2qgNewNodeDegree,
+    pub keep_pruned_connections: bool,
+}
+
+#[cfg(any(test, feature = "benchmark-internals"))]
+impl Default for H2qgConstructionControls {
+    fn default() -> Self {
+        Self {
+            new_layer_zero_neighbors: H2qgNewNodeDegree::TwoM,
+            keep_pruned_connections: true,
+        }
+    }
+}
+
+/// A fresh in-memory graph's actual insertion chronology and assigned levels.
+/// `initial_count` identifies the one bulk representative/repair boundary.
+#[cfg(any(test, feature = "benchmark-internals"))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct H2qgReplayOrder {
+    pub ids: Vec<String>,
+    pub levels: Vec<usize>,
+    pub initial_count: usize,
+    pub m: usize,
+    pub ef_construction: usize,
+    pub vector_dim: usize,
+    pub metric: DistanceMetric,
+}
+
+#[cfg(any(test, feature = "benchmark-internals"))]
+#[derive(Debug, Serialize)]
+pub struct H2qgDegreeDiagnostics {
+    pub min: usize,
+    pub max: usize,
+    pub mean: f64,
+    /// Element d counts nodes with degree d.
+    pub histogram: Vec<usize>,
+}
+
+#[cfg(any(test, feature = "benchmark-internals"))]
+#[derive(Debug, Serialize)]
+pub struct H2qgGraphDiagnostics {
+    pub node_count: usize,
+    pub m: usize,
+    pub m0: usize,
+    pub ef_construction: usize,
+    pub max_layer: usize,
+    pub reciprocal_pruning: H2qgReciprocalPruning,
+    pub construction_controls: H2qgConstructionControls,
+    pub reciprocal_pruning_scope: &'static str,
+    /// V2 corrective control shared by both experimental pruning policies.
+    pub repair_reciprocal_unique: bool,
+    pub uses_sq8: bool,
+    pub cascade_enabled: bool,
+    pub primary_entry_id: Option<String>,
+    pub representative_ids: Vec<String>,
+    pub representative_assignment_node_count: usize,
+    /// SHA256 of insertion-ordered (u64 little-endian ID byte length, ID bytes).
+    pub insertion_order_sha256: String,
+    /// Versioned encodings use u64 little-endian lengths and node ordinals.
+    pub level_assignment_sha256: String,
+    pub topology_sha256: String,
+    pub entry_routing_sha256: String,
+    pub bulk_level_seed_formula: &'static str,
+    pub incremental_level_seed_formula: &'static str,
+    pub layer_zero_out_degree: H2qgDegreeDiagnostics,
+    pub layer_zero_in_degree: H2qgDegreeDiagnostics,
+    pub layer_zero_reachable_from_primary: usize,
+    pub layer_zero_reachable_from_all_entries: usize,
+    pub invalid_edges: usize,
+    pub self_edges: usize,
+    pub duplicate_edges: usize,
+}
+
+#[cfg(any(test, feature = "benchmark-internals"))]
+#[derive(Debug, Default, Serialize)]
+pub struct H2qgSearchDiagnostics {
+    pub candidate_ids: Vec<String>,
+    pub primary_entry_id: Option<String>,
+    pub representative_seed_ids: Vec<String>,
+    pub layer_zero_seed_ids: Vec<String>,
+    pub representative_distance_evaluations: usize,
+    pub upper_layer_distance_evaluations: usize,
+    pub beam_visited_nodes: usize,
+    pub beam_expanded_nodes: usize,
+    pub beam_distance_evaluations: usize,
+    pub gold: Vec<H2qgGoldDiagnostics>,
+    pub stop_reason: Option<&'static str>,
+    pub stop_frontier_distance: Option<f32>,
+    pub stop_worst_distance: Option<f32>,
+    pub frontier_unexpanded: usize,
+}
+
+#[cfg(any(test, feature = "benchmark-internals"))]
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct H2qgGoldDiagnostics {
+    pub id: String,
+    pub visited: bool,
+    pub evaluated: bool,
+    pub admitted: bool,
+    pub expanded: bool,
+    pub returned_candidate: bool,
+}
+
+#[cfg(any(test, feature = "benchmark-internals"))]
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct H2qgNodeDiagnostics {
+    pub id: String,
+    pub node_index: usize,
+    /// Layer zero is included, so a layer-zero-only node has max_layer=0.
+    pub max_layer: usize,
+    pub layer_count: usize,
+    pub incoming_per_layer: Vec<usize>,
+    pub outgoing_per_layer: Vec<usize>,
+    pub is_primary_entry: bool,
+    /// Membership in the complete representative pool, not just one query's seeds.
+    pub is_representative: bool,
+}
+
+#[cfg(any(test, feature = "benchmark-internals"))]
+#[derive(Default)]
+struct H2qgQueryTrace {
+    representative_seeds: Vec<usize>,
+    layer_zero_seeds: Vec<usize>,
+    representative_distance_evaluations: usize,
+    upper_layer_distance_evaluations: usize,
+    beam_visited_nodes: usize,
+    beam_expanded_nodes: usize,
+    beam_distance_evaluations: usize,
+    gold: std::collections::BTreeMap<usize, H2qgGoldDiagnostics>,
+    stop_reason: Option<&'static str>,
+    stop_frontier_distance: Option<f32>,
+    stop_worst_distance: Option<f32>,
+    frontier_unexpanded: usize,
+}
+
+#[cfg(any(test, feature = "benchmark-internals"))]
+thread_local! {
+    // The query still executes the ordinary production traversal. A caller opts
+    // into these bounded counters for selected trace queries only.
+    static H2QG_QUERY_TRACE: std::cell::RefCell<Option<H2qgQueryTrace>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
 /// HNSW navigable small world graph stored alongside the artifact payload.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct HnswGraph {
@@ -589,6 +765,15 @@ struct HnswGraph {
     /// next build/compact recomputes it) instead of failing to load.
     #[serde(default)]
     entry_candidates: Vec<usize>,
+    #[cfg(any(test, feature = "benchmark-internals"))]
+    #[serde(skip)]
+    diagnostic_pruning: H2qgReciprocalPruning,
+    #[cfg(any(test, feature = "benchmark-internals"))]
+    #[serde(skip)]
+    diagnostic_construction: Option<H2qgConstructionControls>,
+    #[cfg(any(test, feature = "benchmark-internals"))]
+    #[serde(skip)]
+    representative_assignment_node_count: usize,
 }
 
 impl HnswGraph {
@@ -610,6 +795,12 @@ impl HnswGraph {
             sign_norms: Vec::new(),
             cascade: Arc::new(AtomicBool::new(false)),
             entry_candidates: Vec::new(),
+            #[cfg(any(test, feature = "benchmark-internals"))]
+            diagnostic_pruning: H2qgReciprocalPruning::Diverse,
+            #[cfg(any(test, feature = "benchmark-internals"))]
+            diagnostic_construction: None,
+            #[cfg(any(test, feature = "benchmark-internals"))]
+            representative_assignment_node_count: 0,
         }
     }
 
@@ -631,6 +822,12 @@ impl HnswGraph {
             sign_norms: Vec::new(),
             cascade: Arc::new(AtomicBool::new(false)),
             entry_candidates: Vec::new(),
+            #[cfg(any(test, feature = "benchmark-internals"))]
+            diagnostic_pruning: H2qgReciprocalPruning::Diverse,
+            #[cfg(any(test, feature = "benchmark-internals"))]
+            diagnostic_construction: None,
+            #[cfg(any(test, feature = "benchmark-internals"))]
+            representative_assignment_node_count: 0,
         }
     }
 
@@ -734,6 +931,10 @@ impl HnswGraph {
     /// new point rarely shifts the cluster structure and recomputing it
     /// there would turn an O(1) insert into an O(N) one.
     fn assign_entry_candidates(&mut self) -> Result<()> {
+        #[cfg(any(test, feature = "benchmark-internals"))]
+        {
+            self.representative_assignment_node_count = self.node_count();
+        }
         self.entry_candidates.clear();
         let Some(entry) = self.entry_point else {
             return Ok(());
@@ -1036,6 +1237,10 @@ impl HnswGraph {
             ));
         }
         let node_level = hnsw_random_level(rng_state, self.m);
+        self.plan_insert_at_level(vector, node_level)
+    }
+
+    fn plan_insert_at_level(&self, vector: &[f32], node_level: usize) -> Result<InsertPlan> {
         let mut layer_candidates = Vec::new();
         if let Some(ep) = self.entry_point {
             // Phase 1: greedy descent from top layer to node_level + 1.
@@ -1083,7 +1288,8 @@ impl HnswGraph {
         // before changing nodes, IDs, vector tails or reciprocal connections.
         for (l, candidates) in layer_candidates {
             let m_max = if l == 0 { self.m0 } else { self.m };
-            let neighbors = self.select_diverse_neighbors(&candidates, m_max)?;
+            let neighbors =
+                self.select_diverse_neighbors(&candidates, self.new_connection_limit(l))?;
             node.connections[l] = neighbors.clone();
             for nb in neighbors {
                 let mut connections = self.nodes[nb].connections[l].clone();
@@ -1106,6 +1312,17 @@ impl HnswGraph {
                         })
                         .collect::<Result<Vec<_>>>()?;
                     with_dist.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    if self.uses_diverse_reciprocal_pruning() {
+                        connections = self.select_diverse_neighbors_with_pending(
+                            &with_dist,
+                            m_max,
+                            node_idx,
+                            &vector,
+                            new_codes.as_deref(),
+                        )?;
+                        rewrites.push((nb, l, connections));
+                        continue;
+                    }
                     with_dist.truncate(m_max);
                     connections = with_dist.into_iter().map(|(_, idx)| idx).collect();
                 }
@@ -1162,6 +1379,8 @@ impl HnswGraph {
         layer: usize,
         exclude: Option<usize>,
     ) -> Result<usize> {
+        #[cfg(any(test, feature = "benchmark-internals"))]
+        let mut diagnostic_distances = 1;
         let mut cur = start;
         let mut cur_dist = self.dist_to_with_codes(query, q_codes, cur)?;
         loop {
@@ -1172,6 +1391,10 @@ impl HnswGraph {
                         continue;
                     }
                     let d = self.dist_to_with_codes(query, q_codes, nb)?;
+                    #[cfg(any(test, feature = "benchmark-internals"))]
+                    {
+                        diagnostic_distances += 1;
+                    }
                     if d < cur_dist {
                         cur = nb;
                         cur_dist = d;
@@ -1183,6 +1406,12 @@ impl HnswGraph {
                 break;
             }
         }
+        #[cfg(any(test, feature = "benchmark-internals"))]
+        H2QG_QUERY_TRACE.with_borrow_mut(|trace| {
+            if let Some(trace) = trace {
+                trace.upper_layer_distance_evaluations += diagnostic_distances;
+            }
+        });
         Ok(cur)
     }
 
@@ -1266,24 +1495,58 @@ impl HnswGraph {
         // B1 (Phase 1): replace O(n) `Vec::remove(0)` + `partition_point` insert
         // with heap-backed beam search. Candidates = min-heap (pop nearest);
         // found = max-heap capped at ef (pop worst when over cap).
-        let mut visited: HashSet<usize> =
-            HashSet::with_capacity(ef.saturating_mul(4).saturating_add(seeds.len()));
+        let mut visited = VisitedSet::new(
+            self.nodes.len(),
+            ef.saturating_mul(4).saturating_add(seeds.len()),
+        );
         if let Some(ex) = exclude {
             visited.insert(ex);
         }
 
         let mut candidates: BinaryHeap<Reverse<(OrdF32, usize)>> = BinaryHeap::new();
-        let mut found: BinaryHeap<(OrdF32, usize)> = BinaryHeap::new();
+        // `found` never exceeds ef + 1, so size it once instead of regrowing.
+        let mut found: BinaryHeap<(OrdF32, usize)> =
+            BinaryHeap::with_capacity(ef.saturating_add(1));
+        let mut scored: Vec<(f32, usize)> = Vec::new();
+        #[cfg(any(test, feature = "benchmark-internals"))]
+        let (mut diagnostic_distances, mut diagnostic_expanded) = (0, 0);
+        #[cfg(any(test, feature = "benchmark-internals"))]
+        let mut diagnostic_gold = H2QG_QUERY_TRACE.with_borrow_mut(|trace| {
+            trace
+                .as_mut()
+                .filter(|t| layer == 0 && !t.gold.is_empty())
+                .map(|t| std::mem::take(&mut t.gold))
+        });
+        #[cfg(any(test, feature = "benchmark-internals"))]
+        let mut diagnostic_stop = None;
         for &seed in seeds {
             if seed >= self.nodes.len() || !visited.insert(seed) {
                 continue;
             }
             let seed_dist = self.dist_to_with_codes(query, q_codes, seed)?;
+            #[cfg(any(test, feature = "benchmark-internals"))]
+            {
+                diagnostic_distances += 1;
+                if let Some(gold) = diagnostic_gold
+                    .as_mut()
+                    .and_then(|gold| gold.get_mut(&seed))
+                {
+                    gold.visited = true;
+                    gold.evaluated = true;
+                }
+            }
             // P2F: every entry point remains a navigator even when it does
             // not pass the result filter, matching the single-source path.
             candidates.push(Reverse((OrdF32(seed_dist), seed)));
             if filter.is_none_or(|pred| pred.matches(&self.node_ids[seed])) {
                 found.push((OrdF32(seed_dist), seed));
+                #[cfg(any(test, feature = "benchmark-internals"))]
+                if let Some(gold) = diagnostic_gold
+                    .as_mut()
+                    .and_then(|gold| gold.get_mut(&seed))
+                {
+                    gold.admitted = true;
+                }
                 if found.len() > ef {
                     found.pop();
                 }
@@ -1293,7 +1556,21 @@ impl HnswGraph {
         while let Some(Reverse((OrdF32(c_dist), c_idx))) = candidates.pop() {
             let worst_found = found.peek().map_or(f32::MAX, |&(OrdF32(d), _)| d);
             if found.len() >= ef && c_dist > worst_found {
+                #[cfg(any(test, feature = "benchmark-internals"))]
+                {
+                    diagnostic_stop = Some((c_dist, worst_found, candidates.len() + 1));
+                }
                 break;
+            }
+            #[cfg(any(test, feature = "benchmark-internals"))]
+            {
+                diagnostic_expanded += 1;
+                if let Some(gold) = diagnostic_gold
+                    .as_mut()
+                    .and_then(|gold| gold.get_mut(&c_idx))
+                {
+                    gold.expanded = true;
+                }
             }
 
             // Collect unvisited (and filter-passing) neighbors first so the
@@ -1308,6 +1585,11 @@ impl HnswGraph {
                 smallvec::SmallVec::with_capacity(neighbors.len());
             for (i, &nb) in neighbors.iter().enumerate() {
                 if visited.insert(nb) {
+                    #[cfg(any(test, feature = "benchmark-internals"))]
+                    if let Some(gold) = diagnostic_gold.as_mut().and_then(|gold| gold.get_mut(&nb))
+                    {
+                        gold.visited = true;
+                    }
                     if filter.is_some_and(|pred| !pred.matches(&self.node_ids[nb])) {
                         // P2F: filtered-out nodes are not navigators —
                         // they cannot lead to other nodes through this
@@ -1348,7 +1630,15 @@ impl HnswGraph {
             // FromParallelIterator impl, so we collect into Vec first
             // and then move into the inline-32 buffer.
             let use_parallel = intra_parallel && unvisited.len() >= INTRA_QUERY_PARALLEL_THRESHOLD;
-            let scored: smallvec::SmallVec<[(f32, usize); 32]> = if use_parallel {
+            #[cfg(any(test, feature = "benchmark-internals"))]
+            {
+                diagnostic_distances += unvisited.len();
+            }
+            // One buffer reused across expansions: building and moving a
+            // fresh 512-byte inline SmallVec per expansion profiled at ~7%
+            // of a GloVe-163K query.
+            scored.clear();
+            if use_parallel {
                 use rayon::prelude::*;
                 // W3: run on the dedicated search pool, not rayon's
                 // global pool, so this doesn't contend with concurrent
@@ -1359,19 +1649,27 @@ impl HnswGraph {
                         .map(|&nb| self.dist_to_with_codes(query, q_codes, nb).map(|d| (d, nb)))
                         .collect()
                 });
-                smallvec::SmallVec::from_vec(v?)
+                scored.extend(v?);
             } else {
-                unvisited
-                    .iter()
-                    .map(|&nb| self.dist_to_with_codes(query, q_codes, nb).map(|d| (d, nb)))
-                    .collect::<Result<_>>()?
-            };
+                for &nb in &unvisited {
+                    scored.push((self.dist_to_with_codes(query, q_codes, nb)?, nb));
+                }
+            }
 
-            for (d, nb) in scored {
+            for &(d, nb) in &scored {
+                #[cfg(any(test, feature = "benchmark-internals"))]
+                if let Some(gold) = diagnostic_gold.as_mut().and_then(|gold| gold.get_mut(&nb)) {
+                    gold.evaluated = true;
+                }
                 let worst = found.peek().map_or(f32::MAX, |&(OrdF32(d), _)| d);
                 if found.len() < ef || d < worst {
                     candidates.push(Reverse((OrdF32(d), nb)));
                     found.push((OrdF32(d), nb));
+                    #[cfg(any(test, feature = "benchmark-internals"))]
+                    if let Some(gold) = diagnostic_gold.as_mut().and_then(|gold| gold.get_mut(&nb))
+                    {
+                        gold.admitted = true;
+                    }
                     if found.len() > ef {
                         found.pop();
                     }
@@ -1379,6 +1677,28 @@ impl HnswGraph {
             }
         }
 
+        #[cfg(any(test, feature = "benchmark-internals"))]
+        H2QG_QUERY_TRACE.with_borrow_mut(|trace| {
+            if let Some(trace) = trace {
+                trace.beam_visited_nodes += visited.len();
+                trace.beam_expanded_nodes += diagnostic_expanded;
+                trace.beam_distance_evaluations += diagnostic_distances;
+                if layer == 0 {
+                    if let Some(gold) = diagnostic_gold {
+                        trace.gold = gold;
+                    }
+                    if let Some((frontier, worst, remaining)) = diagnostic_stop {
+                        trace.stop_reason = Some("distance_bound");
+                        trace.stop_frontier_distance = Some(frontier);
+                        trace.stop_worst_distance = Some(worst);
+                        trace.frontier_unexpanded = remaining;
+                    } else {
+                        trace.stop_reason = Some("frontier_exhausted");
+                        trace.stop_worst_distance = found.peek().map(|&(OrdF32(d), _)| d);
+                    }
+                }
+            }
+        });
         // Drain max-heap into ascending Vec (nearest first), matching prior contract.
         Ok(found
             .into_sorted_vec()
@@ -1416,10 +1736,53 @@ impl HnswGraph {
             .map(|nb| self.dist_between(node_idx, nb).map(|d| (d, nb)))
             .collect::<Result<_>>()?;
         with_dist.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if self.uses_diverse_reciprocal_pruning() {
+            self.nodes[node_idx].connections[layer] =
+                self.select_diverse_neighbors(&with_dist, m_max)?;
+            return Ok(());
+        }
         with_dist.truncate(m_max);
         self.nodes[node_idx].connections[layer] =
             with_dist.into_iter().map(|(_, idx)| idx).collect();
         Ok(())
+    }
+
+    /// The ordinary engine uses one selection policy for both new neighborhoods
+    /// and reciprocal overflow (HNSW Algorithm 4). Only evidence builds can
+    /// explicitly reproduce the former nearest-only reciprocal policy.
+    fn uses_diverse_reciprocal_pruning(&self) -> bool {
+        #[cfg(any(test, feature = "benchmark-internals"))]
+        {
+            self.diagnostic_pruning == H2qgReciprocalPruning::Diverse
+        }
+        #[cfg(not(any(test, feature = "benchmark-internals")))]
+        {
+            true
+        }
+    }
+
+    fn new_connection_limit(&self, layer: usize) -> usize {
+        #[cfg(any(test, feature = "benchmark-internals"))]
+        if layer == 0
+            && self
+                .diagnostic_construction
+                .is_some_and(|controls| controls.new_layer_zero_neighbors == H2qgNewNodeDegree::M)
+        {
+            return self.m;
+        }
+        if layer == 0 { self.m0 } else { self.m }
+    }
+
+    fn keep_pruned_connections(&self) -> bool {
+        #[cfg(any(test, feature = "benchmark-internals"))]
+        {
+            self.diagnostic_construction
+                .is_none_or(|controls| controls.keep_pruned_connections)
+        }
+        #[cfg(not(any(test, feature = "benchmark-internals")))]
+        {
+            true
+        }
     }
 
     /// Selects up to `m_max` diverse neighbors from sorted `candidates` using the
@@ -1451,14 +1814,72 @@ impl HnswGraph {
             }
         }
 
-        for e in discarded {
-            if selected.len() >= m_max {
-                break;
+        if self.keep_pruned_connections() {
+            for e in discarded {
+                if selected.len() >= m_max {
+                    break;
+                }
+                selected.push((0.0, e));
             }
-            selected.push((0.0, e));
         }
 
         Ok(selected.into_iter().map(|(_, idx)| idx).collect())
+    }
+
+    /// Score the unpublished new point without pushing it into the graph.
+    /// SQ8 uses the same encoded metric as existing-to-existing comparisons;
+    /// heap and paged graphs read f32 vectors before any insertion is published.
+    fn select_diverse_neighbors_with_pending(
+        &self,
+        candidates: &[(f32, usize)],
+        m_max: usize,
+        pending_idx: usize,
+        pending_vector: &[f32],
+        pending_codes: Option<&[u8]>,
+    ) -> Result<Vec<usize>> {
+        let mut selected = Vec::with_capacity(m_max);
+        let mut discarded = Vec::new();
+        for &(distance_to_center, candidate) in candidates {
+            if selected.len() >= m_max {
+                break;
+            }
+            let mut covered = false;
+            for &selected_neighbor in &selected {
+                let distance = if candidate == pending_idx || selected_neighbor == pending_idx {
+                    let existing = if candidate == pending_idx {
+                        selected_neighbor
+                    } else {
+                        candidate
+                    };
+                    match (&self.sq8, pending_codes) {
+                        (Some(params), Some(codes)) => {
+                            params.approx_sq_l2(&self.sq8_codes[existing], codes)
+                        }
+                        _ => squared_l2(&self.full_vec(existing)?, pending_vector),
+                    }
+                } else {
+                    self.dist_between(candidate, selected_neighbor)?
+                };
+                if distance < distance_to_center {
+                    covered = true;
+                    break;
+                }
+            }
+            if covered {
+                discarded.push(candidate);
+            } else {
+                selected.push(candidate);
+            }
+        }
+        if self.keep_pruned_connections() {
+            for candidate in discarded {
+                if selected.len() >= m_max {
+                    break;
+                }
+                selected.push(candidate);
+            }
+        }
+        Ok(selected)
     }
 
     /// Search the graph using the given raw query vector, returning up to `ef` node IDs
@@ -1522,6 +1943,13 @@ impl HnswGraph {
             .load(std::sync::atomic::Ordering::Relaxed);
 
         let nprobe = self.nprobe_seeds(query, q_codes)?;
+        #[cfg(any(test, feature = "benchmark-internals"))]
+        H2QG_QUERY_TRACE.with_borrow_mut(|trace| {
+            if let Some(trace) = trace {
+                trace.representative_seeds.clone_from(&nprobe);
+                trace.representative_distance_evaluations = self.entry_candidates.len();
+            }
+        });
         let mut layer_zero_seeds = Vec::with_capacity(1 + nprobe.len());
         for seed in std::iter::once(self.entry_point.unwrap()).chain(nprobe) {
             let mut cur_ep = seed;
@@ -1533,6 +1961,12 @@ impl HnswGraph {
                 layer_zero_seeds.push(cur_ep);
             }
         }
+        #[cfg(any(test, feature = "benchmark-internals"))]
+        H2QG_QUERY_TRACE.with_borrow_mut(|trace| {
+            if let Some(trace) = trace {
+                trace.layer_zero_seeds.clone_from(&layer_zero_seeds);
+            }
+        });
         self.search_layer_from_seeds_with_codes(
             query,
             q_codes,
@@ -1600,7 +2034,11 @@ impl HnswGraph {
                     continue;
                 }
                 self.nodes[idx].connections[0].push(nb);
-                self.nodes[nb].connections[0].push(idx);
+                // Directed pruning may retain nb -> idx while dropping idx -> nb.
+                // Repair the missing direction without duplicating its reverse.
+                if !self.nodes[nb].connections[0].contains(&idx) {
+                    self.nodes[nb].connections[0].push(idx);
+                }
                 if self.nodes[idx].connections[0].len() > m0 {
                     self.prune_connections(idx, 0, m0)?;
                 }
@@ -1777,6 +2215,8 @@ struct QuantizedPosting {
 pub struct H2qgIndex {
     payload: H2qgPayload,
     indexed_ids: HashSet<String>,
+    #[cfg(any(test, feature = "benchmark-internals"))]
+    build_receipt: Option<crate::benchmark_build_receipt::BuildReceipt>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1787,6 +2227,624 @@ pub struct H2qgWrite {
 }
 
 impl H2qgIndex {
+    /// Arm only after a mutable background bulk build, outside collection locks.
+    /// Diagnostic builders and persisted readers remain unarmed by default.
+    #[cfg(any(test, feature = "benchmark-internals"))]
+    pub(crate) fn benchmark_begin_build_receipt(
+        &mut self,
+        streamer_base_lsn: u64,
+        snapshot_input_count: usize,
+    ) {
+        if let Some(graph) = &self.payload.hnsw {
+            self.build_receipt = Some(crate::benchmark_build_receipt::BuildReceipt::new(
+                streamer_base_lsn,
+                snapshot_input_count,
+                self.indexed_ids.len(),
+                graph
+                    .node_ids
+                    .iter()
+                    .zip(&graph.nodes)
+                    .map(|(id, node)| (id.as_str(), node.connections.len())),
+            ));
+        }
+    }
+
+    #[cfg(any(test, feature = "benchmark-internals"))]
+    pub(crate) fn benchmark_enter_locked_catchup(&mut self) {
+        if let Some(receipt) = &mut self.build_receipt {
+            receipt.enter_locked_tail();
+        }
+    }
+
+    #[cfg(any(test, feature = "benchmark-internals"))]
+    pub(crate) fn benchmark_mark_installed(&mut self) {
+        if let (Some(receipt), Some(graph)) = (&mut self.build_receipt, &self.payload.hnsw) {
+            receipt.installed(graph.nodes.len(), self.indexed_ids.len());
+        }
+    }
+
+    #[cfg(any(test, feature = "benchmark-internals"))]
+    pub(crate) fn benchmark_build_receipt(
+        &self,
+    ) -> Option<crate::benchmark_build_receipt::ReceiptSnapshot> {
+        let receipt = self.build_receipt.as_ref()?;
+        let graph = self.payload.hnsw.as_ref()?;
+        Some(receipt.snapshot(graph.nodes.len(), self.indexed_ids.len()))
+    }
+
+    /// Conservative admission bound for cloning the small, fresh mutable graph
+    /// used by the 12K diagnostic. This checks allocation lengths, not edges or
+    /// distances. Reserve the returned bytes before calling `clone()` while the
+    /// same collection guard still protects the index. It is not graph validation.
+    #[cfg(any(test, feature = "benchmark-internals"))]
+    pub fn diagnostic_clone_size_bytes(&self) -> Result<usize> {
+        let reject = || {
+            GaussError::InvalidRequest(
+                "diagnostic clone requires a bounded default heap-f32 HNSW graph".into(),
+            )
+        };
+        let graph = self.payload.hnsw.as_ref().ok_or_else(reject)?;
+        let n = graph.nodes.len();
+        if self.payload.mode != H2qgMode::Hnsw
+            || n == 0
+            || n > 20_000
+            || !(1..=128).contains(&self.payload.vector_dim)
+            || graph.m != HNSW_M
+            || graph.m0 != HNSW_M * 2
+            || graph.ef_construction != HNSW_EF_CONSTRUCTION
+            || graph.node_ids.len() != n
+            || graph.vectors.len() != n
+            || self.indexed_ids.len() != n
+            || graph.sq8.is_some()
+            || !graph.sq8_codes.is_empty()
+            || graph.paged_vecs.is_some()
+            || graph.cascade.load(std::sync::atomic::Ordering::Relaxed)
+            || graph
+                .intra_query_parallel
+                .load(std::sync::atomic::Ordering::Relaxed)
+            || !graph.sign_codes.is_empty()
+            || !graph.sign_norms.is_empty()
+            || !self.payload.cells.is_empty()
+            || !self.payload.quantization.sign_flips.is_empty()
+            || graph.entry_candidates.len() > 4096
+            || graph.node_ids.iter().any(|id| id.len() > 64)
+            || self.indexed_ids.iter().any(|id| id.len() > 64)
+            || graph
+                .vectors
+                .iter()
+                .any(|v| v.len() != self.payload.vector_dim)
+        {
+            return Err(reject());
+        }
+        // HashSet::clone may preserve table capacity; Vec/String clones allocate
+        // their lengths. Include generous allocator/header overhead per object.
+        let mut bytes = std::mem::size_of::<Self>() + 1024 * 1024;
+        let mut add = |amount: usize| -> Result<()> {
+            bytes = bytes.checked_add(amount).ok_or_else(reject)?;
+            if bytes > 64 * 1024 * 1024 {
+                return Err(reject());
+            }
+            Ok(())
+        };
+        add(self
+            .indexed_ids
+            .capacity()
+            .checked_mul(128)
+            .ok_or_else(reject)?)?;
+        add(n * (128 + self.payload.vector_dim * std::mem::size_of::<f32>()))?;
+        add(graph.entry_candidates.len() * std::mem::size_of::<usize>())?;
+        for (node, id) in graph.nodes.iter().zip(&graph.node_ids) {
+            if node.connections.is_empty() || node.connections.len() > 64 {
+                return Err(reject());
+            }
+            add(128 + id.len() * 2)?;
+            for (layer, connections) in node.connections.iter().enumerate() {
+                if connections.len() > if layer == 0 { graph.m0 } else { graph.m } {
+                    return Err(reject());
+                }
+                add(64 + connections.len() * std::mem::size_of::<usize>())?;
+            }
+        }
+        // Twofold headroom is deliberately conservative, capped at 128 MiB.
+        Ok(bytes * 2)
+    }
+
+    /// Capture actual order/levels from a fresh default mutable graph. A loaded
+    /// artifact has no recorded bulk boundary and is rejected rather than guessed.
+    #[cfg(any(test, feature = "benchmark-internals"))]
+    pub fn diagnostic_replay_order(&self) -> Result<H2qgReplayOrder> {
+        self.diagnostic_clone_size_bytes()?;
+        let graph = self.payload.hnsw.as_ref().expect("checked HNSW graph");
+        if graph.representative_assignment_node_count == 0
+            || graph.representative_assignment_node_count > graph.nodes.len()
+            || graph.diagnostic_pruning != H2qgReciprocalPruning::Diverse
+            || graph
+                .diagnostic_construction
+                .is_some_and(|c| c != H2qgConstructionControls::default())
+        {
+            return Err(GaussError::InvalidRequest(
+                "replay capture requires a fresh production graph with a recorded bulk boundary"
+                    .into(),
+            ));
+        }
+        Ok(H2qgReplayOrder {
+            ids: graph.node_ids.clone(),
+            levels: graph
+                .nodes
+                .iter()
+                .map(|node| node.connections.len() - 1)
+                .collect(),
+            initial_count: graph.representative_assignment_node_count,
+            m: graph.m,
+            ef_construction: graph.ef_construction,
+            vector_dim: self.payload.vector_dim,
+            metric: self.payload.metric,
+        })
+    }
+
+    /// Replay exact recorded levels/order with one bulk representative/repair
+    /// boundary. Only the two declared construction factors may differ. Callers
+    /// must prove default replay topology AND routing equality before inference.
+    #[cfg(any(test, feature = "benchmark-internals"))]
+    pub fn build_diagnostic_replay(
+        ordered_points: &[Point],
+        order: &H2qgReplayOrder,
+        controls: H2qgConstructionControls,
+    ) -> Result<Self> {
+        let n = ordered_points.len();
+        if n == 0
+            || n > 20_000
+            || order.ids.len() != n
+            || order.levels.len() != n
+            || order.initial_count == 0
+            || order.initial_count > n
+            || order.m != HNSW_M
+            || order.ef_construction != HNSW_EF_CONSTRUCTION
+            || !(1..=128).contains(&order.vector_dim)
+            || !matches!(order.metric, DistanceMetric::Cosine | DistanceMetric::L2)
+            || order.levels.iter().any(|&level| level >= 64)
+        {
+            return Err(GaussError::InvalidRequest(
+                "replay requires a bounded default graph and complete order/levels".into(),
+            ));
+        }
+        let mut ids = HashSet::with_capacity(n);
+        for (point, expected_id) in ordered_points.iter().zip(&order.ids) {
+            if &point.id != expected_id
+                || point.id.len() > 64
+                || !ids.insert(&point.id)
+                || point.vector.len() != order.vector_dim
+                || !point.vector.iter().all(|value| value.is_finite())
+            {
+                return Err(GaussError::InvalidRequest("replay requires matching unique IDs and finite vectors of the recorded dimension".into()));
+            }
+        }
+        let mut graph = HnswGraph::new(order.m, order.ef_construction);
+        graph.diagnostic_construction = Some(controls);
+        graph
+            .intra_query_parallel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        for (position, (point, &level)) in ordered_points.iter().zip(&order.levels).enumerate() {
+            let mut vector = point.vector.clone();
+            if order.metric == DistanceMetric::Cosine {
+                crate::search::normalize(&mut vector);
+            }
+            let plan = graph.plan_insert_at_level(&vector, level)?;
+            graph.apply_insert(point.id.clone(), vector, plan)?;
+            if position + 1 == order.initial_count {
+                graph
+                    .intra_query_parallel
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                graph.assign_entry_candidates()?;
+                graph.repair_entry_candidate_connectivity()?;
+            }
+        }
+        Ok(Self::from_payload(H2qgPayload {
+            vector_dim: order.vector_dim,
+            nprobe: 0,
+            mode: H2qgMode::Hnsw,
+            quantization: QuantizationPlan::default(),
+            cells: Vec::new(),
+            hnsw: Some(graph),
+            metric: order.metric,
+        }))
+    }
+
+    /// Build the ordinary mutable f32 graph with isolated, evidence-only pruning
+    /// controls. The input slice is the exact graph insertion order. Level seeds
+    /// are the existing production formulas, recorded by `diagnostic_graph_stats`.
+    #[cfg(any(test, feature = "benchmark-internals"))]
+    pub fn build_diagnostic(
+        points: &[Point],
+        vector_dim: usize,
+        metric: DistanceMetric,
+        config: H2qgDiagnosticConfig,
+    ) -> Result<Self> {
+        if points.is_empty() || config.m < 2 || config.ef_construction == 0 {
+            return Err(GaussError::InvalidRequest(
+                "diagnostic build requires points, m >= 2 and ef_construction > 0".into(),
+            ));
+        }
+        let mut ids = HashSet::with_capacity(points.len());
+        for point in points {
+            if point.vector.len() != vector_dim {
+                return Err(GaussError::DimensionMismatch {
+                    expected: vector_dim,
+                    actual: point.vector.len(),
+                });
+            }
+            if !point.vector.iter().all(|value| value.is_finite()) || !ids.insert(&point.id) {
+                return Err(GaussError::InvalidRequest(
+                    "diagnostic build requires finite vectors and unique IDs".into(),
+                ));
+            }
+        }
+        drop(ids);
+        Self::build_hnsw_index_inner(
+            points,
+            vector_dim,
+            false,
+            config.m,
+            config.ef_construction,
+            metric,
+            None,
+            Some(config),
+        )
+        .ok_or_else(|| GaussError::InvalidRequest("diagnostic build cancelled".into()))
+    }
+
+    /// Isolate representative refresh from graph repair after append/catch-up.
+    #[cfg(any(test, feature = "benchmark-internals"))]
+    pub fn diagnostic_refresh_entries(&mut self, repair: bool) -> Result<()> {
+        let graph = self.payload.hnsw.as_mut().ok_or_else(|| {
+            GaussError::InvalidRequest("diagnostic refresh requires an HNSW graph".into())
+        })?;
+        graph.assign_entry_candidates()?;
+        if repair {
+            graph.repair_entry_candidate_connectivity()?;
+        }
+        Ok(())
+    }
+
+    /// O(nodes + edges) topology evidence. It stores histograms and bounded entry
+    /// metadata, not a second graph or an unbounded per-query event stream.
+    #[cfg(any(test, feature = "benchmark-internals"))]
+    pub fn diagnostic_graph_stats(&self) -> Result<H2qgGraphDiagnostics> {
+        use sha2::{Digest, Sha256};
+
+        fn digest_hex(digest: Sha256) -> String {
+            digest
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        }
+
+        fn degrees(values: &[usize]) -> H2qgDegreeDiagnostics {
+            let max = values.iter().copied().max().unwrap_or(0);
+            let mut histogram = vec![0; max + 1];
+            for &value in values {
+                histogram[value] += 1;
+            }
+            H2qgDegreeDiagnostics {
+                min: values.iter().copied().min().unwrap_or(0),
+                max,
+                mean: if values.is_empty() {
+                    0.0
+                } else {
+                    values.iter().sum::<usize>() as f64 / values.len() as f64
+                },
+                histogram,
+            }
+        }
+        fn reachable(graph: &HnswGraph, seeds: impl Iterator<Item = usize>) -> usize {
+            let mut seen = vec![false; graph.nodes.len()];
+            let mut stack = Vec::new();
+            for seed in seeds {
+                if let Some(visited) = seen.get_mut(seed)
+                    && !*visited
+                {
+                    *visited = true;
+                    stack.push(seed);
+                }
+            }
+            while let Some(node) = stack.pop() {
+                if let Some(edges) = graph.nodes[node].connections.first() {
+                    for &neighbor in edges {
+                        if let Some(visited) = seen.get_mut(neighbor)
+                            && !*visited
+                        {
+                            *visited = true;
+                            stack.push(neighbor);
+                        }
+                    }
+                }
+            }
+            seen.into_iter().filter(|value| *value).count()
+        }
+
+        let graph = self.payload.hnsw.as_ref().ok_or_else(|| {
+            GaussError::InvalidRequest("diagnostic stats require an HNSW graph".into())
+        })?;
+        let mut order = Sha256::new();
+        let mut levels = Sha256::new();
+        let mut topology = Sha256::new();
+        levels.update(b"h2qg-levels-v1");
+        topology.update(b"h2qg-topology-v1");
+        for (node, id) in graph.node_ids.iter().enumerate() {
+            order.update((id.len() as u64).to_le_bytes());
+            order.update(id.as_bytes());
+            for hash in [&mut levels, &mut topology] {
+                hash.update((id.len() as u64).to_le_bytes());
+                hash.update(id.as_bytes());
+                hash.update((graph.nodes[node].connections.len() as u64).to_le_bytes());
+            }
+            for layer in &graph.nodes[node].connections {
+                topology.update((layer.len() as u64).to_le_bytes());
+                for &neighbor in layer {
+                    topology.update((neighbor as u64).to_le_bytes());
+                }
+            }
+        }
+        let mut routing = Sha256::new();
+        routing.update(b"h2qg-routing-v1");
+        routing.update([u8::from(graph.entry_point.is_some())]);
+        if let Some(entry) = graph.entry_point {
+            let id = &graph.node_ids[entry];
+            routing.update((id.len() as u64).to_le_bytes());
+            routing.update(id.as_bytes());
+        }
+        routing.update((graph.entry_candidates.len() as u64).to_le_bytes());
+        for &representative in &graph.entry_candidates {
+            let id = &graph.node_ids[representative];
+            routing.update((id.len() as u64).to_le_bytes());
+            routing.update(id.as_bytes());
+        }
+        let mut in_degrees = vec![0; graph.nodes.len()];
+        let mut out_degrees = Vec::with_capacity(graph.nodes.len());
+        let (mut invalid_edges, mut self_edges, mut duplicate_edges) = (0, 0, 0);
+        for (node, data) in graph.nodes.iter().enumerate() {
+            let neighbors = data.connections.first().map_or(&[][..], Vec::as_slice);
+            out_degrees.push(neighbors.len());
+            let mut seen = HashSet::with_capacity(neighbors.len());
+            for &neighbor in neighbors {
+                if let Some(degree) = in_degrees.get_mut(neighbor) {
+                    *degree += 1;
+                } else {
+                    invalid_edges += 1;
+                }
+                self_edges += usize::from(node == neighbor);
+                duplicate_edges += usize::from(!seen.insert(neighbor));
+            }
+        }
+        Ok(H2qgGraphDiagnostics {
+            node_count: graph.nodes.len(),
+            m: graph.m,
+            m0: graph.m0,
+            ef_construction: graph.ef_construction,
+            max_layer: graph.max_layer,
+            reciprocal_pruning: graph.diagnostic_pruning,
+            construction_controls: graph.diagnostic_construction.unwrap_or_default(),
+            reciprocal_pruning_scope: "reciprocal insert overflow and representative-repair overflow",
+            repair_reciprocal_unique: true,
+            uses_sq8: graph.uses_sq8(),
+            cascade_enabled: graph.cascade.load(std::sync::atomic::Ordering::Relaxed),
+            primary_entry_id: graph.entry_point.map(|index| graph.node_ids[index].clone()),
+            representative_ids: graph
+                .entry_candidates
+                .iter()
+                .map(|&index| graph.node_ids[index].clone())
+                .collect(),
+            representative_assignment_node_count: graph.representative_assignment_node_count,
+            insertion_order_sha256: digest_hex(order),
+            level_assignment_sha256: digest_hex(levels),
+            topology_sha256: digest_hex(topology),
+            entry_routing_sha256: digest_hex(routing),
+            bulk_level_seed_formula: "splitmix64((0x9e3779b97f4a7c15 XOR dim) XOR (position * 0x6c62272e07bb0142 wrapping u64))",
+            incremental_level_seed_formula: "splitmix64(0x9e3779b97f4a7c15 XOR indexed_ids.len_before_insert)",
+            layer_zero_out_degree: degrees(&out_degrees),
+            layer_zero_in_degree: degrees(&in_degrees),
+            layer_zero_reachable_from_primary: reachable(graph, graph.entry_point.into_iter()),
+            layer_zero_reachable_from_all_entries: reachable(
+                graph,
+                graph
+                    .entry_point
+                    .into_iter()
+                    .chain(graph.entry_candidates.iter().copied()),
+            ),
+            invalid_edges,
+            self_edges,
+            duplicate_edges,
+        })
+    }
+
+    /// Inspect up to 4096 distinct selected IDs in input order. Resolve IDs once,
+    /// then scan all graph edges once for the entire batch. In-degree covers every
+    /// layer, so evidence can distinguish an absent layer-zero route from a node
+    /// still reachable through upper-layer navigation or representative seeding.
+    #[cfg(any(test, feature = "benchmark-internals"))]
+    pub fn diagnostic_node_info(&self, ids: &[String]) -> Result<Vec<H2qgNodeDiagnostics>> {
+        use std::collections::HashMap;
+
+        const MAX_NODE_DIAGNOSTICS: usize = 4096;
+        if ids.len() > MAX_NODE_DIAGNOSTICS {
+            return Err(GaussError::InvalidRequest(format!(
+                "node diagnostics accepts at most {MAX_NODE_DIAGNOSTICS} IDs"
+            )));
+        }
+        let graph = self.payload.hnsw.as_ref().ok_or_else(|| {
+            GaussError::InvalidRequest("node diagnostics requires an HNSW graph".into())
+        })?;
+        let requested: HashMap<&str, usize> = ids
+            .iter()
+            .enumerate()
+            .map(|(row, id)| (id.as_str(), row))
+            .collect();
+        if requested.len() != ids.len() {
+            return Err(GaussError::InvalidRequest(
+                "node diagnostics requires distinct IDs".into(),
+            ));
+        }
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut positions = vec![None; ids.len()];
+        for (node, id) in graph.node_ids.iter().enumerate() {
+            if let Some(&row) = requested.get(id.as_str())
+                && positions[row].replace(node).is_some()
+            {
+                return Err(GaussError::InvalidRequest(
+                    "node diagnostics found a duplicate graph ID".into(),
+                ));
+            }
+        }
+        let representatives: HashSet<_> = graph.entry_candidates.iter().copied().collect();
+        let mut selected_rows = HashMap::with_capacity(ids.len());
+        let mut result = Vec::with_capacity(ids.len());
+        for (row, (id, position)) in ids.iter().zip(positions).enumerate() {
+            let node_index = position.ok_or_else(|| {
+                GaussError::InvalidRequest(format!("node diagnostics ID {id} is not indexed"))
+            })?;
+            let node = graph.nodes.get(node_index).ok_or_else(|| {
+                GaussError::InvalidRequest("node diagnostics graph ID/node mismatch".into())
+            })?;
+            let layer_count = node.connections.len();
+            if layer_count == 0 {
+                return Err(GaussError::InvalidRequest(
+                    "node diagnostics found a node without layer zero".into(),
+                ));
+            }
+            selected_rows.insert(node_index, row);
+            result.push(H2qgNodeDiagnostics {
+                id: id.clone(),
+                node_index,
+                max_layer: layer_count - 1,
+                layer_count,
+                incoming_per_layer: vec![0; layer_count],
+                outgoing_per_layer: node.connections.iter().map(Vec::len).collect(),
+                is_primary_entry: graph.entry_point == Some(node_index),
+                is_representative: representatives.contains(&node_index),
+            });
+        }
+        for node in &graph.nodes {
+            for (layer, neighbors) in node.connections.iter().enumerate() {
+                for &neighbor in neighbors {
+                    if neighbor >= graph.nodes.len() {
+                        return Err(GaussError::InvalidRequest(
+                            "node diagnostics found an out-of-range edge".into(),
+                        ));
+                    }
+                    if let Some(&row) = selected_rows.get(&neighbor) {
+                        let degree =
+                            result[row]
+                                .incoming_per_layer
+                                .get_mut(layer)
+                                .ok_or_else(|| {
+                                    GaussError::InvalidRequest(
+                                        "node diagnostics found an edge above its target's layer"
+                                            .into(),
+                                    )
+                                })?;
+                        *degree += 1;
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Trace the same candidate search used by IndexBackend. This is deliberately
+    /// separate from timing runs; callers should select a bounded set of queries.
+    #[cfg(any(test, feature = "benchmark-internals"))]
+    pub fn diagnostic_search(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+    ) -> Result<H2qgSearchDiagnostics> {
+        self.diagnostic_search_with_gold(query, k, ef, &[])
+    }
+
+    /// Add per-gold layer-zero events to the same traversal. At most 1,000
+    /// distinct, existing IDs are accepted; these observations include ever-
+    /// admitted nodes even if later evicted from the bounded result heap.
+    #[cfg(any(test, feature = "benchmark-internals"))]
+    pub fn diagnostic_search_with_gold(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        gold_ids: &[String],
+    ) -> Result<H2qgSearchDiagnostics> {
+        let graph = self.payload.hnsw.as_ref().ok_or_else(|| {
+            GaussError::InvalidRequest("diagnostic search requires an HNSW graph".into())
+        })?;
+        if graph.uses_sq8() || graph.cascade.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(GaussError::InvalidRequest(
+                "diagnostic search counters require the f32 non-cascade path".into(),
+            ));
+        }
+        if gold_ids.len() > 1000 {
+            return Err(GaussError::InvalidRequest(
+                "diagnostic search gold is limited to 1,000 IDs".into(),
+            ));
+        }
+        let wanted: HashSet<&str> = gold_ids.iter().map(String::as_str).collect();
+        let mut scope = H2qgQueryTrace::default();
+        if !wanted.is_empty() {
+            for (node, id) in graph.node_ids.iter().enumerate() {
+                if wanted.contains(id.as_str()) {
+                    scope.gold.insert(
+                        node,
+                        H2qgGoldDiagnostics {
+                            id: id.clone(),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+        if wanted.len() != gold_ids.len() || scope.gold.len() != gold_ids.len() {
+            return Err(GaussError::InvalidRequest(
+                "diagnostic search gold requires distinct existing IDs".into(),
+            ));
+        }
+        let previous = H2QG_QUERY_TRACE.with_borrow_mut(|trace| trace.replace(scope));
+        let result = self.candidate_ids_with_ef_filter_controlled(query, k, Some(ef), None, None);
+        let mut trace = H2QG_QUERY_TRACE
+            .with_borrow_mut(|trace| std::mem::replace(trace, previous))
+            .expect("diagnostic trace is scoped to this synchronous search");
+        let candidate_ids = result?;
+        let candidates: HashSet<&str> = candidate_ids.iter().map(String::as_str).collect();
+        for gold in trace.gold.values_mut() {
+            gold.returned_candidate = candidates.contains(gold.id.as_str());
+        }
+        Ok(H2qgSearchDiagnostics {
+            candidate_ids,
+            primary_entry_id: graph.entry_point.map(|index| graph.node_ids[index].clone()),
+            representative_seed_ids: trace
+                .representative_seeds
+                .into_iter()
+                .map(|index| graph.node_ids[index].clone())
+                .collect(),
+            layer_zero_seed_ids: trace
+                .layer_zero_seeds
+                .into_iter()
+                .map(|index| graph.node_ids[index].clone())
+                .collect(),
+            representative_distance_evaluations: trace.representative_distance_evaluations,
+            upper_layer_distance_evaluations: trace.upper_layer_distance_evaluations,
+            beam_visited_nodes: trace.beam_visited_nodes,
+            beam_expanded_nodes: trace.beam_expanded_nodes,
+            beam_distance_evaluations: trace.beam_distance_evaluations,
+            gold: trace.gold.into_values().collect(),
+            stop_reason: trace.stop_reason,
+            stop_frontier_distance: trace.stop_frontier_distance,
+            stop_worst_distance: trace.stop_worst_distance,
+            frontier_unexpanded: trace.frontier_unexpanded,
+        })
+    }
+
     pub fn build(points: &[Point], vector_dim: usize, metric: DistanceMetric) -> Self {
         Self::build_with_params(points, vector_dim, None, None, metric)
     }
@@ -1842,6 +2900,8 @@ impl H2qgIndex {
                 .unwrap_or(HNSW_EF_CONSTRUCTION),
             metric,
             None,
+            #[cfg(any(test, feature = "benchmark-internals"))]
+            None,
         )
         .expect("non-cancellable HNSW build cannot be cancelled")
     }
@@ -1881,6 +2941,8 @@ impl H2qgIndex {
                 .map(|x| x as usize)
                 .unwrap_or(HNSW_EF_CONSTRUCTION),
             metric,
+            None,
+            #[cfg(any(test, feature = "benchmark-internals"))]
             None,
         )
         .expect("non-cancellable SQ8 HNSW build cannot be cancelled")
@@ -1925,6 +2987,8 @@ impl H2qgIndex {
                 .unwrap_or(HNSW_EF_CONSTRUCTION),
             metric,
             Some(cancelled),
+            #[cfg(any(test, feature = "benchmark-internals"))]
+            None,
         )
     }
 
@@ -1981,6 +3045,7 @@ impl H2qgIndex {
         })
     }
 
+    #[allow(clippy::too_many_arguments)] // final argument exists only in evidence builds
     fn build_hnsw_index_inner(
         points: &[Point],
         vector_dim: usize,
@@ -1989,6 +3054,7 @@ impl H2qgIndex {
         ef_construction: usize,
         metric: DistanceMetric,
         cancelled: Option<&std::sync::atomic::AtomicBool>,
+        #[cfg(any(test, feature = "benchmark-internals"))] diagnostic: Option<H2qgDiagnosticConfig>,
     ) -> Option<Self> {
         let seed = 0x9e37_79b9_7f4a_7c15_u64 ^ vector_dim as u64;
         let valid_vectors: Vec<&[f32]> = points
@@ -2005,6 +3071,10 @@ impl H2qgIndex {
             Some(params) => HnswGraph::new_sq8(m, ef_construction, params),
             None => HnswGraph::new(m, ef_construction),
         };
+        #[cfg(any(test, feature = "benchmark-internals"))]
+        if let Some(config) = diagnostic {
+            graph.diagnostic_pruning = config.reciprocal_pruning;
+        }
 
         // Bugfix: normalize before the vector enters the graph when the
         // collection's metric is Cosine, so HnswGraph's always-squared-L2
@@ -2500,8 +3570,21 @@ impl H2qgIndex {
                 } else {
                     point.vector.clone()
                 };
+                #[cfg(any(test, feature = "benchmark-internals"))]
+                let was_indexed =
+                    self.build_receipt.is_some() && self.indexed_ids.contains(&point.id);
                 graph.insert(point.id.clone(), vector, rng_seed)?;
                 self.indexed_ids.insert(point.id.clone());
+                #[cfg(any(test, feature = "benchmark-internals"))]
+                if let Some(receipt) = &mut self.build_receipt {
+                    receipt.inserted(
+                        &point.id,
+                        graph.nodes.last().map_or(0, |node| node.connections.len()),
+                        !was_indexed,
+                        graph.nodes.len(),
+                        self.indexed_ids.len(),
+                    );
+                }
                 Ok(())
             }
         }
@@ -2522,6 +3605,8 @@ impl H2qgIndex {
         Self {
             payload,
             indexed_ids,
+            #[cfg(any(test, feature = "benchmark-internals"))]
+            build_receipt: None,
         }
     }
 }
@@ -2831,7 +3916,9 @@ pub(crate) fn write_index_paged_from_ids(
             ids.len()
         )));
     }
-    let index = if ids.len() >= HNSW_THRESHOLD {
+    // Text-only segments (vector_dim 0) have nothing to navigate: they keep
+    // the flat posting list whatever their size.
+    let index = if ids.len() >= HNSW_THRESHOLD && vector_dim > 0 {
         H2qgIndex::build_hnsw_index_paged(
             ids,
             vector_dim,
@@ -3016,6 +4103,60 @@ fn binary_signature(vector: &[f32], centroid: &[f32], quantization: &Quantizatio
         }
     }
     signature
+}
+
+/// Graphs up to this many nodes track beam membership in a dense bitmap
+/// (at most 1 MiB per query). It replaces SipHash insertion and repeated
+/// rehash growth, which profiled at ~18% of a GloVe-163K query. Larger graphs
+/// keep the sparse set so per-query memory stays proportional to the beam.
+const VISITED_BITMAP_MAX_NODES: usize = 1 << 23;
+
+/// Beam visited-set with set semantics only: `insert` reports first sight and
+/// `len` reports cardinality. Traversal order is owned by the heaps.
+enum VisitedSet {
+    Bitmap { words: Vec<u64>, len: usize },
+    Sparse(HashSet<usize>),
+}
+
+impl VisitedSet {
+    fn new(node_count: usize, sparse_capacity: usize) -> Self {
+        if node_count <= VISITED_BITMAP_MAX_NODES {
+            Self::Bitmap {
+                words: vec![0; node_count.div_ceil(64)],
+                len: 0,
+            }
+        } else {
+            Self::Sparse(HashSet::with_capacity(sparse_capacity))
+        }
+    }
+
+    fn insert(&mut self, index: usize) -> bool {
+        match self {
+            Self::Bitmap { words, len } => {
+                let Some(word) = words.get_mut(index / 64) else {
+                    // An out-of-range id is reported as novel, exactly like
+                    // the sparse set, so the caller's vector read still
+                    // surfaces the inconsistent-graph error.
+                    *len += 1;
+                    return true;
+                };
+                let bit = 1u64 << (index % 64);
+                let fresh = *word & bit == 0;
+                *word |= bit;
+                *len += usize::from(fresh);
+                fresh
+            }
+            Self::Sparse(set) => set.insert(index),
+        }
+    }
+
+    #[cfg_attr(not(any(test, feature = "benchmark-internals")), allow(dead_code))]
+    fn len(&self) -> usize {
+        match self {
+            Self::Bitmap { len, .. } => *len,
+            Self::Sparse(set) => set.len(),
+        }
+    }
 }
 
 fn hamming_distance(left: &[u64], right: &[u64]) -> u32 {
@@ -3244,7 +4385,713 @@ mod tests {
     use std::collections::HashMap;
     use tempfile::TempDir;
 
+    #[test]
+    fn visited_bitmap_matches_sparse_set_semantics() {
+        use super::{VISITED_BITMAP_MAX_NODES, VisitedSet};
+        let mut bitmap = VisitedSet::new(1_000, 16);
+        let mut sparse = VisitedSet::new(VISITED_BITMAP_MAX_NODES + 1, 16);
+        assert!(matches!(bitmap, VisitedSet::Bitmap { .. }));
+        assert!(matches!(sparse, VisitedSet::Sparse(_)));
+        // Duplicates, word boundaries, the last valid id and out-of-range ids.
+        let ids = [0, 63, 64, 65, 999, 0, 64, 999, 1_000, 5_000, 127, 128];
+        for id in ids {
+            let fresh = sparse.insert(id);
+            if id < 1_000 {
+                assert_eq!(bitmap.insert(id), fresh, "id {id}");
+            } else {
+                // Out-of-range ids stay "novel" so the caller's vector read
+                // still surfaces the inconsistent-graph error.
+                assert!(bitmap.insert(id));
+            }
+        }
+        assert_eq!(sparse.len(), 9);
+        assert_eq!(bitmap.len(), 9);
+        let mut empty = VisitedSet::new(0, 0);
+        assert!(empty.insert(0));
+    }
+
     use crate::{h2qg, model::Point};
+
+    fn g0_points(n: usize) -> Vec<Point> {
+        (0..n)
+            .map(|i| {
+                make_point(
+                    &i.to_string(),
+                    vec![
+                        (i % 17) as f32 - 8.0,
+                        (i % 11) as f32 - 5.0,
+                        1.5,
+                        i as f32 / 31.0,
+                    ],
+                )
+            })
+            .collect()
+    }
+
+    fn g0_config(pruning: h2qg::H2qgReciprocalPruning) -> h2qg::H2qgDiagnosticConfig {
+        h2qg::H2qgDiagnosticConfig {
+            m: 4,
+            ef_construction: 24,
+            reciprocal_pruning: pruning,
+        }
+    }
+
+    #[test]
+    fn online_g0_replay_preserves_actual_bulk_append_order_levels_and_default_graph() {
+        let points = g0_points(144);
+        let mut actual = h2qg::H2qgIndex::build_mutable_hnsw_with_params(
+            &points[..96],
+            4,
+            None,
+            None,
+            crate::DistanceMetric::Cosine,
+            false,
+        );
+        for point in &points[96..] {
+            actual.insert_point(point, 4).unwrap();
+        }
+        let order = actual.diagnostic_replay_order().unwrap();
+        assert_eq!(order.initial_count, 96);
+        assert_eq!(
+            order.ids,
+            points.iter().map(|p| p.id.clone()).collect::<Vec<_>>()
+        );
+        let before = actual.diagnostic_graph_stats().unwrap();
+        for degree in [h2qg::H2qgNewNodeDegree::TwoM, h2qg::H2qgNewNodeDegree::M] {
+            for refill in [true, false] {
+                let controls = h2qg::H2qgConstructionControls {
+                    new_layer_zero_neighbors: degree,
+                    keep_pruned_connections: refill,
+                };
+                let replay =
+                    h2qg::H2qgIndex::build_diagnostic_replay(&points, &order, controls).unwrap();
+                let after = replay.diagnostic_graph_stats().unwrap();
+                assert_eq!(after.insertion_order_sha256, before.insertion_order_sha256);
+                assert_eq!(
+                    after.level_assignment_sha256,
+                    before.level_assignment_sha256
+                );
+                assert_eq!(after.construction_controls, controls);
+                assert_eq!(
+                    (after.invalid_edges, after.self_edges, after.duplicate_edges),
+                    (0, 0, 0)
+                );
+                assert!(after.layer_zero_out_degree.max <= 32);
+                if controls == h2qg::H2qgConstructionControls::default() {
+                    assert_eq!(after.topology_sha256, before.topology_sha256);
+                    assert_eq!(after.entry_routing_sha256, before.entry_routing_sha256);
+                    assert_eq!(
+                        serde_json::to_value(&actual.payload).unwrap(),
+                        serde_json::to_value(&replay.payload).unwrap()
+                    );
+                    for point in points.iter().step_by(13) {
+                        assert_eq!(
+                            actual.candidate_ids_with_ef(&point.vector, 10, Some(60)),
+                            replay.candidate_ids_with_ef(&point.vector, 10, Some(60))
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn online_g0_degree_and_refill_are_separate_construction_factors() {
+        let mut graph = h2qg::HnswGraph::new(16, 100);
+        for i in 0..32 {
+            // This selector fixture has only layer zero. Raw RNG ordinals are
+            // not production level seeds (in particular zero is not valid).
+            let vector = vec![i as f32 + 1.0];
+            let plan = graph.plan_insert_at_level(&vector, 0).unwrap();
+            graph.apply_insert(i.to_string(), vector, plan).unwrap();
+        }
+        let candidates = (0..32)
+            .map(|i| (((i + 1) * (i + 1)) as f32, i))
+            .collect::<Vec<_>>();
+        let apply = |degree, refill| {
+            let mut cell = graph.clone();
+            cell.diagnostic_construction = Some(h2qg::H2qgConstructionControls {
+                new_layer_zero_neighbors: degree,
+                keep_pruned_connections: refill,
+            });
+            cell.apply_insert(
+                "pending".into(),
+                vec![0.0],
+                h2qg::InsertPlan {
+                    node_level: 0,
+                    layer_candidates: vec![(0, candidates.clone())],
+                },
+            )
+            .unwrap();
+            cell
+        };
+        let two_m = apply(h2qg::H2qgNewNodeDegree::TwoM, true);
+        let m = apply(h2qg::H2qgNewNodeDegree::M, true);
+        let no_refill = apply(h2qg::H2qgNewNodeDegree::TwoM, false);
+        assert_eq!(two_m.nodes[32].connections[0].len(), 32);
+        assert_eq!(m.nodes[32].connections[0].len(), 16);
+        assert_eq!(no_refill.nodes[32].connections[0], vec![0]);
+        // The new-node factor does not halve the reciprocal capacity.
+        assert_eq!(m.m0, 32);
+        assert!(
+            m.nodes[..32]
+                .iter()
+                .any(|node| node.connections[0].len() > 16)
+        );
+        assert!(m.nodes.iter().all(|node| node.connections[0].len() <= 32));
+    }
+
+    #[test]
+    fn online_g0_replay_and_clone_reject_unbounded_or_incompatible_shapes() {
+        let points = g0_points(48);
+        let index = h2qg::H2qgIndex::build_mutable_hnsw_with_params(
+            &points,
+            4,
+            None,
+            None,
+            crate::DistanceMetric::Cosine,
+            false,
+        );
+        let bytes = index.diagnostic_clone_size_bytes().unwrap();
+        assert!(bytes > points.len() * 4 * std::mem::size_of::<f32>());
+        assert!(bytes <= 128 * 1024 * 1024);
+        let order = index.diagnostic_replay_order().unwrap();
+        let mut bad = order.clone();
+        bad.levels[0] = 64;
+        assert!(
+            h2qg::H2qgIndex::build_diagnostic_replay(&points, &bad, Default::default()).is_err()
+        );
+        let mut bad = order.clone();
+        bad.ids.swap(0, 1);
+        assert!(
+            h2qg::H2qgIndex::build_diagnostic_replay(&points, &bad, Default::default()).is_err()
+        );
+        let mut bad = order.clone();
+        bad.initial_count = 0;
+        assert!(
+            h2qg::H2qgIndex::build_diagnostic_replay(&points, &bad, Default::default()).is_err()
+        );
+        let mut bad_points = points.clone();
+        bad_points[0].vector[0] = f32::NAN;
+        assert!(
+            h2qg::H2qgIndex::build_diagnostic_replay(&bad_points, &order, Default::default())
+                .is_err()
+        );
+        let mut bad = index.clone();
+        bad.payload.vector_dim = 129;
+        assert!(bad.diagnostic_clone_size_bytes().is_err());
+        let mut bad = index.clone();
+        bad.payload.hnsw.as_mut().unwrap().node_ids[0] = "x".repeat(65);
+        assert!(bad.diagnostic_clone_size_bytes().is_err());
+        let mut bad = index.clone();
+        bad.payload.hnsw.as_mut().unwrap().nodes[0].connections[0] = vec![1; 33];
+        assert!(bad.diagnostic_clone_size_bytes().is_err());
+        let mut bad = index.clone();
+        bad.payload
+            .hnsw
+            .as_mut()
+            .unwrap()
+            .representative_assignment_node_count = 0;
+        assert!(bad.diagnostic_replay_order().is_err());
+        let sq8 = h2qg::H2qgIndex::build_mutable_hnsw_with_params(
+            &points,
+            4,
+            None,
+            None,
+            crate::DistanceMetric::Cosine,
+            true,
+        );
+        assert!(sq8.diagnostic_clone_size_bytes().is_err());
+        index
+            .payload
+            .hnsw
+            .as_ref()
+            .unwrap()
+            .intra_query_parallel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(index.diagnostic_clone_size_bytes().is_err());
+    }
+
+    #[test]
+    fn online_g0_gold_trace_identifies_reachable_nodes_beyond_stopped_frontier() {
+        let mut graph = h2qg::HnswGraph::new(16, 100);
+        graph.nodes = vec![
+            h2qg::HnswNode {
+                connections: vec![vec![1, 2]],
+            },
+            h2qg::HnswNode {
+                connections: vec![vec![3]],
+            },
+            h2qg::HnswNode {
+                connections: vec![vec![]],
+            },
+            h2qg::HnswNode {
+                connections: vec![vec![]],
+            },
+        ];
+        graph.node_ids = (0..4).map(|i| i.to_string()).collect();
+        graph.vectors = vec![vec![10.0], vec![5.0], vec![1.0], vec![0.0]];
+        graph.entry_point = Some(0);
+        let index = h2qg::H2qgIndex::from_payload(h2qg::H2qgPayload {
+            vector_dim: 1,
+            nprobe: 0,
+            mode: h2qg::H2qgMode::Hnsw,
+            quantization: Default::default(),
+            cells: vec![],
+            hnsw: Some(graph),
+            metric: crate::DistanceMetric::L2,
+        });
+        let ids = vec!["1".to_owned(), "2".to_owned(), "3".to_owned()];
+        let trace = index
+            .diagnostic_search_with_gold(&[0.0], 1, 1, &ids)
+            .unwrap();
+        assert_eq!(
+            trace.candidate_ids,
+            index.candidate_ids_with_ef(&[0.0], 1, Some(1))
+        );
+        assert_eq!(trace.candidate_ids, vec!["2"]);
+        assert_eq!(trace.stop_reason, Some("distance_bound"));
+        assert_eq!(trace.stop_frontier_distance, Some(25.0));
+        assert_eq!(trace.stop_worst_distance, Some(1.0));
+        assert_eq!(trace.frontier_unexpanded, 1);
+        assert_eq!(
+            (
+                trace.beam_visited_nodes,
+                trace.beam_distance_evaluations,
+                trace.beam_expanded_nodes
+            ),
+            (3, 3, 2)
+        );
+        let blocked_frontier = &trace.gold[0];
+        assert!(
+            blocked_frontier.visited && blocked_frontier.evaluated && blocked_frontier.admitted
+        );
+        assert!(!blocked_frontier.expanded && !blocked_frontier.returned_candidate);
+        let returned = &trace.gold[1];
+        assert!(
+            returned.visited
+                && returned.evaluated
+                && returned.admitted
+                && returned.expanded
+                && returned.returned_candidate
+        );
+        let unreachable_this_search = &trace.gold[2];
+        assert!(
+            !unreachable_this_search.visited
+                && !unreachable_this_search.evaluated
+                && !unreachable_this_search.admitted
+                && !unreachable_this_search.expanded
+                && !unreachable_this_search.returned_candidate
+        );
+        assert!(
+            index
+                .diagnostic_search_with_gold(&[f32::NAN], 1, 1, &ids)
+                .is_err()
+        );
+        assert!(h2qg::H2QG_QUERY_TRACE.with_borrow(Option::is_none));
+        assert!(
+            index
+                .diagnostic_search_with_gold(&[0.0], 1, 1, &["missing".into()])
+                .is_err()
+        );
+        assert!(
+            index
+                .diagnostic_search_with_gold(&[0.0], 1, 1, &["1".into(), "1".into()])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn g0_diverse_build_and_trace_match_production_graph_and_candidates() {
+        let points = g0_points(96);
+        let production = h2qg::H2qgIndex::build_mutable_hnsw_with_params(
+            &points,
+            4,
+            Some(4),
+            Some(24),
+            crate::DistanceMetric::Cosine,
+            false,
+        );
+        let diagnostic = h2qg::H2qgIndex::build_diagnostic(
+            &points,
+            4,
+            crate::DistanceMetric::Cosine,
+            g0_config(h2qg::H2qgReciprocalPruning::Diverse),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&production.payload).unwrap(),
+            serde_json::to_value(&diagnostic.payload).unwrap()
+        );
+        let baseline_stats = production.diagnostic_graph_stats().unwrap();
+        let diagnostic_stats = diagnostic.diagnostic_graph_stats().unwrap();
+        assert_eq!(
+            baseline_stats.insertion_order_sha256,
+            diagnostic_stats.insertion_order_sha256
+        );
+        assert_eq!(
+            baseline_stats.level_assignment_sha256,
+            diagnostic_stats.level_assignment_sha256
+        );
+        assert_eq!(
+            baseline_stats.topology_sha256,
+            diagnostic_stats.topology_sha256
+        );
+        assert_eq!(
+            baseline_stats.entry_routing_sha256,
+            diagnostic_stats.entry_routing_sha256
+        );
+        for point in points.iter().step_by(7) {
+            let expected = production.candidate_ids_with_ef(&point.vector, 10, Some(32));
+            let trace = diagnostic.diagnostic_search(&point.vector, 10, 32).unwrap();
+            assert_eq!(trace.candidate_ids, expected);
+            assert!(trace.beam_expanded_nodes > 0);
+            assert!(trace.beam_expanded_nodes <= trace.beam_visited_nodes);
+            assert_eq!(trace.beam_visited_nodes, trace.beam_distance_evaluations);
+            assert!(!trace.layer_zero_seed_ids.is_empty());
+            assert_eq!(
+                diagnostic.candidate_ids_with_ef(&point.vector, 10, Some(32)),
+                expected
+            );
+        }
+        // An error must restore the previous trace scope, not contaminate the next query.
+        assert!(
+            diagnostic
+                .diagnostic_search(&[f32::NAN; 4], 10, 32)
+                .is_err()
+        );
+        assert!(h2qg::H2QG_QUERY_TRACE.with_borrow(Option::is_none));
+    }
+
+    #[test]
+    fn g0_cosine_bulk_append_and_query_share_normalized_geometry() {
+        let points = g0_points(48);
+        let mut index = h2qg::H2qgIndex::build_diagnostic(
+            &points[..24],
+            4,
+            crate::DistanceMetric::Cosine,
+            g0_config(h2qg::H2qgReciprocalPruning::Nearest),
+        )
+        .unwrap();
+        for point in &points[24..] {
+            index.insert_point(point, 4).unwrap();
+        }
+        let graph = index.payload.hnsw.as_ref().unwrap();
+        for (position, point) in points.iter().enumerate() {
+            let mut expected = point.vector.clone();
+            crate::search::normalize(&mut expected);
+            assert_eq!(&*graph.full_vec(position).unwrap(), expected.as_slice());
+            let direct = graph.search_query(&expected, 32).unwrap();
+            let traced = index.diagnostic_search(&point.vector, 10, 32).unwrap();
+            assert_eq!(traced.candidate_ids, direct);
+        }
+    }
+
+    #[test]
+    fn reciprocal_diversity_is_default_after_legacy_graph_reload() {
+        let points = g0_points(48);
+        let legacy = h2qg::H2qgIndex::build_diagnostic(
+            &points,
+            4,
+            crate::DistanceMetric::Cosine,
+            g0_config(h2qg::H2qgReciprocalPruning::Nearest),
+        )
+        .unwrap();
+        let before = serde_json::to_vec(&legacy.payload).unwrap();
+        assert!(
+            !String::from_utf8(before.clone())
+                .unwrap()
+                .contains("diagnostic_pruning")
+        );
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(h2qg::INDEX_FILE);
+        h2qg::write_payload(&path, &legacy).unwrap();
+        let loaded = h2qg::read_index(&path).unwrap();
+        assert_eq!(serde_json::to_vec(&loaded.payload).unwrap(), before);
+        assert_eq!(
+            loaded.payload.hnsw.as_ref().unwrap().diagnostic_pruning,
+            h2qg::H2qgReciprocalPruning::Diverse
+        );
+        let mut published = loaded.clone();
+        let mut staged = loaded;
+        let point = make_point("new", vec![1.0, 3.0, -1.0, 2.0]);
+        let mut vector = point.vector.clone();
+        crate::search::normalize(&mut vector);
+        let seed = h2qg::splitmix64(0x9e37_79b9_7f4a_7c15_u64 ^ published.indexed_ids.len() as u64);
+        let graph = published.payload.hnsw.as_mut().unwrap();
+        let plan = graph.plan_insert(&vector, seed).unwrap();
+        apply_published_insert(graph, point.id.clone(), vector, plan);
+        staged.insert_point(&point, 4).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&staged.payload).unwrap(),
+            serde_json::to_vec(&published.payload).unwrap()
+        );
+    }
+
+    #[test]
+    fn pending_sq8_diversity_matches_published_encoded_geometry() {
+        let mut graph = h2qg::HnswGraph::new_sq8(
+            2,
+            8,
+            h2qg::Sq8Params::train(&[&[0.0_f32, 0.0], &[1000.0_f32, 1.0]]),
+        );
+        // Wide first-axis range makes unquantized pending distances materially
+        // different. No f32 store exists on the SQ8 graph.
+        for (i, vector) in [[0.0, 0.0], [1.1, 0.2], [1.3, 0.4], [8.0, 0.7], [9.0, 1.0]]
+            .into_iter()
+            .enumerate()
+        {
+            graph
+                .insert(i.to_string(), vector.to_vec(), h2qg::splitmix64(i as u64))
+                .unwrap();
+        }
+        assert!(graph.vectors.is_empty());
+        let pending = vec![2.9, 0.3];
+        let codes = graph.sq8.as_ref().unwrap().encode(&pending);
+        let next = graph.nodes.len();
+        let mut published = graph.clone();
+        published.sq8_codes.push(codes.clone());
+        let mut candidates = (1..=next)
+            .map(|i| {
+                let distance = if i == next {
+                    graph
+                        .sq8
+                        .as_ref()
+                        .unwrap()
+                        .approx_sq_l2(&graph.sq8_codes[0], &codes)
+                } else {
+                    graph.dist_between(0, i).unwrap()
+                };
+                (distance, i)
+            })
+            .collect::<Vec<_>>();
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for m in [2, 3, 4] {
+            assert_eq!(
+                graph
+                    .select_diverse_neighbors_with_pending(
+                        &candidates,
+                        m,
+                        next,
+                        &pending,
+                        Some(&codes)
+                    )
+                    .unwrap(),
+                published.select_diverse_neighbors(&candidates, m).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn g0_stats_detect_directed_reachability_and_stale_representatives() {
+        let points = g0_points(8);
+        let mut index = h2qg::H2qgIndex::build_diagnostic(
+            &points[..4],
+            4,
+            crate::DistanceMetric::L2,
+            g0_config(h2qg::H2qgReciprocalPruning::Nearest),
+        )
+        .unwrap();
+        let graph = index.payload.hnsw.as_mut().unwrap();
+        for (i, node) in graph.nodes.iter_mut().enumerate() {
+            node.connections = vec![match i {
+                0 => vec![1],
+                1 => vec![2],
+                _ => vec![],
+            }];
+        }
+        graph.entry_point = Some(0);
+        graph.max_layer = 0;
+        graph.entry_candidates = vec![3];
+        let stats = index.diagnostic_graph_stats().unwrap();
+        assert_eq!(stats.layer_zero_reachable_from_primary, 3);
+        assert_eq!(stats.layer_zero_reachable_from_all_entries, 4);
+        assert_eq!(stats.layer_zero_in_degree.histogram, vec![2, 2]);
+        assert_eq!(stats.layer_zero_out_degree.histogram, vec![2, 2]);
+        assert_eq!(
+            (stats.invalid_edges, stats.self_edges, stats.duplicate_edges),
+            (0, 0, 0)
+        );
+        assert_eq!(stats.representative_assignment_node_count, 4);
+        for point in &points[4..] {
+            index.insert_point(point, 4).unwrap();
+        }
+        assert_eq!(
+            index
+                .diagnostic_graph_stats()
+                .unwrap()
+                .representative_assignment_node_count,
+            4
+        );
+        let before = index.payload.hnsw.as_ref().unwrap().nodes.clone();
+        let before_stats = index.diagnostic_graph_stats().unwrap();
+        index.diagnostic_refresh_entries(false).unwrap();
+        assert_eq!(
+            serde_json::to_value(&before).unwrap(),
+            serde_json::to_value(&index.payload.hnsw.as_ref().unwrap().nodes).unwrap()
+        );
+        assert_eq!(
+            index
+                .diagnostic_graph_stats()
+                .unwrap()
+                .representative_assignment_node_count,
+            8
+        );
+        let refreshed = index.diagnostic_graph_stats().unwrap();
+        assert_eq!(refreshed.topology_sha256, before_stats.topology_sha256);
+        assert_eq!(
+            refreshed.level_assignment_sha256,
+            before_stats.level_assignment_sha256
+        );
+        assert_eq!(
+            refreshed.insertion_order_sha256,
+            before_stats.insertion_order_sha256
+        );
+        assert_ne!(
+            refreshed.entry_routing_sha256,
+            before_stats.entry_routing_sha256
+        );
+        index.diagnostic_refresh_entries(true).unwrap();
+        assert_eq!(index.diagnostic_graph_stats().unwrap().node_count, 8);
+    }
+
+    #[test]
+    fn g0_repair_keeps_existing_reverse_edge_unique_for_both_policies() {
+        for policy in [
+            h2qg::H2qgReciprocalPruning::Nearest,
+            h2qg::H2qgReciprocalPruning::Diverse,
+        ] {
+            let mut graph = h2qg::HnswGraph::new(2, 8);
+            graph.diagnostic_pruning = policy;
+            graph.vectors = vec![vec![0.0], vec![1.0], vec![2.0]];
+            graph.node_ids = vec!["0".into(), "1".into(), "2".into()];
+            graph.nodes = [vec![], vec![0], vec![]]
+                .into_iter()
+                .map(|neighbors| h2qg::HnswNode {
+                    connections: vec![neighbors],
+                })
+                .collect();
+            graph.entry_point = Some(0);
+            graph.entry_candidates = vec![0];
+            assert!(!graph.nodes[0].connections[0].contains(&1));
+            assert!(graph.nodes[1].connections[0].contains(&0));
+
+            graph.repair_entry_candidate_connectivity().unwrap();
+            assert_eq!(graph.nodes[1].connections[0], vec![0], "policy {policy:?}");
+            assert!(graph.nodes[0].connections[0].contains(&1));
+            assert!(graph.nodes[0].connections[0].contains(&2));
+            assert_eq!(graph.nodes[2].connections[0], vec![0]);
+            for node in &graph.nodes {
+                let edges = &node.connections[0];
+                assert_eq!(
+                    edges.iter().collect::<std::collections::HashSet<_>>().len(),
+                    edges.len()
+                );
+            }
+            let before = serde_json::to_value(&graph).unwrap();
+            graph.repair_entry_candidate_connectivity().unwrap();
+            assert_eq!(serde_json::to_value(&graph).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn g0_selected_node_info_covers_upper_layers_and_seed_membership() {
+        let mut index = h2qg::H2qgIndex::build_diagnostic(
+            &g0_points(4),
+            4,
+            crate::DistanceMetric::L2,
+            g0_config(h2qg::H2qgReciprocalPruning::Nearest),
+        )
+        .unwrap();
+        let graph = index.payload.hnsw.as_mut().unwrap();
+        graph.nodes = [
+            vec![vec![1], vec![2]],
+            vec![vec![0]],
+            vec![vec![1], vec![0]],
+            vec![vec![]],
+        ]
+        .into_iter()
+        .map(|connections| h2qg::HnswNode { connections })
+        .collect();
+        graph.entry_point = Some(0);
+        graph.max_layer = 1;
+        graph.entry_candidates = vec![2];
+        let ids = ["3", "2", "0", "1"].map(String::from);
+        let info = index.diagnostic_node_info(&ids).unwrap();
+        assert_eq!(
+            info.iter().map(|node| &node.id).collect::<Vec<_>>(),
+            ids.iter().collect::<Vec<_>>()
+        );
+        assert_eq!(info[0].node_index, 3);
+        assert_eq!((info[0].max_layer, info[0].layer_count), (0, 1));
+        assert_eq!(info[0].incoming_per_layer, vec![0]);
+        assert!(!info[0].is_primary_entry && !info[0].is_representative);
+        // No layer-zero incoming edge does not imply unreachable: node 2 has
+        // an upper-layer incoming edge and is also a direct representative seed.
+        assert_eq!(info[1].incoming_per_layer, vec![0, 1]);
+        assert_eq!(info[1].outgoing_per_layer, vec![1, 1]);
+        assert!(info[1].is_representative && !info[1].is_primary_entry);
+        assert_eq!(info[2].incoming_per_layer, vec![1, 1]);
+        assert!(info[2].is_primary_entry);
+        assert_eq!(info[3].incoming_per_layer, vec![2]);
+        assert!(index.diagnostic_node_info(&[]).unwrap().is_empty());
+        assert!(index.diagnostic_node_info(&["missing".into()]).is_err());
+        assert!(
+            index
+                .diagnostic_node_info(&["0".into(), "0".into()])
+                .is_err()
+        );
+        assert!(
+            index
+                .diagnostic_node_info(&vec![String::new(); 4097])
+                .is_err()
+        );
+        index.payload.hnsw.as_mut().unwrap().nodes[0].connections[1].push(3);
+        assert!(index.diagnostic_node_info(&["3".into()]).is_err());
+    }
+
+    #[test]
+    fn g0_diverse_reciprocal_pruning_retains_bridge_and_failed_insert_is_atomic() {
+        let mut base = h2qg::HnswGraph::new(2, 8);
+        base.vectors = [0.0, 1.0, 1.1, 1.2, 1.3, -2.0]
+            .into_iter()
+            .map(|x| vec![x])
+            .collect();
+        base.node_ids = (0..6).map(|i| i.to_string()).collect();
+        base.nodes = (0..6)
+            .map(|i| h2qg::HnswNode {
+                connections: vec![if i == 0 { vec![1, 2, 3, 5] } else { vec![] }],
+            })
+            .collect();
+        base.entry_point = Some(0);
+        for policy in [
+            h2qg::H2qgReciprocalPruning::Nearest,
+            h2qg::H2qgReciprocalPruning::Diverse,
+        ] {
+            let mut graph = base.clone();
+            graph.diagnostic_pruning = policy;
+            let plan = || h2qg::InsertPlan {
+                node_level: 0,
+                layer_candidates: vec![(0, vec![(1.96, 0)])],
+            };
+            graph.apply_insert("new".into(), vec![1.4], plan()).unwrap();
+            assert_eq!(
+                graph.nodes[0].connections[0].contains(&5),
+                policy == h2qg::H2qgReciprocalPruning::Diverse
+            );
+            assert_eq!(graph.nodes[0].connections[0].len(), 4);
+            let mut broken = base.clone();
+            broken.diagnostic_pruning = policy;
+            broken.vectors.truncate(5);
+            let before = serde_json::to_value(&broken).unwrap();
+            assert!(
+                broken
+                    .apply_insert("new".into(), vec![1.4], plan())
+                    .is_err()
+            );
+            assert_eq!(serde_json::to_value(&broken).unwrap(), before);
+        }
+    }
 
     #[test]
     fn invalid_hnsw_writer_parameters_leave_existing_files_untouched() {
@@ -3463,7 +5310,44 @@ mod tests {
     }
 
     #[test]
-    fn staged_insert_matches_previous_adjacency_for_heap_sq8_and_paged_tail() {
+    fn diverse_paged_tail_read_failure_does_not_publish_reciprocal_rewrites() {
+        let mut graph = h2qg::HnswGraph::new(2, 8);
+        assert!(graph.uses_diverse_reciprocal_pruning());
+        for i in 0..8 {
+            graph
+                .insert(format!("p{i}"), vec![i as f32, 1.0], h2qg::splitmix64(i))
+                .unwrap();
+        }
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(h2qg::HNSW_VECS_FILE);
+        h2qg::write_hnsw_vecs(&path, &graph.vectors[..4]).unwrap();
+        graph.paged_vecs = Some(h2qg::read_hnsw_vecs(&path).unwrap());
+        graph.vectors = graph.vectors[4..].to_vec();
+        graph.ensure_sign_codes().unwrap();
+        graph.nodes[0].connections[0] = vec![1, 4, 5, 6];
+        // The candidate/center lie in the valid mmap prefix. A reciprocal
+        // neighbor lies in a now-unavailable heap tail ordinal.
+        graph.vectors.truncate(2);
+        let before = serde_json::to_vec(&graph).unwrap();
+        let codes = graph.sign_codes.clone();
+        let norms = graph.sign_norms.clone();
+        let file = std::fs::read(&path).unwrap();
+        let plan = h2qg::InsertPlan {
+            node_level: 0,
+            layer_candidates: vec![(0, vec![(0.25, 0)])],
+        };
+        assert!(
+            matches!(graph.apply_insert("new".into(), vec![0.5, 1.0], plan),
+            Err(crate::GaussError::InvalidRequest(message)) if message.contains("ordinal"))
+        );
+        assert_eq!(serde_json::to_vec(&graph).unwrap(), before);
+        assert_eq!(graph.sign_codes, codes);
+        assert_eq!(graph.sign_norms, norms);
+        assert_eq!(std::fs::read(path).unwrap(), file);
+    }
+
+    #[test]
+    fn staged_insert_matches_published_selection_for_heap_sq8_and_paged_tail() {
         let points = (0..32)
             .map(|i| {
                 make_point(
@@ -3472,7 +5356,14 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        for mode in 0..3 {
+        for (mode, policy) in (0..3).flat_map(|mode| {
+            [
+                h2qg::H2qgReciprocalPruning::Nearest,
+                h2qg::H2qgReciprocalPruning::Diverse,
+            ]
+            .into_iter()
+            .map(move |policy| (mode, policy))
+        }) {
             let mut index = h2qg::H2qgIndex::build_mutable_hnsw_with_params(
                 &points,
                 4,
@@ -3482,6 +5373,7 @@ mod tests {
                 mode == 1,
             );
             let graph = index.payload.hnsw.as_mut().unwrap();
+            graph.diagnostic_pruning = policy;
             let dir = TempDir::new().unwrap();
             if mode == 2 {
                 let path = dir.path().join(h2qg::HNSW_VECS_FILE);
@@ -3499,12 +5391,12 @@ mod tests {
                 let vector = vec![(i % 4) as f32, (i % 7) as f32, 1.0, 2.0];
                 let seed = h2qg::splitmix64(i);
                 let old_plan = previous.plan_insert(&vector, seed).unwrap();
-                apply_previous_insert(&mut previous, format!("p{i}"), vector.clone(), old_plan);
+                apply_published_insert(&mut previous, format!("p{i}"), vector.clone(), old_plan);
                 graph.insert(format!("p{i}"), vector, seed).unwrap();
                 assert_eq!(
                     serde_json::to_value(&graph).unwrap(),
                     serde_json::to_value(&previous).unwrap(),
-                    "mode {mode}, row {i}"
+                    "mode {mode}, policy {policy:?}, row {i}"
                 );
                 assert_eq!(graph.sign_codes, previous.sign_codes);
                 assert_eq!(graph.sign_norms, previous.sign_norms);
@@ -3512,8 +5404,9 @@ mod tests {
         }
     }
 
-    // Previous publication/pruning order, copied from the pre-change source.
-    fn apply_previous_insert(
+    // Reference publication order: the new point is readable before reciprocal
+    // selection. Staged insertion must match it using the pending vector/codes.
+    fn apply_published_insert(
         graph: &mut h2qg::HnswGraph,
         id: String,
         vector: Vec<f32>,
@@ -4418,6 +6311,119 @@ mod tests {
             paged_size < inline_size,
             "paged h2qg.gdx ({paged_size} bytes) should be smaller than inline ({inline_size} bytes)"
         );
+    }
+
+    #[test]
+    fn build_receipt_matches_graph_after_catchup_and_live_insertions() {
+        let points: Vec<_> = (0..24)
+            .map(|i| make_point(&i.to_string(), vec![i as f32, 1.0, (i % 3) as f32, 2.0]))
+            .collect();
+        let mut index = super::H2qgIndex::build_diagnostic(
+            &points[..16],
+            4,
+            crate::DistanceMetric::Cosine,
+            super::H2qgDiagnosticConfig {
+                m: 4,
+                ef_construction: 32,
+                reciprocal_pruning: super::H2qgReciprocalPruning::Nearest,
+            },
+        )
+        .unwrap();
+        assert!(index.benchmark_build_receipt().is_none());
+        let before_payload = serde_json::to_vec(&index.payload).unwrap();
+        let mut unarmed = index.clone();
+        index.benchmark_begin_build_receipt(19, 16);
+        assert_eq!(serde_json::to_vec(&index.payload).unwrap(), before_payload);
+        for point in &points[16..20] {
+            index.insert_point(point, 4).unwrap();
+            unarmed.insert_point(point, 4).unwrap();
+        }
+        index.benchmark_enter_locked_catchup();
+        for point in &points[20..22] {
+            index.insert_point(point, 4).unwrap();
+            unarmed.insert_point(point, 4).unwrap();
+        }
+        index.benchmark_mark_installed();
+        for point in &points[22..] {
+            index.insert_point(point, 4).unwrap();
+            unarmed.insert_point(point, 4).unwrap();
+        }
+        let receipt = index.benchmark_build_receipt().unwrap();
+        let graph = index.diagnostic_graph_stats().unwrap();
+        let other = unarmed.diagnostic_graph_stats().unwrap();
+        assert!(receipt.available);
+        assert_eq!(receipt.streamer_base_lsn, 19);
+        assert_eq!(receipt.snapshot_graph_nodes, 16);
+        assert_eq!(receipt.off_lock_catchup_insertions, 4);
+        assert_eq!(receipt.locked_catchup_insertions, 2);
+        assert_eq!(receipt.installed_graph_nodes, Some(22));
+        assert_eq!(receipt.post_install_insertions, 2);
+        assert_eq!(receipt.current_graph_nodes, 24);
+        assert_eq!(
+            receipt.current_order_sha256,
+            Some(graph.insertion_order_sha256)
+        );
+        assert_eq!(
+            receipt.current_level_assignment_sha256,
+            Some(graph.level_assignment_sha256)
+        );
+        assert_eq!(graph.topology_sha256, other.topology_sha256);
+        assert_eq!(graph.entry_routing_sha256, other.entry_routing_sha256);
+        assert!(unarmed.benchmark_build_receipt().is_none());
+    }
+
+    #[test]
+    fn build_receipt_does_not_advance_on_failed_or_duplicate_insertions() {
+        let points = vec![
+            make_point("a", vec![1.0, 2.0]),
+            make_point("b", vec![3.0, 1.0]),
+        ];
+        let mut index = super::H2qgIndex::build_diagnostic(
+            &points,
+            2,
+            crate::DistanceMetric::L2,
+            super::H2qgDiagnosticConfig {
+                m: 4,
+                ef_construction: 32,
+                reciprocal_pruning: super::H2qgReciprocalPruning::Nearest,
+            },
+        )
+        .unwrap();
+        index.benchmark_begin_build_receipt(0, 2);
+        let before = index.benchmark_build_receipt().unwrap();
+        for vector in [vec![1.0], vec![f32::NAN, 1.0]] {
+            assert!(index.insert_point(&make_point("bad", vector), 2).is_err());
+            assert_eq!(
+                serde_json::to_value(index.benchmark_build_receipt()).unwrap(),
+                serde_json::to_value(Some(&before)).unwrap()
+            );
+        }
+        // Exercise a fallible graph traversal, beyond input validation. The
+        // receipt describes construction history, not vector-read readiness.
+        let mut broken = index.clone();
+        broken.payload.hnsw.as_mut().unwrap().vectors.clear();
+        let broken_payload = serde_json::to_value(&broken.payload).unwrap();
+        assert!(matches!(
+            broken.insert_point(&make_point("valid-new", vec![2.0, 3.0]), 2),
+            Err(crate::GaussError::InvalidRequest(message)) if message.contains("ordinal")
+        ));
+        assert_eq!(
+            serde_json::to_value(&broken.payload).unwrap(),
+            broken_payload
+        );
+        assert_eq!(
+            serde_json::to_value(broken.benchmark_build_receipt()).unwrap(),
+            serde_json::to_value(Some(&before)).unwrap()
+        );
+        // Preserve existing graph semantics for direct duplicate calls; only the
+        // receipt loses authority. Normal Db insertion guards duplicates first.
+        index.insert_point(&points[0], 2).unwrap();
+        let after = index.benchmark_build_receipt().unwrap();
+        assert!(!after.available);
+        assert_eq!(after.unavailable_reason, Some("duplicate_graph_append"));
+        assert_eq!(after.recorded_graph_nodes, before.recorded_graph_nodes);
+        assert_eq!(after.off_lock_catchup_insertions, 0);
+        assert!(after.current_order_sha256.is_none());
     }
 
     #[test]

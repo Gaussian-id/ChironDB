@@ -5,8 +5,10 @@ use crate::relational::wal_decode::MetadataCharge;
 #[derive(Debug)]
 pub(crate) struct AdmittedRange<'a> {
     bytes: Cow<'a, [u8]>,
-    // The output allocation dies before its reservation.
-    _memory: MetadataCharge,
+    // The output allocation dies before its reservation. Borrowed ranges own
+    // no allocation and hold no charge: an empty charge still clones the
+    // global pool `Arc`, a contended refcount on every mmap read.
+    _memory: Option<MetadataCharge>,
 }
 
 impl std::ops::Deref for AdmittedRange<'_> {
@@ -26,7 +28,7 @@ impl<'a> AdmittedRange<'a> {
     pub(crate) fn borrowed(bytes: &'a [u8]) -> Self {
         Self {
             bytes: Cow::Borrowed(bytes),
-            _memory: Default::default(),
+            _memory: None,
         }
     }
 
@@ -44,7 +46,7 @@ impl<'a> AdmittedRange<'a> {
 
     pub(crate) fn into_owned(self) -> Result<(Vec<u8>, MetadataCharge)> {
         match self.bytes {
-            Cow::Owned(bytes) => Ok((bytes, self._memory)),
+            Cow::Owned(bytes) => Ok((bytes, self._memory.unwrap_or_default())),
             Cow::Borrowed(bytes) => {
                 let (mut output, memory) = Self::buffer(bytes.len())?;
                 output.extend_from_slice(bytes);
@@ -56,7 +58,7 @@ impl<'a> AdmittedRange<'a> {
     pub(super) fn owned(bytes: Vec<u8>, memory: MetadataCharge) -> Self {
         Self {
             bytes: Cow::Owned(bytes),
-            _memory: memory,
+            _memory: Some(memory),
         }
     }
 

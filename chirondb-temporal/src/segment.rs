@@ -84,16 +84,29 @@ struct Entry {
 /// Range reads use the caller's seekable, immutable source (e.g. a File or Cursor).
 pub struct Segment<R> {
     source: R,
+    index: SegmentIndex,
+}
+
+/// The validated index of one immutable segment. A caller that keeps it can
+/// read the same segment through any fresh cursor without parsing it again.
+/// Every block read still verifies the block checksum and time bounds.
+pub struct SegmentIndex {
     entries: BTreeMap<Vec<u8>, Entry>,
 }
 impl<R: Read + Seek> Segment<R> {
+    /// Keep only the validated index; the caller owns the source lifetime.
+    pub fn into_index(self) -> SegmentIndex {
+        self.index
+    }
+
     /// Upper bound for the merge output and block scratch, excluding indexes
     /// already owned by the inputs. Callers can admit memory before merging.
     pub fn merge_memory_bound(&self, other: &Self) -> u64 {
         let blocks: u64 = self
+            .index
             .entries
             .values()
-            .chain(other.entries.values())
+            .chain(other.index.entries.values())
             .map(|entry| entry.blocks.len() as u64)
             .sum();
         blocks
@@ -107,18 +120,18 @@ impl<R: Read + Seek> Segment<R> {
     pub fn merge(mut self, mut other: Self) -> Result<Vec<u8>> {
         let mut out = HEADER.to_vec();
         let mut index = Vec::new();
-        while !self.entries.is_empty() || !other.entries.is_empty() {
+        while !self.index.entries.is_empty() || !other.index.entries.is_empty() {
             let key = match (
-                self.entries.first_key_value(),
-                other.entries.first_key_value(),
+                self.index.entries.first_key_value(),
+                other.index.entries.first_key_value(),
             ) {
                 (Some((a, _)), Some((b, _))) => a.min(b),
                 (Some((a, _)), None) | (None, Some((a, _))) => a,
                 (None, None) => unreachable!(),
             }
             .clone();
-            let left = self.entries.remove(&key);
-            let right = other.entries.remove(&key);
+            let left = self.index.entries.remove(&key);
+            let right = other.index.entries.remove(&key);
             let tag = left.as_ref().or(right.as_ref()).unwrap().tag;
             if right.as_ref().is_some_and(|entry| entry.tag != tag) {
                 return Err(bad("mixed types in series"));
@@ -266,9 +279,48 @@ impl<R: Read + Seek> Segment<R> {
         if next_pos != pos {
             return Err(bad("unindexed block data"));
         }
-        Ok(Self { source, entries })
+        Ok(Self {
+            source,
+            index: SegmentIndex { entries },
+        })
     }
-    fn read_block(source: &mut R, tag: u8, b: Block) -> Result<Vec<Point>> {
+    /// Sorted history in [start,end). A reversed interval is an input error.
+    pub fn scan(&mut self, series: &Series, start: i64, end: i64) -> Result<Vec<Point>> {
+        self.scan_limit(series, start, end, usize::MAX)
+    }
+    /// At most `limit` earliest matching observations; avoid reading later blocks.
+    pub fn scan_limit(
+        &mut self,
+        series: &Series,
+        start: i64,
+        end: i64,
+        limit: usize,
+    ) -> Result<Vec<Point>> {
+        self.index
+            .scan_limit(&mut self.source, series, start, end, limit)
+    }
+    /// Last observed value by event time, including events at i64::MAX.
+    pub fn latest(&mut self, series: &Series) -> Result<Option<Point>> {
+        self.index.latest(&mut self.source, series)
+    }
+}
+
+/// Reads take a source over the same immutable bytes the index was opened from.
+impl SegmentIndex {
+    /// Approximate heap bytes owned by this index, for memory admission.
+    pub fn heap_bytes(&self) -> u64 {
+        self.entries
+            .iter()
+            .map(|(key, entry)| {
+                key.len()
+                    + entry.blocks.capacity() * std::mem::size_of::<Block>()
+                    + std::mem::size_of::<(Vec<u8>, Entry)>()
+                    + 64
+            })
+            .sum::<usize>() as u64
+            + 256
+    }
+    fn read_block<R: Read + Seek>(source: &mut R, tag: u8, b: Block) -> Result<Vec<Point>> {
         source.seek(SeekFrom::Start(b.pos))?;
         let mut buf = vec![0; b.size as usize];
         source.read_exact(&mut buf)?;
@@ -283,13 +335,10 @@ impl<R: Read + Seek> Segment<R> {
         }
         Ok(ps)
     }
-    /// Sorted history in [start,end). A reversed interval is an input error.
-    pub fn scan(&mut self, series: &Series, start: i64, end: i64) -> Result<Vec<Point>> {
-        self.scan_limit(series, start, end, usize::MAX)
-    }
     /// At most `limit` earliest matching observations; avoid reading later blocks.
-    pub fn scan_limit(
-        &mut self,
+    pub fn scan_limit<R: Read + Seek>(
+        &self,
+        source: &mut R,
         series: &Series,
         start: i64,
         end: i64,
@@ -309,7 +358,7 @@ impl<R: Read + Seek> Segment<R> {
                 if mode == Coverage::Skip {
                     continue;
                 }
-                let mut ps = Self::read_block(&mut self.source, entry.tag, *b)?;
+                let mut ps = Self::read_block(source, entry.tag, *b)?;
                 if mode == Coverage::Partial {
                     ps.retain(|p| p.time >= start && p.time < end);
                 }
@@ -319,12 +368,12 @@ impl<R: Read + Seek> Segment<R> {
         Ok(result)
     }
     /// Last observed value by event time, including events at i64::MAX.
-    pub fn latest(&mut self, series: &Series) -> Result<Option<Point>> {
+    pub fn latest<R: Read + Seek>(&self, source: &mut R, series: &Series) -> Result<Option<Point>> {
         let mut last = None;
         if let Some(entry) = self.entries.get(&series.key()?) {
             // Nonoverlapping ordered blocks: the final block contains the global maximum.
             if let Some(&b) = entry.blocks.last() {
-                for p in Self::read_block(&mut self.source, entry.tag, b)? {
+                for p in Self::read_block(source, entry.tag, b)? {
                     merge_latest(&mut last, p)?;
                 }
             }
@@ -359,7 +408,7 @@ impl<'a, R: Read + Seek> Points<'a, R> {
         let Some(block) = self.blocks.next() else {
             return Ok(None);
         };
-        self.points = Segment::read_block(self.source, self.tag, block)?.into_iter();
+        self.points = SegmentIndex::read_block(self.source, self.tag, block)?.into_iter();
         Ok(self.points.next())
     }
 }

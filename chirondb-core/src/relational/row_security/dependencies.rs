@@ -87,6 +87,20 @@ pub(in crate::relational) fn preflight(
                     &mut deps,
                 )?;
             }
+            // `SET n = n + 1` reads the row: the assignment needs Read on
+            // every column it references, as an ON CONFLICT DO UPDATE does.
+            for assignment in &update.assignments {
+                if super::super::expression_references_columns(&assignment.value) {
+                    expression(
+                        state,
+                        &assignment.value,
+                        &columns,
+                        &ctes,
+                        PropertyAction::Read,
+                        &mut deps,
+                    )?;
+                }
+            }
             if let Some(items) = &update.returning {
                 projection(state, items, &columns, &ctes, &mut deps)?;
             }
@@ -345,6 +359,25 @@ fn expression(
             origins.extend(expression(state, high, columns, ctes, action, deps)?);
             origins
         }
+        Expr::Like {
+            expr,
+            pattern,
+            escape_char,
+            ..
+        }
+        | Expr::ILike {
+            expr,
+            pattern,
+            escape_char,
+            ..
+        } => {
+            let mut origins = expression(state, expr, columns, ctes, action, deps)?;
+            origins.extend(expression(state, pattern, columns, ctes, action, deps)?);
+            if let Some(escape) = escape_char {
+                origins.extend(expression(state, escape, columns, ctes, action, deps)?);
+            }
+            origins
+        }
         Expr::In {
             expr,
             target: InTarget::List(list),
@@ -376,6 +409,51 @@ fn expression(
                     .into_iter()
                     .flat_map(|column| column.origins),
             );
+            origins
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            let mut origins = Origins::new();
+            for part in operand
+                .as_deref()
+                .into_iter()
+                .chain(
+                    conditions
+                        .iter()
+                        .flat_map(|when| [&when.condition, &when.result]),
+                )
+                .chain(else_result.as_deref())
+            {
+                origins.extend(expression(state, part, columns, ctes, action, deps)?);
+            }
+            origins
+        }
+        Expr::Substring {
+            expr,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            let mut origins = expression(state, expr, columns, ctes, action, deps)?;
+            for part in substring_from.iter().chain(substring_for.iter()) {
+                origins.extend(expression(state, part, columns, ctes, action, deps)?);
+            }
+            origins
+        }
+        Expr::Trim {
+            expr,
+            trim_what,
+            trim_characters: None,
+            ..
+        } => {
+            let mut origins = expression(state, expr, columns, ctes, action, deps)?;
+            if let Some(what) = trim_what {
+                origins.extend(expression(state, what, columns, ctes, action, deps)?);
+            }
             origins
         }
         Expr::Function(function) => {

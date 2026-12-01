@@ -216,6 +216,7 @@ pub fn run(config: &RunConfig) -> Result<BeirBenchmarkReport> {
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     })
     .context("create collection")?;
 

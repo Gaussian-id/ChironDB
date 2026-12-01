@@ -24,6 +24,8 @@ mod audit;
 mod authority;
 mod checkpoint;
 mod decisions;
+mod deferred;
+pub(crate) use deferred::MarkerTarget;
 mod idempotency;
 mod projection;
 mod recovery;
@@ -350,6 +352,7 @@ struct JournalState {
 #[derive(Debug)]
 struct JournalInner {
     wal: Wal,
+    markers: deferred::PendingMarkers,
     claim_installation_id: uuid::Uuid,
     inflight_idempotency: HashMap<idempotency::ScopedKey, [u8; 32]>,
     state: JournalState,
@@ -364,6 +367,15 @@ pub struct TransactionJournal {
     dir: PathBuf,
     inner: Mutex<JournalInner>,
     idempotency_changed: Condvar,
+    /// `(sync_epoch, end LSN)` of the journal WAL known to be durable. Held
+    /// across the group fsync so concurrent committers share one.
+    durable_end: Mutex<(u64, u64)>,
+    /// Serializes marker persistence so a barrier waits for an in-flight
+    /// background batch that may hold its target's markers.
+    marker_gate: Mutex<()>,
+    defer_markers: std::sync::atomic::AtomicBool,
+    /// Bumped when a root swap installs another journal WAL.
+    sync_epoch: std::sync::atomic::AtomicU64,
     // Embedded relational handles can outlive Db. Keep exclusive startup from
     // treating their journal readers as orphaned after the last Db drops.
     _root_lease: Option<Arc<crate::data_dir_lock::DataDirLock>>,
@@ -448,6 +460,7 @@ impl TransactionJournal {
             dir,
             inner: Mutex::new(JournalInner {
                 wal,
+                markers: Default::default(),
                 claim_installation_id,
                 state,
                 inflight_idempotency: HashMap::new(),
@@ -455,6 +468,10 @@ impl TransactionJournal {
                 claim_memory: Default::default(),
             }),
             idempotency_changed: Condvar::new(),
+            durable_end: Mutex::new((0, 0)),
+            marker_gate: Mutex::new(()),
+            defer_markers: std::sync::atomic::AtomicBool::new(false),
+            sync_epoch: std::sync::atomic::AtomicU64::new(0),
             _root_lease: root_lease,
             _memory: memory,
         }))
@@ -488,6 +505,106 @@ impl TransactionJournal {
         reserved_id: Option<TransactionId>,
         decision_started: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<CommittedTransaction> {
+        let (transaction, decision_end) = self.commit_decision(
+            target,
+            mutation,
+            audit,
+            idempotency,
+            reserved_id,
+            decision_started,
+        )?;
+        let transaction_id = transaction.prepare.transaction_id;
+        if self.sync_decisions_through(decision_end).is_err() {
+            // The decision bytes may or may not have reached the disk. The
+            // poisoned journal refuses later commits until recovery decides.
+            if let Ok(mut inner) = self.inner.lock() {
+                let state = &mut inner.state;
+                if state.commits.remove(&transaction_id) {
+                    state.committed_count = state.committed_count.saturating_sub(1);
+                    state.pending_storage = state.pending_storage.saturating_sub(1);
+                    state.pending_audit = state.pending_audit.saturating_sub(1);
+                    state.active_publications = state.active_publications.saturating_sub(1);
+                    state.visibility_revision = state.visibility_revision.wrapping_add(1);
+                }
+                state.unknown.insert(transaction_id);
+            }
+            return Err(GaussError::CommitOutcomeUnknown {
+                transaction_id: transaction_id.to_string(),
+            });
+        }
+        let _ = crate::failpoint::check("transaction.after_commit");
+        Ok(transaction)
+    }
+
+    /// Make every decision appended so far durable (background flusher).
+    pub(crate) fn sync_all_decisions(&self) -> Result<()> {
+        let end = self
+            .inner
+            .lock()
+            .map_err(|_| {
+                GaussError::WalUnavailable("transaction journal lock poisoned".to_string())
+            })?
+            .wal
+            .len()?;
+        self.sync_decisions_through(end)
+    }
+
+    /// Group commit: the first waiter fsyncs every decision appended so far,
+    /// outside the append lock, and later waiters covered by that fsync return
+    /// without one. A failed fsync poisons the journal WAL.
+    pub(crate) fn sync_decisions_through(&self, decision_end: u64) -> Result<()> {
+        let mut durable = self.durable_end.lock().map_err(|_| {
+            GaussError::WalUnavailable("transaction journal sync lock poisoned".to_string())
+        })?;
+        if durable.0 == self.sync_epoch.load(std::sync::atomic::Ordering::Acquire)
+            && durable.1 >= decision_end
+        {
+            return Ok(());
+        }
+        let (sync, target, epoch) = {
+            let inner = self.inner.lock().map_err(|_| {
+                GaussError::WalUnavailable("transaction journal lock poisoned".to_string())
+            })?;
+            let epoch = self.sync_epoch.load(std::sync::atomic::Ordering::Acquire);
+            if !inner.wal.is_dirty() {
+                // Another sync path (a synchronous append) already covered it.
+                *durable = (epoch, inner.wal.len()?);
+                return Ok(());
+            }
+            (
+                inner.wal.detach_sync()?,
+                inner.wal.len()?,
+                self.sync_epoch.load(std::sync::atomic::Ordering::Acquire),
+            )
+        };
+        let result = sync.run();
+        let inner = self.inner.lock().map_err(|_| {
+            GaussError::WalUnavailable("transaction journal lock poisoned".to_string())
+        })?;
+        if epoch != self.sync_epoch.load(std::sync::atomic::Ordering::Acquire) {
+            // A root swap replaced the WAL while this fsync ran; the new
+            // journal is durable as installed. Retry against it.
+            drop(inner);
+            *durable = (
+                self.sync_epoch.load(std::sync::atomic::Ordering::Acquire),
+                0,
+            );
+            return Ok(());
+        }
+        inner.wal.finish_detached_sync(&sync, result)?;
+        *durable = (epoch, target);
+        Ok(())
+    }
+
+    fn commit_decision(
+        &self,
+        target: TransactionTarget,
+        mutation: WalEntry,
+        audit: TransactionAudit,
+        idempotency: Option<IdempotencyRecord>,
+        reserved_id: Option<TransactionId>,
+        decision_started: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(CommittedTransaction, u64)> {
         validate_mutation(&mutation)?;
         validate_target_mutation(&target, &mutation)?;
         let mut inner = self.inner.lock().map_err(|_| {
@@ -560,7 +677,7 @@ impl TransactionJournal {
             inner.state.next_sequence = commit_sequence;
             inner
                 .wal
-                .append_prepared_transaction(prepare_lsn, &payload)?;
+                .append_prepared_transaction_no_sync(prepare_lsn, &payload)?;
             crate::failpoint::check("transaction.after_prepare")?;
             let commit = TransactionCommit {
                 version: prepare.version,
@@ -571,30 +688,34 @@ impl TransactionJournal {
             let decision = inner
                 .wal
                 .append_no_sync(&WalEntry::TransactionCommit { commit })
-                .and_then(|_| crate::failpoint::check("transaction.before_commit_fsync"))
-                .and_then(|_| inner.wal.sync());
-            if decision.is_err() {
+                .and_then(|end| {
+                    crate::failpoint::check("transaction.before_commit_fsync").map(|()| end)
+                });
+            let Ok(decision_end) = decision else {
                 inner.state.unknown.insert(transaction_id);
                 return Err(GaussError::CommitOutcomeUnknown {
                     transaction_id: transaction_id.to_string(),
                 });
-            }
+            };
             inner.state.commits.insert(transaction_id);
             inner.state.committed_count += 1;
             inner.state.max_committed_sequence = commit_sequence;
             inner.state.pending_storage += 1;
             inner.state.pending_audit += 1;
             inner.state.unknown.remove(&transaction_id);
-            // COMMIT is already durable and reflected in the in-memory decision
-            // table. An injected ordinary error at this boundary must not turn an
-            // acknowledged commit into a rejected result. The `exit` failpoint
-            // action still terminates the process and exercises restart recovery.
-            let _ = crate::failpoint::check("transaction.after_commit");
-            Ok(CommittedTransaction {
-                prepare,
-                storage_projected: false,
-                audit_projected: false,
-            })
+            // COMMIT is appended and reflected in the in-memory decision table;
+            // `commit_inner` makes it durable with a group fsync before
+            // acknowledging. An injected ordinary error at `after_commit` must
+            // not turn that acknowledged commit into a rejected result; the
+            // `exit` action still terminates the process to exercise recovery.
+            Ok((
+                CommittedTransaction {
+                    prepare,
+                    storage_projected: false,
+                    audit_projected: false,
+                },
+                decision_end,
+            ))
         })();
         if result.is_err() {
             inner.state.active_publications = inner.state.active_publications.saturating_sub(1);
@@ -611,6 +732,20 @@ impl TransactionJournal {
         let mut inner = self.inner.lock().map_err(|_| {
             GaussError::WalUnavailable("transaction journal lock poisoned".to_string())
         })?;
+        self.mark_projected_locked(&mut inner, transaction_id, kind, None)
+    }
+
+    /// Mark `transaction_id` projected (in memory, at once) and write its
+    /// marker durably later. With `deferred`, the marker is queued until the
+    /// projection's own file is fsynced (`persist_deferred_markers`); a crash
+    /// before then makes recovery look for the projection and keep it.
+    fn mark_projected_locked(
+        &self,
+        inner: &mut JournalInner,
+        transaction_id: TransactionId,
+        kind: ProjectionKind,
+        deferred: Option<deferred::MarkerTarget>,
+    ) -> Result<()> {
         let status = inner.state.checked_status(transaction_id)?;
         if match kind {
             ProjectionKind::Storage => status.storage_projected,
@@ -633,32 +768,25 @@ impl TransactionJournal {
                 message: "journal projection counter underflow".into(),
             });
         }
-        let version = journal_version(&inner.state);
-        inner.wal.append(&WalEntry::TransactionProjection {
-            projection: TransactionProjection {
-                version,
-                transaction_id,
-                kind,
-            },
-        })?;
+        match deferred {
+            Some(target) => inner.markers.push(transaction_id, kind, target),
+            None => {
+                let version = journal_version(&inner.state);
+                inner.wal.append(&WalEntry::TransactionProjection {
+                    projection: TransactionProjection {
+                        version,
+                        transaction_id,
+                        kind,
+                    },
+                })?;
+            }
+        }
         inner.state.projections.insert((transaction_id, kind));
         match kind {
             ProjectionKind::Storage => inner.state.pending_storage -= 1,
             ProjectionKind::Audit => inner.state.pending_audit -= 1,
         }
-        if inner
-            .state
-            .projections
-            .contains(&(transaction_id, ProjectionKind::Storage))
-            && inner
-                .state
-                .projections
-                .contains(&(transaction_id, ProjectionKind::Audit))
-            && let Some(prepare) = inner.state.prepares.get_mut(&transaction_id)
-        {
-            prepare.hot = None;
-            inner.state.completed.push(transaction_id);
-        }
+        complete_if_durable(inner, transaction_id);
         if kind == ProjectionKind::Storage {
             inner.state.active_publications = inner.state.active_publications.saturating_sub(1);
             inner.state.visibility_revision = inner.state.visibility_revision.wrapping_add(1);
@@ -918,8 +1046,11 @@ impl TransactionJournal {
         // Runtime readers must not accept an old optimistic frontier after a
         // control/content restore, including rollback of a failed activation.
         state.visibility_revision = inner.state.visibility_revision.wrapping_add(1);
+        self.sync_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         *inner = JournalInner {
             wal,
+            markers: Default::default(),
             claim_installation_id,
             state,
             inflight_idempotency: HashMap::new(),
@@ -1008,6 +1139,24 @@ impl TransactionJournal {
             .expect("transaction journal lock")
             .wal
             .inject_sync_failure();
+    }
+}
+
+/// A decision leaves the hot set only once both projection markers are
+/// durable; the decision index must never claim a projection that a crash
+/// could still lose.
+fn complete_if_durable(inner: &mut JournalInner, transaction_id: TransactionId) {
+    let durable = |kind| {
+        inner.state.projections.contains(&(transaction_id, kind))
+            && !inner.markers.contains(transaction_id, kind)
+    };
+    if durable(ProjectionKind::Storage)
+        && durable(ProjectionKind::Audit)
+        && !inner.state.completed.contains(&transaction_id)
+        && let Some(prepare) = inner.state.prepares.get_mut(&transaction_id)
+    {
+        prepare.hot = None;
+        inner.state.completed.push(transaction_id);
     }
 }
 

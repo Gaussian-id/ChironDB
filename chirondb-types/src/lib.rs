@@ -13,7 +13,7 @@ pub use chironql::{
     QueryTrace, StageOutcome, TraceStage,
 };
 pub use distance::DistanceMetric;
-pub use error::{GaussError, Result};
+pub use error::{ErrorDetail, GaussError, Result, SqlError, SqlErrorKind};
 pub use filter::Filter;
 pub use graph::{
     ColdTraversalBudget, ConfigureEdgeTypeRequest, ConfigureEdgeTypeResult, EdgeId, EdgeMutation,

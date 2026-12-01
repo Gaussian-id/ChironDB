@@ -8,8 +8,8 @@ use chirondb::{
         chiron_pb::chiron_db_client::ChironDbClient,
         pb::{
             CollectionConfig as GrpcCollectionConfig, CompactRequest, CountRequest,
-            CreateCollectionRequest, DeleteCollectionRequest, DeleteRequest, HealthRequest,
-            HealthResponse, HybridSearchRequest as GrpcHybridSearchRequest,
+            CreateCollectionRequest, DeleteByFilterRequest, DeleteCollectionRequest, DeleteRequest,
+            HealthRequest, HealthResponse, HybridSearchRequest as GrpcHybridSearchRequest,
             MultiSearchRequest as GrpcMultiSearchRequest, Point as GrpcPoint,
             PruneWalArchiveRequest, RecommendRequest, RestoreRequest, ScrollRequest, SearchQuery,
             SearchRequest, SetPayloadRequest, ShardMoveRequest, SnapshotRequest,
@@ -51,6 +51,7 @@ fn gaussdb_alpha_data_directory_reopens_under_chirondb_beta() {
                 max_sparse_weight: None,
                 index_kind: None,
                 streamer_max_bytes: 0,
+                text_analyzer: Default::default(),
             })
             .unwrap();
         alpha
@@ -167,6 +168,7 @@ async fn live_server_supports_collection_ingest_search_and_snapshot() {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .send()
         .await
@@ -451,6 +453,7 @@ async fn http_payload_schema_validates_upserts() {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .send()
         .await
@@ -522,6 +525,7 @@ async fn http_payload_schema_update_validates_existing_points() {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .send()
         .await
@@ -623,6 +627,7 @@ async fn grpc_server_supports_collection_ingest_and_search() {
                 max_sparse_nnz: None,
                 max_sparse_weight: None,
                 streamer_max_bytes: 1024,
+                text_analyzer: Default::default(),
             }),
         })
         .await
@@ -786,6 +791,7 @@ async fn gausswire_supports_collection_ingest_and_search() {
                 max_sparse_nnz: None,
                 max_sparse_weight: None,
                 streamer_max_bytes: 0,
+                text_analyzer: Default::default(),
             }),
         }),
     )
@@ -886,6 +892,7 @@ async fn gausswire_supports_ordered_pipelined_frames() {
                             max_sparse_nnz: None,
                             max_sparse_weight: None,
                             streamer_max_bytes: 0,
+                            text_analyzer: Default::default(),
                         }),
                     },
                 )),
@@ -1009,6 +1016,7 @@ async fn gausswire_correlates_multiplexed_read_responses() {
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     })
     .unwrap();
     db.upsert(
@@ -1199,6 +1207,7 @@ async fn gausswire_supports_admin_and_query_operation_set() {
                 max_sparse_nnz: None,
                 max_sparse_weight: None,
                 streamer_max_bytes: 0,
+                text_analyzer: Default::default(),
             }),
         }),
     )
@@ -1557,6 +1566,7 @@ async fn grpc_payload_schema_validates_upserts() {
                 max_sparse_nnz: None,
                 max_sparse_weight: None,
                 streamer_max_bytes: 0,
+                text_analyzer: Default::default(),
             }),
         })
         .await
@@ -1627,6 +1637,7 @@ async fn grpc_collection_crud_validates_payload_schema_and_delete() {
                 max_sparse_nnz: None,
                 max_sparse_weight: None,
                 streamer_max_bytes: 0,
+                text_analyzer: Default::default(),
             }),
         })
         .await
@@ -1740,6 +1751,7 @@ async fn http_auth_protects_data_and_metrics_routes() {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .send()
         .await
@@ -1767,6 +1779,7 @@ async fn http_auth_protects_data_and_metrics_routes() {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .send()
         .await
@@ -2152,6 +2165,7 @@ async fn v1_versioned_routes_work() {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .send()
         .await
@@ -2197,6 +2211,172 @@ async fn v1_versioned_routes_work() {
     server.abort();
 }
 
+/// Three points: two with `kb = "a"`, one with `kb = "b"`.
+fn seed_delete_filter_collection(db: &Db) {
+    let points = [("p0", "a"), ("p1", "a"), ("p2", "b")]
+        .map(|(id, kb)| {
+            serde_json::from_value::<Point>(
+                json!({"id": id, "vector": [1.0, 0.0], "payload": {"kb": kb}}),
+            )
+            .unwrap()
+        })
+        .to_vec();
+    db.upsert("c", points).unwrap();
+}
+
+fn live_points(db: &Db) -> usize {
+    db.get_points("c", &["p0".into(), "p1".into(), "p2".into()])
+        .unwrap()
+        .len()
+}
+
+#[tokio::test]
+async fn delete_by_filter_requires_match_all_opt_in_on_every_protocol() {
+    let data = TempDir::new().unwrap();
+    let db = Db::open(data.path()).unwrap();
+    db.create_collection(serde_json::from_value(json!({"name": "c", "vector_dim": 2})).unwrap())
+        .unwrap();
+
+    // HTTP, both route prefixes.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = db.clone();
+    let http = tokio::spawn(async move { api::serve_listener(served, listener).await.unwrap() });
+    let client = reqwest::Client::new();
+    for prefix in ["", "/v1"] {
+        seed_delete_filter_collection(&db);
+        let url = format!("http://{addr}{prefix}/collections/c/points/delete/filter");
+        for body in [
+            json!({"filter": {}}),
+            json!({"filter": null}),
+            json!({}),
+            json!({"filter": {}, "match_all": false}),
+            json!({"filter": {"kb": "a"}, "match_all": true}),
+        ] {
+            let response = client.post(&url).json(&body).send().await.unwrap();
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "{body}"
+            );
+            let error = response.text().await.unwrap();
+            assert!(error.contains("match_all"), "{body}: {error}");
+        }
+        assert_eq!(live_points(&db), 3);
+        let deleted: Value = client
+            .post(&url)
+            .json(&json!({"filter": {"kb": "a"}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(deleted["deleted"], 2);
+        let deleted: Value = client
+            .post(&url)
+            .json(&json!({"match_all": true}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(deleted["deleted"], 1);
+        assert_eq!(live_points(&db), 0);
+    }
+    http.abort();
+
+    // gRPC.
+    let std_listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = std_listener.local_addr().unwrap();
+    drop(std_listener);
+    let served = db.clone();
+    let grpc_server = tokio::spawn(async move { grpc::serve(served, addr).await.unwrap() });
+    let mut grpc_client = common::connect_grpc(addr).await;
+    seed_delete_filter_collection(&db);
+    let request = |filter_json: &str, match_all: bool| DeleteByFilterRequest {
+        collection: "c".to_string(),
+        filter_json: filter_json.to_string(),
+        match_all,
+    };
+    for (filter_json, match_all) in [
+        ("{}", false),
+        ("", false),
+        ("null", false),
+        (r#"{"kb":"a"}"#, true),
+    ] {
+        let status = grpc_client
+            .delete_by_filter(request(filter_json, match_all))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument, "{filter_json}");
+        assert!(
+            status.message().contains("match_all"),
+            "{}",
+            status.message()
+        );
+    }
+    assert_eq!(live_points(&db), 3);
+    let deleted = grpc_client
+        .delete_by_filter(request(r#"{"kb":"a"}"#, false))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(deleted.deleted, 2);
+    let deleted = grpc_client
+        .delete_by_filter(request("", true))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(deleted.deleted, 1);
+    assert_eq!(live_points(&db), 0);
+    grpc_server.abort();
+
+    // ChironWire.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let served = db.clone();
+    let wire_server =
+        tokio::spawn(async move { wire::serve_listener(served, listener).await.unwrap() });
+    seed_delete_filter_collection(&db);
+    for (id, (filter_json, match_all)) in [("{}", false), ("", false), (r#"{"kb":"a"}"#, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let response = common::send_wire_with_key(
+            &endpoint,
+            id as u64 + 1,
+            "",
+            wire_request::Operation::DeleteByFilter(request(filter_json, match_all)),
+        )
+        .await;
+        assert_eq!(response.error_code, "INVALID_ARGUMENT", "{filter_json}");
+        assert!(response.error_message.contains("match_all"), "{response:?}");
+    }
+    assert_eq!(live_points(&db), 3);
+    let deleted = |response: chirondb::grpc::pb::WireResponse| match response.payload {
+        Some(wire_response::Payload::DeleteByFilter(response)) => response.deleted,
+        other => panic!("expected a delete-by-filter response, got {other:?}"),
+    };
+    let response = common::send_wire(
+        &endpoint,
+        10,
+        wire_request::Operation::DeleteByFilter(request(r#"{"kb":"a"}"#, false)),
+    )
+    .await;
+    assert_eq!(deleted(response), 2);
+    let response = common::send_wire(
+        &endpoint,
+        11,
+        wire_request::Operation::DeleteByFilter(request("", true)),
+    )
+    .await;
+    assert_eq!(deleted(response), 1);
+    assert_eq!(live_points(&db), 0);
+    wire_server.abort();
+}
+
 #[tokio::test]
 async fn crud_get_set_delete_by_filter() {
     let data = TempDir::new().unwrap();
@@ -2230,6 +2410,7 @@ async fn crud_get_set_delete_by_filter() {
             max_sparse_weight: None,
             index_kind: None,
             streamer_max_bytes: 0,
+            text_analyzer: Default::default(),
         })
         .send()
         .await

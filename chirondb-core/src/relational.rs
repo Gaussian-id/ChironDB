@@ -23,7 +23,14 @@ mod intents;
 mod key_encoding;
 mod maintenance;
 mod memory;
+pub(crate) use memory::publish_pool_gauges;
+#[cfg(all(test, feature = "fault-injection"))]
+mod checkpoint_overlay_tests;
+#[cfg(test)]
+mod error_detail_tests;
 mod ml_source;
+#[cfg(test)]
+mod mutation_tests;
 pub use ml_source::{MlPublicationFence, MlSourceMetadata, MlSourceRevision, MlSourceSnapshot};
 mod mutation_decode;
 mod output;
@@ -36,8 +43,10 @@ mod replay;
 mod row_chain;
 mod row_security;
 pub use row_security::SqlPublication;
+mod aggregate_stream;
 mod rows;
 mod runs;
+mod scalar;
 mod schema;
 mod segment;
 mod sessions;
@@ -84,6 +93,7 @@ use crate::{
     UniqueConstraint,
     audit::AuditContext,
     encryption::{FileType, PersistentFile},
+    error::{SqlError, SqlErrorKind, messages},
     security::{Action as SecurityAction, AuthenticatedIdentity, PublicationPermit, SecurityError},
     transaction_journal::{
         CommittedTransaction, ProjectionKind, TransactionAudit, TransactionId, TransactionJournal,
@@ -103,9 +113,9 @@ use parsing::{parse_interactive_control, parse_relational_statement};
 use row_chain::{ChainRead, VersionChain};
 use rows::RowStore;
 use schema::Schema;
-use segment::{
-    SegmentKind, SegmentMetadata, SegmentRecord, remove_segment_if_exists, write_segment,
-};
+#[cfg(test)]
+use segment::write_segment;
+use segment::{SegmentKind, SegmentMetadata, SegmentRecord, remove_segment_if_exists};
 use sessions::InteractiveSessions;
 use values::RowValues;
 
@@ -198,7 +208,7 @@ impl Drop for SqlAdmissionPermit<'_> {
 }
 
 fn sql_overloaded() -> GaussError {
-    GaussError::ResourceExhausted("SQL memory budget is exhausted; retry later".into())
+    GaussError::ResourceExhausted(messages::SQL_MEMORY_BUDGET_EXHAUSTED.into())
 }
 
 struct BoundedCounter {
@@ -286,11 +296,11 @@ pub(crate) fn check_sql_cancelled() -> Result<()> {
             .any(|deadline| Instant::now() >= *deadline)
     }) {
         return Err(GaussError::ResourceExhausted(
-            "maintenance deadline exceeded".into(),
+            messages::DEADLINE_EXCEEDED.into(),
         ));
     }
     if cancelled {
-        Err(invalid("query canceled"))
+        Err(invalid(messages::QUERY_CANCELED))
     } else {
         Ok(())
     }
@@ -651,8 +661,20 @@ struct QueryRelation {
 #[derive(Clone, Debug)]
 enum QueryProjectionSource {
     Column(usize),
-    RecordRef { namespace: String, id_column: usize },
+    RecordRef {
+        namespace: String,
+        id_column: usize,
+    },
     Scalar(RelationalValue),
+    /// A computed select-list expression, evaluated per source row.
+    Expression(Box<ProjectedExpression>),
+}
+
+#[derive(Clone, Debug)]
+struct ProjectedExpression {
+    expression: Expr,
+    columns: Vec<QueryColumn>,
+    parameters: Vec<RelationalValue>,
 }
 
 #[derive(Clone, Debug)]
@@ -675,9 +697,26 @@ struct QueryOrderSpec {
     nulls_first: Option<bool>,
 }
 
-struct IndexedSelectionProbe {
+/// An index lookup that decides one top-level WHERE conjunct, `column =
+/// value` or `column IN (values)`, on the primary key or a single-column
+/// index. Its operands are evaluated once per statement, not once per row.
+struct IndexedSelectionProbe<'e> {
     columns: Vec<String>,
-    key: Option<Vec<u8>>,
+    /// Definition position of the probed column.
+    column: usize,
+    /// Distinct encoded keys in ascending order, each with the value it
+    /// encodes. NULL operands never match and are left out.
+    keys: Vec<(Vec<u8>, RelationalValue)>,
+    /// The other conjuncts; a probed row must satisfy every one of them.
+    residual: Vec<&'e Expr>,
+}
+
+/// The conjunct a probe decides, chosen without evaluating any operand so
+/// that EXPLAIN reports the plan execution uses.
+struct ProbeTerm<'e> {
+    conjunct: usize,
+    column: String,
+    operands: Vec<&'e Expr>,
 }
 
 struct RankedQueryRow<'a> {
@@ -722,6 +761,7 @@ enum AggregateSource {
     Avg(usize),
     Min(usize),
     Max(usize),
+    Expression(Box<AggregateExpression>),
 }
 
 #[derive(Clone, Debug)]
@@ -809,6 +849,12 @@ pub struct RelationalEngine {
     self_weak: Weak<Self>,
     checkpoint_worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     checkpoint_cancel: Arc<AtomicBool>,
+    /// A checkpoint started because a request ran out of SQL memory is in
+    /// flight. Writers wait for it rather than compete with it for memory.
+    pressure_checkpoint: AtomicBool,
+    /// The last background checkpoint ran out of SQL memory and left its
+    /// overlay in place. See `has_checkpoint_headroom`.
+    checkpoint_memory_failed: AtomicBool,
     ml_source_format_ready: AtomicBool,
     checkpoint_lease: std::sync::Mutex<Option<Arc<dyn Send + Sync + std::fmt::Debug>>>,
     interactive: InteractiveSessions,
@@ -1265,6 +1311,8 @@ impl RelationalEngine {
             self_weak: weak.clone(),
             checkpoint_worker: std::sync::Mutex::new(None),
             checkpoint_cancel: Arc::new(AtomicBool::new(false)),
+            pressure_checkpoint: AtomicBool::new(false),
+            checkpoint_memory_failed: AtomicBool::new(false),
             ml_source_format_ready: AtomicBool::new(ml_source_format_ready),
             checkpoint_lease: std::sync::Mutex::new(None),
             interactive: InteractiveSessions::default(),
@@ -1370,7 +1418,28 @@ impl RelationalEngine {
         ml_source_fence: Option<&MlSourceMetadata>,
         ml_schedule_fence: Option<&MlPublicationFence>,
     ) -> Result<RelationalExecution> {
-        let _admission = SQL_ADMISSION.acquire()?;
+        // The failed request's own reservations are released by now.
+        self.execute_scoped_unrelieved(
+            request,
+            audit_context,
+            protected_tenant,
+            reference_scope,
+            ml_source_fence,
+            ml_schedule_fence,
+        )
+        .map_err(|error| self.relieve_memory_pressure(error))
+    }
+
+    fn execute_scoped_unrelieved(
+        &self,
+        request: SqlExecutionRequest,
+        audit_context: &AuditContext,
+        protected_tenant: Option<&str>,
+        reference_scope: Option<(&crate::Db, &AuthenticatedIdentity)>,
+        ml_source_fence: Option<&MlSourceMetadata>,
+        ml_schedule_fence: Option<&MlPublicationFence>,
+    ) -> Result<RelationalExecution> {
+        let admission = SQL_ADMISSION.acquire()?;
         check_sql_cancelled()?;
         let read_only = Self::request_is_read_only(&request)?;
         let idempotency = if let Some(key) = request.idempotency_key.as_deref() {
@@ -1393,9 +1462,11 @@ impl RelationalEngine {
             None
         };
         self.collect_mvcc_garbage()?;
-        if !read_only {
-            self.wait_for_checkpoint_headroom()?;
-        }
+        let _admission = if read_only {
+            admission
+        } else {
+            self.readmit_with_checkpoint_headroom(admission)?
+        };
         let statement_count = request.statements.len();
         let retry_id = request.retry_id.clone();
         let base = self.state.read().clone();
@@ -1814,15 +1885,38 @@ impl RelationalEngine {
             .lock()
             .map_err(|_| GaussError::WalUnavailable("relational WAL lock poisoned".into()))
             .and_then(|mut wal| {
-                let watermark = wal.append(&WalEntry::TransactionApply {
+                let entry = WalEntry::TransactionApply {
                     transaction_id,
                     entry: Box::new(WalEntry::RelationalBatch {
                         batch: batch.clone(),
                     }),
-                })?;
-                self.journal
-                    .mark_projected(transaction_id, ProjectionKind::Storage)?;
-                Ok(watermark)
+                };
+                // As for collections: the durable COMMIT decision is the
+                // acknowledgement point; the projection marker waits for this
+                // WAL's fsync (`transaction_journal::deferred`).
+                if self.journal.defers_markers() {
+                    let watermark = wal.append_no_sync(&entry)?;
+                    let journal = Arc::downgrade(&self.journal);
+                    wal.ensure_reclaim_barrier(|| {
+                        crate::wal::ReclaimBarrier::new(move || match journal.upgrade() {
+                            Some(journal) => journal.persist_target_markers(
+                                &crate::transaction_journal::MarkerTarget::Relational,
+                            ),
+                            None => Ok(()),
+                        })
+                    });
+                    self.journal.mark_storage_projected_deferred(
+                        transaction_id,
+                        crate::transaction_journal::MarkerTarget::Relational,
+                        &wal,
+                    )?;
+                    Ok(watermark)
+                } else {
+                    let watermark = wal.append(&entry)?;
+                    self.journal
+                        .mark_projected(transaction_id, ProjectionKind::Storage)?;
+                    Ok(watermark)
+                }
             });
         *guard = candidate;
         let checkpoint = projection.as_ref().ok().and_then(|wal_watermark| {
@@ -1927,7 +2021,8 @@ impl RelationalEngine {
             &mut candidate,
             &persisted,
             backings,
-            permit
+            permit,
+            None
         ));
         *state = candidate;
         crate::failpoint::check("relational_migration.after_manifest")?;
@@ -2053,6 +2148,12 @@ impl RelationalEngine {
                         engine.drain_background_checkpoint(checkpoint, flush_threshold)
                     });
                     metrics::gauge!("chirondb_relational_checkpoint_in_flight").set(0.0);
+                    engine.checkpoint_memory_failed.store(
+                        result.as_ref().is_err_and(|error| {
+                            error.detail().code == "sql.resource_exhausted.memory_pressure"
+                        }),
+                        AtomicOrdering::Release,
+                    );
                     if let Err(error) = result
                         && !cancel.load(AtomicOrdering::Acquire)
                     {
@@ -2094,7 +2195,13 @@ impl RelationalEngine {
         }) {
             let backings = prepare_checkpoint_backings(current, &segment_dir)?;
             let permit = self.state.read().tables.prepare_install()?;
-            if !install_checkpoint_backings(&mut self.state.write(), current, backings, permit) {
+            if !install_checkpoint_backings(
+                &mut self.state.write(),
+                current,
+                backings,
+                permit,
+                None,
+            ) {
                 return Ok(());
             }
             self.wal
@@ -2117,7 +2224,13 @@ impl RelationalEngine {
         let permit = self.state.read().tables.prepare_install()?;
         write_relational_checkpoint(&self.checkpoint_path, &persisted)?;
         crate::failpoint::check("relational_checkpoint.after_manifest")?;
-        if !install_checkpoint_backings(&mut self.state.write(), &persisted, backings, permit) {
+        if !install_checkpoint_backings(
+            &mut self.state.write(),
+            &persisted,
+            backings,
+            permit,
+            Some(&checkpoint.tables),
+        ) {
             return Ok(());
         }
         self.wal
@@ -3323,7 +3436,11 @@ fn prepare_execution(
     let reference_writes =
         record_references::changed(&snapshot_state, &working, &mutations, next_sequence)?;
     let intents = collect_transaction_intents(&snapshot_state, &working, snapshot, &mutations)?;
-    enforce_serialized_limit(&mutations, MAX_WRITE_SET_BYTES, "SQL write set")?;
+    enforce_serialized_limit(
+        &mutations,
+        MAX_WRITE_SET_BYTES,
+        messages::SQL_WRITE_SET_LABEL,
+    )?;
     enforce_serialized_limit(&results, MAX_RESULT_BYTES, "SQL result")?;
     let publication =
         SqlPublication::capture(authorized_identity, &snapshot_state, authorization.as_ref())?;
@@ -3571,10 +3688,14 @@ fn validate_rebase(
     current: &RelationalState,
 ) -> Result<()> {
     let conflict = || {
-        invalid(format!(
-            "serialization conflict: relational snapshot {} is stale at {}; retry the transaction",
-            prepared.snapshot, current.sequence
-        ))
+        sql_violation(
+            SqlErrorKind::SerializationFailure,
+            None,
+            format!(
+                "serialization conflict: relational snapshot {} is stale at {}; retry the transaction",
+                prepared.snapshot, current.sequence
+            ),
+        )
     };
     if !prepared.rebasable || prepared.catalog.len() != current.tables.len() {
         return Err(conflict());
@@ -5214,7 +5335,7 @@ fn execute_insert(
                                 &table.definition.columns[index].data_type,
                                 &table.definition,
                                 &old_values,
-                                &row,
+                                Some(&row),
                                 parameters,
                             )?;
                         }
@@ -5290,7 +5411,13 @@ fn execute_insert(
     }
     apply_referential_actions(state, sequence, parent_changes, mutations)?;
     if let Some(returning) = returning {
-        project_returning_rows(&definition, &affected, &returning, identity.as_deref())
+        project_returning_rows(
+            &definition,
+            &affected,
+            &returning,
+            identity.as_deref(),
+            parameters,
+        )
     } else {
         Ok(SqlResult::Mutation { affected_rows })
     }
@@ -5540,7 +5667,7 @@ fn upsert_expression_value(
     expected: &RelationalType,
     definition: &TableDefinition,
     existing: &[RelationalValue],
-    excluded: &[RelationalValue],
+    excluded: Option<&[RelationalValue]>,
     parameters: &[RelationalValue],
 ) -> Result<RelationalValue> {
     let value = match expression {
@@ -5548,12 +5675,33 @@ fn upsert_expression_value(
             let (source, index) = upsert_column_reference(expression, definition)?;
             match source {
                 UpsertRowSource::Existing => existing[index].clone(),
-                UpsertRowSource::Excluded => excluded[index].clone(),
+                UpsertRowSource::Excluded => excluded.ok_or_else(|| {
+                    invalid("EXCLUDED is only available in ON CONFLICT DO UPDATE")
+                })?[index]
+                    .clone(),
             }
         }
         Expr::Nested(expression) => upsert_expression_value(
             expression, expected, definition, existing, excluded, parameters,
         )?,
+        // Functions, CASE, SUBSTRING and TRIM; arithmetic keeps the arm below.
+        expression
+            if scalar::is_computed(expression) && !matches!(expression, Expr::BinaryOp { .. }) =>
+        {
+            scalar::assign(
+                scalar::value(
+                    expression,
+                    Some(expected),
+                    &scalar::TableScalarRow {
+                        definition,
+                        row: existing,
+                        excluded,
+                    },
+                    parameters,
+                )?,
+                expected,
+            )?
+        }
         Expr::BinaryOp { left, op, right }
             if matches!(
                 op,
@@ -5772,10 +5920,20 @@ fn upsert_predicate_result(
                     unsupported("ON CONFLICT WHERE comparison requires a column reference")
                 })?;
             let left = upsert_expression_value(
-                left, expected, definition, existing, excluded, parameters,
+                left,
+                expected,
+                definition,
+                existing,
+                Some(excluded),
+                parameters,
             )?;
             let right = upsert_expression_value(
-                right, expected, definition, existing, excluded, parameters,
+                right,
+                expected,
+                definition,
+                existing,
+                Some(excluded),
+                parameters,
             )?;
             if matches!(left, RelationalValue::Null) || matches!(right, RelationalValue::Null) {
                 Ok(None)
@@ -5788,7 +5946,12 @@ fn upsert_predicate_result(
                 .ok_or_else(|| unsupported("IS NULL requires a column reference"))?;
             Ok(Some(matches!(
                 upsert_expression_value(
-                    expression, expected, definition, existing, excluded, parameters,
+                    expression,
+                    expected,
+                    definition,
+                    existing,
+                    Some(excluded),
+                    parameters,
                 )?,
                 RelationalValue::Null
             )))
@@ -5798,7 +5961,12 @@ fn upsert_predicate_result(
                 .ok_or_else(|| unsupported("IS NOT NULL requires a column reference"))?;
             Ok(Some(!matches!(
                 upsert_expression_value(
-                    expression, expected, definition, existing, excluded, parameters,
+                    expression,
+                    expected,
+                    definition,
+                    existing,
+                    Some(excluded),
+                    parameters,
                 )?,
                 RelationalValue::Null
             )))
@@ -5809,7 +5977,7 @@ fn upsert_predicate_result(
                 &RelationalType::Boolean,
                 definition,
                 existing,
-                excluded,
+                Some(excluded),
                 parameters,
             )?;
             match value {
@@ -5832,6 +6000,7 @@ fn project_returning_rows(
     rows: &[StoredRow],
     returning: &[SelectItem],
     identity: Option<&AuthenticatedIdentity>,
+    parameters: &[RelationalValue],
 ) -> Result<SqlResult> {
     let columns = definition
         .columns
@@ -5842,7 +6011,7 @@ fn project_returning_rows(
             data_type: column.data_type.clone(),
         })
         .collect::<Vec<_>>();
-    let projection = query_projection(&columns, returning)?;
+    let projection = query_projection(&columns, returning, parameters)?;
     row_security::returning(definition, rows, &projection, identity)?;
     Ok(SqlResult::Rows {
         columns: projection.iter().map(|item| item.name.clone()).collect(),
@@ -5852,23 +6021,8 @@ fn project_returning_rows(
             .collect(),
         rows: rows
             .iter()
-            .map(|row| {
-                projection
-                    .iter()
-                    .map(|item| match &item.source {
-                        QueryProjectionSource::Column(index) => row.values[*index].clone(),
-                        QueryProjectionSource::RecordRef {
-                            namespace,
-                            id_column,
-                        } => RelationalValue::RecordRef(chirondb_types::RecordRef {
-                            namespace: namespace.clone(),
-                            id: relational_id(&row.values[*id_column]),
-                        }),
-                        QueryProjectionSource::Scalar(value) => value.clone(),
-                    })
-                    .collect()
-            })
-            .collect(),
+            .map(|row| project_query_row(&row.values, &projection))
+            .collect::<Result<_>>()?,
     })
 }
 
@@ -5887,6 +6041,11 @@ fn execute_update(
     if !update.table.joins.is_empty() || update.from.is_some() {
         return Err(unsupported(
             "UPDATE joins and FROM are outside the current profile",
+        ));
+    }
+    if update.limit.is_some() {
+        return Err(unsupported(
+            "LIMIT on UPDATE is outside the current profile",
         ));
     }
     let returning = update.returning.clone();
@@ -5909,41 +6068,69 @@ fn execute_update(
                 }
             }?;
             let index = column_index(&definition, &name)?;
-            let value = expression_value(
-                &assignment.value,
-                &definition.columns[index].data_type,
-                parameters,
-                &mut assignment_cursor,
-            )?;
+            // An assignment that reads the row (`n = n + 1`) is evaluated per
+            // candidate; every other assignment is still checked once, before
+            // any row is touched.
+            let value = if let Expr::Subquery(query) = &assignment.value {
+                // An uncorrelated scalar subquery is evaluated once, at the
+                // statement snapshot, like PostgreSQL's InitPlan.
+                UpdateAssignment::Static(scalar_subquery_value(
+                    state,
+                    sequence,
+                    query,
+                    &definition.columns[index].data_type,
+                    parameters,
+                )?)
+            } else if expression_references_columns(&assignment.value)
+                || scalar::is_computed(&assignment.value)
+            {
+                UpdateAssignment::Row(&assignment.value)
+            } else {
+                UpdateAssignment::Static(expression_value(
+                    &assignment.value,
+                    &definition.columns[index].data_type,
+                    parameters,
+                    &mut assignment_cursor,
+                )?)
+            };
             Ok((index, value))
         })
         .collect::<Result<Vec<_>>>()?;
-    let predicate_parameter_start = assignment_cursor;
+    let subqueries = DmlSubqueries::collect(
+        state,
+        sequence,
+        &definition,
+        update.selection.as_ref(),
+        parameters,
+    )?;
     let candidates = mutation_candidates(
         state,
         &update.table.relation,
         update.selection.as_ref(),
         parameters,
-        assignment_cursor,
         sequence,
+        &definition,
+        &subqueries,
     )?;
+    let referenced = referenced_by_foreign_key(state, &table_name);
     let mut changed = Vec::new();
     let mut parent_changes = Vec::new();
-    for (row_id, old_values) in candidates {
+    for row_id in candidates {
         check_sql_cancelled()?;
-        let mut cursor = predicate_parameter_start;
-        if !predicate_matches(
-            update.selection.as_ref(),
-            &definition,
-            &old_values,
-            parameters,
-            &mut cursor,
-        )? {
-            continue;
-        }
+        let old_values = mutation_candidate_values(state, &table_name, row_id, sequence)?;
         let mut values = old_values.to_vec();
         for (index, value) in &assignment_values {
-            values[*index] = value.clone();
+            values[*index] = match value {
+                UpdateAssignment::Static(value) => value.clone(),
+                UpdateAssignment::Row(expression) => upsert_expression_value(
+                    expression,
+                    &definition.columns[*index].data_type,
+                    &definition,
+                    &old_values,
+                    None,
+                    parameters,
+                )?,
+            };
         }
         row_security::write(
             state.tables.get(&table_name).expect("mutation table"),
@@ -5967,11 +6154,14 @@ fn execute_update(
             row_id,
             values: values.clone(),
         });
-        parent_changes.push(ParentChange {
-            table: table_name.clone(),
-            old_values: old_values.to_vec(),
-            new_values: Some(values),
-        });
+        // Old images are retained only for the referential actions that read them.
+        if referenced {
+            parent_changes.push(ParentChange {
+                table: table_name.clone(),
+                old_values: old_values.to_vec(),
+                new_values: Some(values),
+            });
+        }
     }
     let affected_rows = changed.len() as u64;
     mutations.push(RelationalMutation::Update {
@@ -5995,9 +6185,134 @@ fn execute_update(
             &changed,
             &returning,
             state.request_identity.as_deref(),
+            parameters,
         )
     } else {
         Ok(SqlResult::Mutation { affected_rows })
+    }
+}
+
+enum UpdateAssignment<'a> {
+    Static(RelationalValue),
+    Row(&'a Expr),
+}
+
+/// True when evaluating `expression` needs the current row's columns.
+/// One value from an uncorrelated scalar subquery: NULL for no row, an
+/// error for more than one row or column.
+fn scalar_subquery_value(
+    state: &RelationalState,
+    snapshot: u64,
+    query: &Query,
+    expected: &RelationalType,
+    parameters: &[RelationalValue],
+) -> Result<RelationalValue> {
+    let SqlResult::Rows {
+        column_types,
+        mut rows,
+        ..
+    } = execute_query(state, snapshot, query, parameters)?
+    else {
+        return Err(unsupported("scalar subquery must be read-only"));
+    };
+    if column_types.len() != 1 || rows.iter().any(|row| row.len() != 1) {
+        return Err(invalid("scalar subquery must return exactly one column"));
+    }
+    if rows.len() > 1 {
+        return Err(invalid("scalar subquery returned more than one row"));
+    }
+    let value = rows
+        .pop()
+        .map(|mut row| row.remove(0))
+        .unwrap_or(RelationalValue::Null);
+    scalar::assign(value, expected)
+}
+
+fn expression_references_columns(expression: &Expr) -> bool {
+    match expression {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
+        // Walked by the row-security preflight so the subquery's reads are
+        // authorized; evaluated once per statement, never per row.
+        Expr::Subquery(_) => true,
+        Expr::Nested(expression)
+        | Expr::UnaryOp {
+            expr: expression, ..
+        }
+        | Expr::Cast {
+            expr: expression, ..
+        } => expression_references_columns(expression),
+        Expr::BinaryOp { left, right, .. } => {
+            expression_references_columns(left) || expression_references_columns(right)
+        }
+        Expr::IsNull(expression) | Expr::IsNotNull(expression) => {
+            expression_references_columns(expression)
+        }
+        Expr::Function(function) => match &function.args {
+            FunctionArguments::List(list) => list.args.iter().any(|argument| {
+                matches!(
+                    argument,
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(expression))
+                        if expression_references_columns(expression)
+                )
+            }),
+            _ => false,
+        },
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(expression_references_columns)
+                || conditions.iter().any(|when| {
+                    expression_references_columns(&when.condition)
+                        || expression_references_columns(&when.result)
+                })
+                || else_result
+                    .as_deref()
+                    .is_some_and(expression_references_columns)
+        }
+        Expr::Substring {
+            expr,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            expression_references_columns(expr)
+                || substring_from
+                    .as_deref()
+                    .is_some_and(expression_references_columns)
+                || substring_for
+                    .as_deref()
+                    .is_some_and(expression_references_columns)
+        }
+        Expr::Trim {
+            expr, trim_what, ..
+        } => {
+            expression_references_columns(expr)
+                || trim_what
+                    .as_deref()
+                    .is_some_and(expression_references_columns)
+        }
+        Expr::Like { expr, pattern, .. } | Expr::ILike { expr, pattern, .. } => {
+            expression_references_columns(expr) || expression_references_columns(pattern)
+        }
+        Expr::In {
+            expr,
+            target: InTarget::List(list),
+            global: false,
+            ..
+        } => expression_references_columns(expr) || list.iter().any(expression_references_columns),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expression_references_columns(expr)
+                || expression_references_columns(low)
+                || expression_references_columns(high)
+        }
+        _ => false,
     }
 }
 
@@ -6016,6 +6331,12 @@ fn execute_delete(
     if delete.using.is_some() || !delete.order_by.is_empty() {
         return Err(unsupported(
             "DELETE USING and ORDER BY are outside the current profile",
+        ));
+    }
+    // PostgreSQL rejects it too; dropping it would change more rows than asked.
+    if delete.limit.is_some() {
+        return Err(unsupported(
+            "LIMIT on DELETE is outside the current profile",
         ));
     }
     let returning = delete.returning.clone();
@@ -6038,46 +6359,52 @@ fn execute_delete(
     {
         return Ok(result);
     }
+    let subqueries = DmlSubqueries::collect(
+        state,
+        sequence,
+        &definition,
+        delete.selection.as_ref(),
+        parameters,
+    )?;
     let candidates = mutation_candidates(
         state,
         &from[0].relation,
         delete.selection.as_ref(),
         parameters,
-        0,
         sequence,
+        &definition,
+        &subqueries,
     )?;
-    let mut deleted = Vec::new();
+    let referenced = referenced_by_foreign_key(state, &table_name);
     let mut deleted_rows = Vec::new();
     let mut parent_changes = Vec::new();
-    for (row_id, old_values) in candidates {
+    for &row_id in &candidates {
         check_sql_cancelled()?;
-        let mut cursor = 0;
-        if predicate_matches(
-            delete.selection.as_ref(),
-            &definition,
-            &old_values,
-            parameters,
-            &mut cursor,
-        )? {
-            let security = row_security::stored(
-                state.tables.get(&table_name).expect("mutation table"),
-                row_id,
-                sequence,
-            )?;
-            delete_visible_row(state, &table_name, row_id, sequence)?;
-            deleted.push(row_id);
-            deleted_rows.push(StoredRow {
-                security,
-                row_id,
-                values: old_values.to_vec(),
-            });
-            parent_changes.push(ParentChange {
-                table: table_name.clone(),
-                old_values: old_values.to_vec(),
-                new_values: None,
-            });
+        // Old images are read only for RETURNING and referential actions.
+        if returning.is_some() || referenced {
+            let old_values = mutation_candidate_values(state, &table_name, row_id, sequence)?;
+            if referenced {
+                parent_changes.push(ParentChange {
+                    table: table_name.clone(),
+                    old_values: old_values.to_vec(),
+                    new_values: None,
+                });
+            }
+            if returning.is_some() {
+                deleted_rows.push(StoredRow {
+                    security: row_security::stored(
+                        state.tables.get(&table_name).expect("mutation table"),
+                        row_id,
+                        sequence,
+                    )?,
+                    row_id,
+                    values: old_values.to_vec(),
+                });
+            }
         }
+        delete_visible_row(state, &table_name, row_id, sequence)?;
     }
+    let deleted = candidates;
     let affected_rows = deleted.len() as u64;
     mutations.push(RelationalMutation::Delete {
         table: table_name.clone(),
@@ -6090,6 +6417,7 @@ fn execute_delete(
             &deleted_rows,
             &returning,
             state.request_identity.as_deref(),
+            parameters,
         )
     } else {
         Ok(SqlResult::Mutation { affected_rows })
@@ -6182,10 +6510,14 @@ fn apply_referential_actions(
                     let (_, row_id) = entry?;
                     if let Some(version) = child_table.rows.visible(row_id, sequence)? {
                         if action == ForeignKeyAction::Restrict {
-                            return Err(invalid(format!(
-                                "foreign key {} restricts the referenced row change",
-                                foreign_key.name.as_deref().unwrap_or("<unnamed>")
-                            )));
+                            return Err(sql_violation(
+                                SqlErrorKind::RestrictViolation,
+                                foreign_key.name.as_deref(),
+                                format!(
+                                    "foreign key {} restricts the referenced row change",
+                                    foreign_key.name.as_deref().unwrap_or("<unnamed>")
+                                ),
+                            ));
                         }
                         if matching_rows.len() == MAX_ROWS_PER_RESULT {
                             return Err(GaussError::SqlLimitExceeded(format!(
@@ -6309,6 +6641,18 @@ fn apply_referential_actions(
         }
     }
     Ok(())
+}
+
+/// True when a foreign key of any table, this one included, references
+/// `table_name`, so its row changes may need referential actions.
+fn referenced_by_foreign_key(state: &RelationalState, table_name: &str) -> bool {
+    state.tables.values().any(|table| {
+        table
+            .definition
+            .foreign_keys
+            .iter()
+            .any(|foreign_key| foreign_key.referenced_table == table_name)
+    })
 }
 
 fn charge_enqueued_parent_change(charged: &mut usize, change: &ParentChange) -> Result<()> {
@@ -6609,11 +6953,9 @@ fn execute_query(
     let indexed_probe = if select.from[0].joins.is_empty() {
         indexed_selection_probe(
             state,
-            snapshot,
             &select.from[0].relation,
             select.selection.as_ref(),
             parameters,
-            0,
         )?
     } else {
         None
@@ -6671,6 +7013,18 @@ fn execute_query(
             );
         }
     }
+    if aggregate
+        && let Some(result) = aggregate_stream::execute_streaming_aggregate(
+            state,
+            snapshot,
+            query,
+            select,
+            parameters,
+            indexed_probe.as_ref(),
+        )?
+    {
+        return Ok(result);
+    }
     let mut relation = query_relation_with_row_ids(
         state,
         snapshot,
@@ -6683,15 +7037,14 @@ fn execute_query(
     let mut selected = Vec::<(usize, RowValues)>::new();
     for (row_id, row) in relation.rows.into_iter().enumerate() {
         check_sql_cancelled()?;
-        let mut cursor = 0;
-        if query_predicate_matches(
+        if query_selection_matches(
             state,
             snapshot,
             select.selection.as_ref(),
+            indexed_probe.as_ref(),
             &relation.columns,
             &row,
             parameters,
-            &mut cursor,
         )? {
             selected.push((row_id, row));
         }
@@ -6797,29 +7150,8 @@ fn execute_query(
         .collect();
     let mut rows = selected
         .into_iter()
-        .map(|(_, values)| {
-            projection
-                .iter()
-                .map(|item| match &item.source {
-                    QueryProjectionSource::Column(index) => values[*index].clone(),
-                    QueryProjectionSource::RecordRef {
-                        namespace,
-                        id_column,
-                    } => {
-                        if matches!(values[*id_column], RelationalValue::Null) {
-                            RelationalValue::Null
-                        } else {
-                            RelationalValue::RecordRef(chirondb_types::RecordRef {
-                                namespace: namespace.clone(),
-                                id: relational_id(&values[*id_column]),
-                            })
-                        }
-                    }
-                    QueryProjectionSource::Scalar(value) => value.clone(),
-                })
-                .collect()
-        })
-        .collect::<Vec<Vec<RelationalValue>>>();
+        .map(|(_, values)| project_query_row(&values, &projection))
+        .collect::<Result<Vec<Vec<RelationalValue>>>>()?;
     if distinct {
         deduplicate_rows(&mut rows);
     }
@@ -6836,37 +7168,90 @@ fn execute_query(
     })
 }
 
+/// Rows of `table` at `snapshot`. With a probe, only the rows of its keys
+/// whose probed column equals the key's value; the caller still filters the
+/// probe's residual conjuncts (`query_selection_matches`).
 fn query_source_rows<'a>(
     table: &'a TableState,
     snapshot: u64,
-    probe: Option<&IndexedSelectionProbe>,
+    probe: Option<&'a IndexedSelectionProbe<'_>>,
     identity: Option<&'a AuthenticatedIdentity>,
 ) -> Result<Box<dyn Iterator<Item = Result<RowValues>> + 'a>> {
     match probe {
-        Some(IndexedSelectionProbe { key: None, .. }) => Ok(Box::new(std::iter::empty())),
-        Some(IndexedSelectionProbe {
-            columns,
-            key: Some(key),
-        }) => {
+        Some(probe) => {
             let index = table
                 .indexes
-                .get(columns)
+                .get(&probe.columns)
                 .ok_or_else(|| invalid("missing scalar index"))?;
-            let entries = index.entries(&table.index_segments, snapshot, Some(key))?;
-            Ok(Box::new(entries.filter_map(move |entry| match entry {
-                Ok((_, id)) => match row_security::visible(table, id, snapshot, identity) {
-                    Ok(Some(version)) => Some(Ok(version.values)),
-                    Ok(None) => None,
-                    Err(error) => Some(Err(error)),
+            let column = probe.column;
+            Ok(Box::new(probe.keys.iter().flat_map(
+                move |(key, value)| -> Box<dyn Iterator<Item = Result<RowValues>> + 'a> {
+                    let entries = match index.entries(&table.index_segments, snapshot, Some(key)) {
+                        Ok(entries) => entries,
+                        Err(error) => return Box::new(std::iter::once(Err(error))),
+                    };
+                    // One key's members arrive in ascending row identity, so
+                    // one forward locator cursor serves them all (the same
+                    // visibility and row-security checks as
+                    // `row_security::visible`).
+                    let mut rows = table.rows.ordered_reader();
+                    Box::new(entries.filter_map(move |entry| {
+                        let visible = entry.and_then(|(_, id)| {
+                            let Some(version) = rows.visible(id, snapshot)? else {
+                                return Ok(None);
+                            };
+                            Ok((compare_values(&version.values[column], value)
+                                == Some(Ordering::Equal)
+                                && row_security::readable(
+                                    &table.definition,
+                                    id,
+                                    &version,
+                                    identity,
+                                )?)
+                            .then_some(version.values))
+                        });
+                        visible.transpose()
+                    }))
                 },
-                Err(error) => Some(Err(error)),
-            })))
+            )))
         }
         None => Ok(Box::new(
             row_security::visible_rows(table, snapshot, identity)
                 .map(|row| row.map(|(_, values)| values)),
         )),
     }
+}
+
+/// WHERE for a row from `query_source_rows`: a probe has already decided
+/// its own conjunct, so only its residual conjuncts remain to evaluate.
+fn query_selection_matches(
+    state: &RelationalState,
+    snapshot: u64,
+    selection: Option<&Expr>,
+    probe: Option<&IndexedSelectionProbe>,
+    columns: &[QueryColumn],
+    row: &[RelationalValue],
+    parameters: &[RelationalValue],
+) -> Result<bool> {
+    let Some(probe) = probe else {
+        return query_predicate_matches(
+            state, snapshot, selection, columns, row, parameters, &mut 0,
+        );
+    };
+    for conjunct in &probe.residual {
+        if !query_predicate_matches(
+            state,
+            snapshot,
+            Some(conjunct),
+            columns,
+            row,
+            parameters,
+            &mut 0,
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn compare_query_order(
@@ -6923,6 +7308,13 @@ fn compare_query_order(
 /// The scalar index supplies logical key order even when physical row IDs or
 /// mutation overlays are out of order; other ORDER BY shapes use the bounded
 /// general top-k operator.
+///
+/// A WHERE made only of literal bounds on that key (`>`, `>=`, `<`, `<=`,
+/// `BETWEEN`, joined by AND) seeks to the tightest lower bound and stops after
+/// the tightest upper bound, so a closed range never materializes or sorts the
+/// table, with or without LIMIT; without ORDER BY this requires an upper bound.
+/// Every candidate still passes MVCC visibility, row security and the full
+/// predicate, and an unlimited walk keeps the streaming result-row limit.
 fn execute_ordered_primary_range(
     state: &RelationalState,
     snapshot: u64,
@@ -6930,24 +7322,30 @@ fn execute_ordered_primary_range(
     select: &sqlparser::ast::Select,
     parameters: &[RelationalValue],
 ) -> Result<Option<SqlResult>> {
-    let Some(order_by) = query.order_by.as_ref() else {
-        return Ok(None);
-    };
-    let (Some(limit), offset) = aggregate_limit_offset(&query.limit_clause)? else {
-        return Ok(None);
-    };
-    if limit == 0 || limit > MAX_ROWS_PER_RESULT || order_by.interpolate.is_some() {
+    let (limit, offset) = aggregate_limit_offset(&query.limit_clause)?;
+    if limit == Some(0) {
         return Ok(None);
     }
-    let OrderByKind::Expressions(expressions) = &order_by.kind else {
-        return Ok(None);
+    let order = match query.order_by.as_ref() {
+        None => None,
+        Some(order_by) => {
+            if order_by.interpolate.is_some() {
+                return Ok(None);
+            }
+            let OrderByKind::Expressions(expressions) = &order_by.kind else {
+                return Ok(None);
+            };
+            let [order] = expressions.as_slice() else {
+                return Ok(None);
+            };
+            if !matches!(order.options.sort, None | Some(OrderBySort::Asc))
+                || order.with_fill.is_some()
+            {
+                return Ok(None);
+            }
+            Some(order)
+        }
     };
-    let [order] = expressions.as_slice() else {
-        return Ok(None);
-    };
-    if !order_ascending(&order.options)? || order.with_fill.is_some() {
-        return Ok(None);
-    }
     let (table, columns) = query_source(state, &select.from[0].relation)?;
     let [primary] = table.definition.primary_key.as_slice() else {
         return Ok(None);
@@ -6963,32 +7361,60 @@ fn execute_ordered_primary_range(
         .indexes
         .get(std::slice::from_ref(primary))
         .ok_or_else(|| invalid("missing primary-key scalar index"))?;
-    let lower = match select.selection.as_ref() {
-        None => None,
-        Some(Expr::BinaryOp { left, op, right })
-            if matches!(op, BinaryOperator::Gt | BinaryOperator::GtEq)
-                && expression_column_name(left).ok().as_ref() == Some(primary)
-                && matches!(right.as_ref(), Expr::Value(_)) =>
-        {
-            let mut parameter_cursor = 0;
-            let value = expression_value(
-                right,
-                &table.definition.columns[primary_index].data_type,
-                parameters,
-                &mut parameter_cursor,
-            )?;
-            if matches!(value, RelationalValue::Null) {
-                return Ok(None);
-            }
-            Some((
-                index
-                    .key(&[&value])?
-                    .ok_or_else(|| invalid("primary-key range bound is null"))?,
-                *op == BinaryOperator::Gt,
-            ))
+    let mut range = PrimaryKeyRange::default();
+    let mut conjuncts = Vec::new();
+    if let Some(selection) = select.selection.as_ref() {
+        split_conjuncts(selection, &mut conjuncts);
+    }
+    let mut residual = Vec::new();
+    for conjunct in conjuncts {
+        if !range.constrain(
+            conjunct,
+            primary,
+            &table.definition.columns[primary_index].data_type,
+            index,
+            parameters,
+        )? {
+            residual.push(conjunct);
         }
-        Some(_) => return Ok(None),
+    }
+    // Other conjuncts are accepted only for an ordered page whose WHERE has an
+    // `indexed column = value` term: its index members filter the key walk,
+    // which stops after OFFSET + LIMIT matches instead of resolving and sorting
+    // every member. The full predicate is still evaluated for every row.
+    let mut candidates = None;
+    if !residual.is_empty() {
+        let (Some(_), Some(limit)) = (order, limit) else {
+            return Ok(None);
+        };
+        if offset
+            .checked_add(limit)
+            .is_none_or(|window| window > MAX_ROWS_PER_RESULT)
+        {
+            return Ok(None);
+        }
+        let Some(probe) = residual.iter().find_map(|conjunct| {
+            indexed_selection_probe(state, &select.from[0].relation, Some(conjunct), parameters)
+                .ok()
+                .flatten()
+                .filter(|probe| probe.columns.as_slice() != std::slice::from_ref(primary))
+        }) else {
+            return Ok(None);
+        };
+        let Some(members) = equality_candidates(table, snapshot, &probe)? else {
+            return Ok(None);
+        };
+        candidates = Some(members);
+    }
+    // Only a LIMIT or a bound limits the walk; an unordered scan needs an
+    // upper bound to beat the physical streaming scan.
+    let bounded = match order {
+        Some(_) => limit.is_some() || range.lower.is_some() || range.upper.is_some(),
+        None => range.upper.is_some(),
     };
+    if !bounded {
+        return Ok(None);
+    }
     let projection = query_projection_with_subqueries(
         state,
         snapshot,
@@ -6996,37 +7422,77 @@ fn execute_ordered_primary_range(
         &select.projection,
         parameters,
     )?;
-    if query_order_key(&columns, &projection, &order.expr)?.source_index != Some(primary_index) {
-        return Ok(None);
-    }
-    match &order.expr {
-        Expr::Identifier(identifier) => {
-            let name = normalize_ident(&identifier.value);
-            if projection.iter().any(|item| {
-                item.name == name
-                    && !matches!(
-                        &item.source,
-                        QueryProjectionSource::Column(index) if *index == primary_index
-                    )
-            }) {
-                return Ok(None);
-            }
+    if let Some(order) = order {
+        if query_order_key(&columns, &projection, &order.expr)?.source_index != Some(primary_index)
+        {
+            return Ok(None);
         }
-        Expr::CompoundIdentifier(_) => {}
-        _ => return Ok(None),
+        match &order.expr {
+            Expr::Identifier(identifier) => {
+                let name = normalize_ident(&identifier.value);
+                if projection.iter().any(|item| {
+                    item.name == name
+                        && !matches!(
+                            &item.source,
+                            QueryProjectionSource::Column(index) if *index == primary_index
+                        )
+                }) {
+                    return Ok(None);
+                }
+            }
+            Expr::CompoundIdentifier(_) => {}
+            _ => return Ok(None),
+        }
     }
     let mut rows = Vec::new();
     let mut serialized_bytes = 0;
     let mut ordered_rows = table.rows.ordered_reader();
     let mut skipped = 0;
-    let entries = match &lower {
+    let mut entries = match &range.lower {
         Some((key, _)) => index.entries_from(&table.index_segments, snapshot, key)?,
         None => index.entries(&table.index_segments, snapshot, None)?,
     };
-    for entry in entries {
+    // With a candidate filter the walk ends once every member has been met.
+    // It is capped at one sparse stride of key entries per member, the most a
+    // member's point lookup can read, so a member set clustered late in key
+    // order falls back to the general plan at no worse than twice its cost.
+    let mut unseen = candidates.as_ref().map_or(0, |members| members.len());
+    let mut met = vec![false; unseen];
+    let mut walk_budget = unseen.saturating_mul(segment::SPARSE_STRIDE);
+    loop {
+        if candidates.is_some() && unseen == 0 {
+            break;
+        }
+        let Some(entry) = entries.next() else {
+            break;
+        };
         check_sql_cancelled()?;
         let (key, row_id) = entry?;
-        if lower
+        if let Some(members) = &candidates {
+            if walk_budget == 0 {
+                return Ok(None);
+            }
+            walk_budget -= 1;
+            let Ok(position) = members.binary_search(&row_id) else {
+                continue;
+            };
+            if !std::mem::replace(&mut met[position], true) {
+                unseen -= 1;
+            }
+        }
+        if range
+            .upper
+            .as_ref()
+            .is_some_and(|(bound, strict)| match key.as_slice().cmp(bound) {
+                Ordering::Greater => true,
+                Ordering::Equal => *strict,
+                Ordering::Less => false,
+            })
+        {
+            break;
+        }
+        if range
+            .lower
             .as_ref()
             .is_some_and(|(bound, strict)| *strict && &key == bound)
         {
@@ -7062,10 +7528,15 @@ fn execute_ordered_primary_range(
             skipped += 1;
             continue;
         }
-        let projected = project_query_row(&version.values, &projection);
+        if limit.is_none() && rows.len() == MAX_ROWS_PER_RESULT {
+            return Err(GaussError::SqlLimitExceeded(format!(
+                "query produced more than {MAX_ROWS_PER_RESULT} rows; add a smaller LIMIT"
+            )));
+        }
+        let projected = project_query_row(&version.values, &projection)?;
         charge_result_row(&mut serialized_bytes, &projected)?;
         rows.push(projected);
-        if rows.len() == limit {
+        if limit.is_some_and(|limit| rows.len() == limit) {
             break;
         }
     }
@@ -7077,6 +7548,131 @@ fn execute_ordered_primary_range(
             .collect(),
         rows,
     }))
+}
+
+/// Top-level AND terms of a WHERE, looking through parentheses.
+fn split_conjuncts<'e>(expression: &'e Expr, conjuncts: &mut Vec<&'e Expr>) {
+    match expression {
+        Expr::Nested(inner) => split_conjuncts(inner, conjuncts),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => {
+            split_conjuncts(left, conjuncts);
+            split_conjuncts(right, conjuncts);
+        }
+        _ => conjuncts.push(expression),
+    }
+}
+
+/// Sorted row identities of the probe's keys at `snapshot`, or `None`
+/// when the set would exceed the result-row or operator memory limit (the
+/// general plan then streams the members without retaining them).
+fn equality_candidates(
+    table: &TableState,
+    snapshot: u64,
+    probe: &IndexedSelectionProbe,
+) -> Result<Option<Vec<u64>>> {
+    let index = table
+        .indexes
+        .get(&probe.columns)
+        .ok_or_else(|| invalid("missing scalar index"))?;
+    // Each member costs its identity plus one "met" flag.
+    let capacity = MAX_ROWS_PER_RESULT.min(query_operator_budget() / (size_of::<u64>() + 1));
+    let mut members = Vec::new();
+    for (key, _) in &probe.keys {
+        for entry in index.entries(&table.index_segments, snapshot, Some(key))? {
+            let (_, row_id) = entry?;
+            if members.len() == capacity {
+                return Ok(None);
+            }
+            members.push(row_id);
+        }
+    }
+    members.sort_unstable();
+    members.dedup();
+    Ok(Some(members))
+}
+
+/// Encoded primary-key bounds; `true` marks a strict (exclusive) bound.
+#[derive(Default)]
+struct PrimaryKeyRange {
+    lower: Option<(Vec<u8>, bool)>,
+    upper: Option<(Vec<u8>, bool)>,
+}
+
+impl PrimaryKeyRange {
+    /// Tightens the range with `expression`. Returns false when it is not an
+    /// AND of literal comparisons on `primary`; such queries keep the general
+    /// plans, which also own every bound that cannot be encoded.
+    fn constrain(
+        &mut self,
+        expression: &Expr,
+        primary: &str,
+        data_type: &RelationalType,
+        index: &indexes::ScalarIndex,
+        parameters: &[RelationalValue],
+    ) -> Result<bool> {
+        let is_primary =
+            |expression: &Expr| expression_column_name(expression).ok().as_deref() == Some(primary);
+        let key = |expression: &Expr| -> Option<Vec<u8>> {
+            if !matches!(expression, Expr::Value(_)) {
+                return None;
+            }
+            let value = expression_value(expression, data_type, parameters, &mut 0).ok()?;
+            index.key(&[&value]).ok().flatten()
+        };
+        match expression {
+            Expr::Nested(inner) => self.constrain(inner, primary, data_type, index, parameters),
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::And,
+                right,
+            } => Ok(self.constrain(left, primary, data_type, index, parameters)?
+                && self.constrain(right, primary, data_type, index, parameters)?),
+            Expr::BinaryOp { left, op, right } if is_primary(left) => {
+                let Some(bound) = key(right) else {
+                    return Ok(false);
+                };
+                match op {
+                    BinaryOperator::Gt => tighten(&mut self.lower, bound, true, Ordering::Greater),
+                    BinaryOperator::GtEq => {
+                        tighten(&mut self.lower, bound, false, Ordering::Greater)
+                    }
+                    BinaryOperator::Lt => tighten(&mut self.upper, bound, true, Ordering::Less),
+                    BinaryOperator::LtEq => tighten(&mut self.upper, bound, false, Ordering::Less),
+                    _ => return Ok(false),
+                }
+                Ok(true)
+            }
+            Expr::Between {
+                expr,
+                negated: false,
+                low,
+                high,
+            } if is_primary(expr) => {
+                let (Some(low), Some(high)) = (key(low), key(high)) else {
+                    return Ok(false);
+                };
+                tighten(&mut self.lower, low, false, Ordering::Greater);
+                tighten(&mut self.upper, high, false, Ordering::Less);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+/// Keeps the more selective bound: further in `direction`, or strict on a tie.
+fn tighten(slot: &mut Option<(Vec<u8>, bool)>, bound: Vec<u8>, strict: bool, direction: Ordering) {
+    let replace = slot.as_ref().is_none_or(|(current, current_strict)| {
+        let comparison = bound.as_slice().cmp(current);
+        comparison == direction || (comparison == Ordering::Equal && strict && !current_strict)
+    });
+    if replace {
+        *slot = Some((bound, strict));
+    }
 }
 
 /// A LIMIT with ORDER BY retains at most OFFSET+LIMIT source rows. The heap
@@ -7133,15 +7729,14 @@ fn execute_topk_query(
         for row in query_source_rows(table, snapshot, row_ids, state.request_identity.as_deref())? {
             check_sql_cancelled()?;
             let row = row?;
-            let mut cursor = 0;
-            query_predicate_matches(
+            query_selection_matches(
                 state,
                 snapshot,
                 select.selection.as_ref(),
+                row_ids,
                 &columns,
                 &row,
                 parameters,
-                &mut cursor,
             )?;
         }
         return Ok(Some(SqlResult::Rows {
@@ -7161,15 +7756,14 @@ fn execute_topk_query(
     {
         check_sql_cancelled()?;
         let row = row?;
-        let mut cursor = 0;
-        if !query_predicate_matches(
+        if !query_selection_matches(
             state,
             snapshot,
             select.selection.as_ref(),
+            row_ids,
             &columns,
             &row,
             parameters,
-            &mut cursor,
         )? {
             continue;
         }
@@ -7193,7 +7787,8 @@ fn execute_topk_query(
         if charged.saturating_sub(replacing).saturating_add(charge) > budget {
             if !crate::encryption::encryption_enabled() || charge > budget {
                 return Err(GaussError::SqlLimitExceeded(format!(
-                    "SQL operator memory budget exceeds {budget} bytes"
+                    "{} {budget} bytes",
+                    messages::SQL_OPERATOR_MEMORY_PREFIX
                 )));
             }
             let spill = match &mut spills {
@@ -7226,14 +7821,14 @@ fn execute_topk_query(
     if let Some(spill) = spills {
         let sorted = heap.into_sorted_vec();
         spill.for_each_window(sorted, &ordering, offset, limit, |row| {
-            let projected = project_query_row(row, &projection);
+            let projected = project_query_row(row, &projection)?;
             charge_result_row(&mut serialized_bytes, &projected)?;
             rows.push(projected);
             Ok(())
         })?;
     } else {
         for row in heap.into_sorted_vec().into_iter().skip(offset).take(limit) {
-            let projected = project_query_row(&row.values, &projection);
+            let projected = project_query_row(&row.values, &projection)?;
             charge_result_row(&mut serialized_bytes, &projected)?;
             rows.push(projected);
         }
@@ -7248,25 +7843,39 @@ fn execute_topk_query(
 fn project_query_row(
     values: &[RelationalValue],
     projection: &[QueryProjection],
-) -> Vec<RelationalValue> {
+) -> Result<Vec<RelationalValue>> {
     projection
         .iter()
-        .map(|item| match &item.source {
-            QueryProjectionSource::Column(index) => values[*index].clone(),
-            QueryProjectionSource::RecordRef {
-                namespace,
-                id_column,
-            } => {
-                if matches!(values[*id_column], RelationalValue::Null) {
-                    RelationalValue::Null
-                } else {
-                    RelationalValue::RecordRef(chirondb_types::RecordRef {
-                        namespace: namespace.clone(),
-                        id: relational_id(&values[*id_column]),
-                    })
+        .map(|item| {
+            Ok(match &item.source {
+                QueryProjectionSource::Column(index) => values[*index].clone(),
+                QueryProjectionSource::RecordRef {
+                    namespace,
+                    id_column,
+                } => {
+                    if matches!(values[*id_column], RelationalValue::Null) {
+                        RelationalValue::Null
+                    } else {
+                        RelationalValue::RecordRef(chirondb_types::RecordRef {
+                            namespace: namespace.clone(),
+                            id: relational_id(&values[*id_column]),
+                        })
+                    }
                 }
-            }
-            QueryProjectionSource::Scalar(value) => value.clone(),
+                QueryProjectionSource::Scalar(value) => value.clone(),
+                QueryProjectionSource::Expression(projected) => scalar::assign(
+                    scalar::value(
+                        &projected.expression,
+                        Some(&item.data_type),
+                        &scalar::QueryScalarRow {
+                            columns: &projected.columns,
+                            row: Some(values),
+                        },
+                        &projected.parameters,
+                    )?,
+                    &item.data_type,
+                )?,
+            })
         })
         .collect()
 }
@@ -7317,7 +7926,9 @@ fn execute_streaming_count(
         return Ok(None);
     }
     let (table, columns) = query_source(state, &select.from[0].relation)?;
-    let projection = aggregate_projection(&columns, &select.projection, &[])?;
+    let Ok(projection) = aggregate_projection(&columns, &select.projection, &[], parameters) else {
+        return Ok(None);
+    };
     let [count] = projection.as_slice() else {
         return Ok(None);
     };
@@ -7331,15 +7942,14 @@ fn execute_streaming_count(
     for row in query_source_rows(table, snapshot, row_ids, state.request_identity.as_deref())? {
         check_sql_cancelled()?;
         let row = row?;
-        let mut cursor = 0;
-        if query_predicate_matches(
+        if query_selection_matches(
             state,
             snapshot,
             select.selection.as_ref(),
+            row_ids,
             &columns,
             &row,
             parameters,
-            &mut cursor,
         )? && count_index.is_none_or(|index| !matches!(row[index], RelationalValue::Null))
         {
             matched = matched.checked_add(1).ok_or_else(sql_overloaded)?;
@@ -7387,15 +7997,14 @@ fn execute_streaming_query(
     for row in query_source_rows(table, snapshot, row_ids, state.request_identity.as_deref())? {
         check_sql_cancelled()?;
         let row = row?;
-        let mut cursor = 0;
-        if !query_predicate_matches(
+        if !query_selection_matches(
             state,
             snapshot,
             select.selection.as_ref(),
+            row_ids,
             &columns,
             &row,
             parameters,
-            &mut cursor,
         )? {
             continue;
         }
@@ -7411,7 +8020,7 @@ fn execute_streaming_query(
                 "query produced more than {MAX_ROWS_PER_RESULT} rows; add a smaller LIMIT"
             )));
         }
-        let projected = project_query_row(&row, &projection);
+        let projected = project_query_row(&row, &projection)?;
         charge_result_row(&mut serialized_bytes, &projected)?;
         rows.push(projected);
         if limit.is_some_and(|limit| rows.len() >= limit) {
@@ -7505,7 +8114,7 @@ fn projection_source_index(projection: &QueryProjection) -> Option<usize> {
     match &projection.source {
         QueryProjectionSource::Column(index) => Some(*index),
         QueryProjectionSource::RecordRef { id_column, .. } => Some(*id_column),
-        QueryProjectionSource::Scalar(_) => None,
+        QueryProjectionSource::Scalar(_) | QueryProjectionSource::Expression(_) => None,
     }
 }
 
@@ -7666,8 +8275,134 @@ fn query_uses_aggregation(select: &sqlparser::ast::Select) -> Result<bool> {
                 SelectItem::ExprWithAlias { expr, .. } => Some(expr),
                 _ => None,
             };
-            expression.is_some_and(is_aggregate_expression)
+            expression.is_some_and(contains_aggregate)
         }))
+}
+
+/// True when an aggregate call appears anywhere in `expression`
+/// (`COALESCE(SUM(n), 0)` aggregates as much as `SUM(n)` does).
+fn contains_aggregate(expression: &Expr) -> bool {
+    is_aggregate_expression(expression)
+        || scalar::children(expression)
+            .into_iter()
+            .any(contains_aggregate)
+}
+
+/// The aggregate calls of `expression`, outermost first, without descending
+/// into an aggregate's own argument.
+fn aggregate_calls<'a>(expression: &'a Expr, output: &mut Vec<&'a Expr>) {
+    if is_aggregate_expression(expression) {
+        output.push(expression);
+        return;
+    }
+    for child in scalar::children(expression) {
+        aggregate_calls(child, output);
+    }
+}
+
+/// Qualifier of the virtual columns that carry computed aggregate
+/// arguments (`SUM(a * b)`); no SQL identifier can spell it.
+const AGGREGATE_ARGUMENT_QUALIFIER: &str = "\0aggregate";
+
+/// The single argument of an aggregate call when it is computed rather
+/// than a column (`SUM(n_chars / 4)`), so it must be materialized first.
+fn computed_aggregate_argument(expression: &Expr) -> Option<&Expr> {
+    let Expr::Function(function) = expression else {
+        return None;
+    };
+    let FunctionArguments::List(arguments) = &function.args else {
+        return None;
+    };
+    match arguments.args.as_slice() {
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))]
+            if !matches!(argument, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) =>
+        {
+            Some(argument)
+        }
+        _ => None,
+    }
+}
+
+/// Resolves an aggregate argument: a source column, or the virtual column
+/// [`execute_aggregate_query`] materialized for a computed argument.
+fn aggregate_argument_index(columns: &[QueryColumn], argument: &Expr) -> Result<usize> {
+    if matches!(argument, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+        return query_column_index(columns, argument);
+    }
+    let key = canonical_expression(argument);
+    columns
+        .iter()
+        .position(|column| column.qualifier == AGGREGATE_ARGUMENT_QUALIFIER && column.name == key)
+        .ok_or_else(|| unsupported("aggregate argument expression is outside this query path"))
+}
+
+/// A select-list expression over aggregates and group columns, evaluated
+/// once per group after its aggregates finish.
+#[derive(Clone, Debug)]
+struct AggregateExpression {
+    expression: Expr,
+    parts: Vec<AggregateProjection>,
+    columns: Vec<QueryColumn>,
+    group_columns: Vec<usize>,
+    parameters: Vec<RelationalValue>,
+}
+
+struct AggregateScalarRow<'a> {
+    aggregate: &'a AggregateExpression,
+    /// Finished part values and the group's first row; `None` while planning.
+    group: Option<(&'a [RelationalValue], Option<&'a Vec<RelationalValue>>)>,
+}
+
+impl AggregateScalarRow<'_> {
+    fn part(&self, expression: &Expr) -> Option<usize> {
+        if !is_aggregate_expression(expression) {
+            return None;
+        }
+        let key = canonical_expression(expression);
+        self.aggregate
+            .parts
+            .iter()
+            .position(|part| part.expression_key == key)
+    }
+
+    fn group_column(&self, expression: &Expr) -> Result<Option<usize>> {
+        if !matches!(
+            expression,
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_)
+        ) {
+            return Ok(None);
+        }
+        let index = query_column_index(&self.aggregate.columns, expression)?;
+        if !self.aggregate.group_columns.contains(&index) {
+            return Err(invalid(format!(
+                "column {expression} must appear in GROUP BY or be used in an aggregate function"
+            )));
+        }
+        Ok(Some(index))
+    }
+}
+
+impl scalar::ScalarRow for AggregateScalarRow<'_> {
+    fn leaf_type(&self, expression: &Expr) -> Result<Option<RelationalType>> {
+        if let Some(part) = self.part(expression) {
+            return Ok(Some(self.aggregate.parts[part].data_type.clone()));
+        }
+        Ok(self
+            .group_column(expression)?
+            .map(|index| self.aggregate.columns[index].data_type.clone()))
+    }
+
+    fn leaf_value(&self, expression: &Expr) -> Result<Option<RelationalValue>> {
+        let Some((parts, first)) = self.group else {
+            return Err(invalid("aggregate expression needs a group"));
+        };
+        if let Some(part) = self.part(expression) {
+            return Ok(Some(parts[part].clone()));
+        }
+        Ok(self
+            .group_column(expression)?
+            .map(|index| first.map_or(RelationalValue::Null, |row| row[index].clone())))
+    }
 }
 
 fn is_aggregate_expression(expression: &Expr) -> bool {
@@ -7706,16 +8441,33 @@ fn execute_aggregate_query(
         .iter()
         .map(|expression| query_column_index(columns, expression))
         .collect::<Result<Vec<_>>>()?;
-    let projection = aggregate_projection(columns, &select.projection, &group_columns)?;
+    let (computed, virtual_columns) = aggregate_virtual_columns(columns, select, parameters)?;
+    let extended_rows;
+    let (columns, source_rows): (&[QueryColumn], Vec<&Vec<RelationalValue>>) =
+        if computed.is_empty() {
+            (columns, selected.iter().map(|(_, row)| &**row).collect())
+        } else {
+            let mut rows = Vec::with_capacity(selected.len());
+            for (_, row) in selected {
+                check_sql_cancelled()?;
+                rows.push(extend_aggregate_row(
+                    columns,
+                    &virtual_columns,
+                    &computed,
+                    row,
+                    parameters,
+                )?);
+            }
+            extended_rows = rows;
+            (&virtual_columns, extended_rows.iter().collect())
+        };
+    let projection = aggregate_projection(columns, &select.projection, &group_columns, parameters)?;
 
     let mut groups = BTreeMap::<String, Vec<&Vec<RelationalValue>>>::new();
     if group_columns.is_empty() {
-        groups.insert(
-            String::new(),
-            selected.iter().map(|(_, row)| &**row).collect(),
-        );
+        groups.insert(String::new(), source_rows);
     } else {
-        for (_, row) in selected {
+        for row in source_rows {
             check_sql_cancelled()?;
             let mut key = String::new();
             for index in &group_columns {
@@ -7731,11 +8483,94 @@ fn execute_aggregate_query(
     let mut rows = Vec::with_capacity(groups.len());
     for group in groups.values() {
         check_sql_cancelled()?;
-        let row = projection
-            .iter()
-            .map(|item| aggregate_value(item, group))
-            .collect::<Result<Vec<_>>>()?;
-        if aggregate_having_matches(select.having.as_ref(), &projection, &row, parameters)? {
+        rows.push(
+            projection
+                .iter()
+                .map(|item| aggregate_value(item, group))
+                .collect::<Result<Vec<_>>>()?,
+        );
+    }
+    finish_aggregate_query(&projection, rows, select, query, parameters, distinct)
+}
+
+/// Computed aggregate arguments (`SUM(a * b)`) become virtual columns
+/// evaluated once per source row, so every aggregate still reads an index.
+/// Returns the arguments and `columns` extended by one column per argument.
+fn aggregate_virtual_columns<'a>(
+    columns: &[QueryColumn],
+    select: &'a sqlparser::ast::Select,
+    parameters: &[RelationalValue],
+) -> Result<(Vec<&'a Expr>, Vec<QueryColumn>)> {
+    let mut computed = Vec::<&Expr>::new();
+    for item in &select.projection {
+        if let SelectItem::UnnamedExpr(expression)
+        | SelectItem::ExprWithAlias {
+            expr: expression, ..
+        } = item
+        {
+            let mut calls = Vec::new();
+            aggregate_calls(expression, &mut calls);
+            for argument in calls.into_iter().filter_map(computed_aggregate_argument) {
+                if !computed
+                    .iter()
+                    .any(|known| canonical_expression(known) == canonical_expression(argument))
+                {
+                    computed.push(argument);
+                }
+            }
+        }
+    }
+    if computed.is_empty() {
+        return Ok((computed, Vec::new()));
+    }
+    let planning = scalar::QueryScalarRow { columns, row: None };
+    let mut virtual_columns = columns.to_vec();
+    for argument in &computed {
+        virtual_columns.push(QueryColumn {
+            qualifier: AGGREGATE_ARGUMENT_QUALIFIER.to_string(),
+            name: canonical_expression(argument),
+            data_type: scalar::scalar_type(argument, &planning, parameters)?
+                .unwrap_or(RelationalType::Text),
+        });
+    }
+    Ok((computed, virtual_columns))
+}
+
+/// `row` followed by the value of each computed aggregate argument.
+fn extend_aggregate_row(
+    columns: &[QueryColumn],
+    virtual_columns: &[QueryColumn],
+    computed: &[&Expr],
+    row: &[RelationalValue],
+    parameters: &[RelationalValue],
+) -> Result<Vec<RelationalValue>> {
+    let source = scalar::QueryScalarRow {
+        columns,
+        row: Some(row),
+    };
+    let mut extended = row.to_vec();
+    for (offset, argument) in computed.iter().enumerate() {
+        let data_type = &virtual_columns[columns.len() + offset].data_type;
+        extended.push(scalar::assign(
+            scalar::value(argument, Some(data_type), &source, parameters)?,
+            data_type,
+        )?);
+    }
+    Ok(extended)
+}
+
+/// HAVING, DISTINCT, ORDER BY and LIMIT/OFFSET over one row per group.
+fn finish_aggregate_query(
+    projection: &[AggregateProjection],
+    group_rows: Vec<Vec<RelationalValue>>,
+    select: &sqlparser::ast::Select,
+    query: &Query,
+    parameters: &[RelationalValue],
+    distinct: bool,
+) -> Result<SqlResult> {
+    let mut rows = Vec::with_capacity(group_rows.len());
+    for row in group_rows {
+        if aggregate_having_matches(select.having.as_ref(), projection, &row, parameters)? {
             rows.push(row);
         }
     }
@@ -7757,7 +8592,7 @@ fn execute_aggregate_query(
                     return Err(unsupported("ORDER BY WITH FILL is outside relational v1"));
                 }
                 Ok((
-                    aggregate_order_output_index(&projection, &expression.expr)?,
+                    aggregate_order_output_index(projection, &expression.expr)?,
                     order_ascending(&expression.options)?,
                     expression.options.nulls_first,
                 ))
@@ -7830,6 +8665,7 @@ fn aggregate_projection(
     columns: &[QueryColumn],
     items: &[SelectItem],
     group_columns: &[usize],
+    parameters: &[RelationalValue],
 ) -> Result<Vec<AggregateProjection>> {
     let mut projection = Vec::with_capacity(items.len());
     for item in items {
@@ -7848,6 +8684,19 @@ fn aggregate_projection(
             projection.push(parse_aggregate_projection(columns, expression, alias)?);
             continue;
         }
+        if !matches!(
+            expression,
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_)
+        ) {
+            projection.push(aggregate_expression_projection(
+                columns,
+                expression,
+                alias,
+                group_columns,
+                parameters,
+            )?);
+            continue;
+        }
         let index = query_column_index(columns, expression)?;
         if !group_columns.contains(&index) {
             return Err(invalid(format!(
@@ -7863,6 +8712,50 @@ fn aggregate_projection(
         });
     }
     Ok(projection)
+}
+
+fn aggregate_expression_projection(
+    columns: &[QueryColumn],
+    expression: &Expr,
+    alias: Option<String>,
+    group_columns: &[usize],
+    parameters: &[RelationalValue],
+) -> Result<AggregateProjection> {
+    let mut calls = Vec::new();
+    aggregate_calls(expression, &mut calls);
+    let mut parts: Vec<AggregateProjection> = Vec::new();
+    for call in calls {
+        let part = parse_aggregate_projection(columns, call, None)?;
+        if !parts
+            .iter()
+            .any(|existing| existing.expression_key == part.expression_key)
+        {
+            parts.push(part);
+        }
+    }
+    let aggregate = AggregateExpression {
+        expression: expression.clone(),
+        parts,
+        columns: columns.to_vec(),
+        group_columns: group_columns.to_vec(),
+        parameters: parameters.to_vec(),
+    };
+    let data_type = scalar::scalar_type(
+        expression,
+        &AggregateScalarRow {
+            aggregate: &aggregate,
+            group: None,
+        },
+        parameters,
+    )?
+    .unwrap_or(RelationalType::Text);
+    Ok(AggregateProjection {
+        source: AggregateSource::Expression(Box::new(aggregate)),
+        distinct: false,
+        name: alias.unwrap_or_else(|| projection_default_name(expression)),
+        expression_key: canonical_expression(expression),
+        data_type,
+    })
 }
 
 fn parse_aggregate_projection(
@@ -7913,7 +8806,7 @@ fn parse_aggregate_projection(
                 "{name} requires exactly one column argument"
             )));
         };
-        let index = query_column_index(columns, argument)?;
+        let index = aggregate_argument_index(columns, argument)?;
         let input_type = &columns[index].data_type;
         let source = match name.as_str() {
             "count" => AggregateSource::Count(index),
@@ -7986,7 +8879,9 @@ fn aggregate_value(
             | AggregateSource::Avg(index)
             | AggregateSource::Min(index)
             | AggregateSource::Max(index) => index,
-            AggregateSource::GroupColumn(_) | AggregateSource::CountStar => {
+            AggregateSource::GroupColumn(_)
+            | AggregateSource::CountStar
+            | AggregateSource::Expression(_) => {
                 return Err(invalid("DISTINCT requires a column aggregate argument"));
             }
         };
@@ -8021,6 +8916,25 @@ fn aggregate_value(
         AggregateSource::Avg(index) => aggregate_avg(rows, index),
         AggregateSource::Min(index) => aggregate_extreme(rows, index, true),
         AggregateSource::Max(index) => aggregate_extreme(rows, index, false),
+        AggregateSource::Expression(ref aggregate) => {
+            let parts = aggregate
+                .parts
+                .iter()
+                .map(|part| aggregate_value(part, rows))
+                .collect::<Result<Vec<_>>>()?;
+            scalar::assign(
+                scalar::value(
+                    &aggregate.expression,
+                    Some(&projection.data_type),
+                    &AggregateScalarRow {
+                        aggregate,
+                        group: Some((&parts, rows.first().copied())),
+                    },
+                    &aggregate.parameters,
+                )?,
+                &projection.data_type,
+            )
+        }
     }
 }
 
@@ -8289,7 +9203,8 @@ fn charge_query_operator_bytes(charged: &mut usize, bytes: usize) -> Result<()> 
     *charged = charged.saturating_add(bytes);
     if *charged > budget {
         return Err(GaussError::SqlLimitExceeded(format!(
-            "SQL operator memory budget exceeds {budget} bytes"
+            "{} {budget} bytes",
+            messages::SQL_OPERATOR_MEMORY_PREFIX
         )));
     }
     Ok(())
@@ -8309,7 +9224,8 @@ fn query_operator_row_charge(row: &[RelationalValue]) -> Result<usize> {
     };
     serde_json::to_writer(&mut counter, row).map_err(|error| {
         GaussError::SqlLimitExceeded(format!(
-            "SQL operator memory budget exceeds {budget} bytes: {error}"
+            "{} {budget} bytes: {error}",
+            messages::SQL_OPERATOR_MEMORY_PREFIX
         ))
     })?;
     let fixed = std::mem::size_of_val(row);
@@ -8368,106 +9284,190 @@ fn query_source<'a>(
     ))
 }
 
+/// Identities of the visible rows that satisfy `selection`. Each row is
+/// decoded to evaluate the predicate and dropped again: only its identity is
+/// retained and charged, so neither the row width nor (up to the identity
+/// budget) the number of matches is bounded by the operator budget. The
+/// caller re-reads each image, one at a time, when it applies the change.
+#[allow(clippy::too_many_arguments)]
 fn mutation_candidates(
     state: &RelationalState,
     factor: &TableFactor,
     selection: Option<&Expr>,
     parameters: &[RelationalValue],
-    parameter_cursor: usize,
     snapshot: u64,
-) -> Result<Vec<(u64, RowValues)>> {
+    definition: &TableDefinition,
+    subqueries: &DmlSubqueries,
+) -> Result<Vec<u64>> {
+    let matches = |expression: Option<&Expr>, values: &[RelationalValue]| {
+        predicate_matches(
+            expression, definition, values, parameters, &mut 0, subqueries,
+        )
+    };
     let table_name = table_factor_name(factor)?;
     let table = state
         .tables
         .get(&table_name)
         .ok_or_else(|| invalid(format!("table {table_name} does not exist")))?;
-    let probe = indexed_selection_probe(
-        state,
-        snapshot,
-        factor,
-        selection,
-        parameters,
-        parameter_cursor,
-    )?;
+    let probe = indexed_selection_probe(state, factor, selection, parameters)?;
     let mut candidates = Vec::new();
     let mut charged = 0;
+    // Twice the identity: a growing Vec can hold up to double its length.
+    let mut retain = |candidates: &mut Vec<u64>, row_id| {
+        charge_query_operator_bytes(&mut charged, 2 * size_of::<u64>())?;
+        candidates.push(row_id);
+        Ok::<_, GaussError>(())
+    };
     let Some(probe) = probe else {
         for row in row_security::visible_rows(table, snapshot, state.request_identity.as_deref()) {
             check_sql_cancelled()?;
             let (row_id, values) = row?;
-            charge_query_operator_row(&mut charged, &values)?;
-            candidates.push((row_id, values));
+            if matches(selection, &values)? {
+                retain(&mut candidates, row_id)?;
+            }
         }
         return Ok(candidates);
-    };
-    let Some(key) = probe.key else {
-        return Ok(Vec::new());
     };
     let index = table
         .indexes
         .get(&probe.columns)
         .ok_or_else(|| invalid("missing scalar index"))?;
-    for entry in index.entries(&table.index_segments, snapshot, Some(&key))? {
-        check_sql_cancelled()?;
-        let (_, row_id) = entry?;
-        if let Some(version) =
-            row_security::visible(table, row_id, snapshot, state.request_identity.as_deref())?
-        {
-            charge_query_operator_row(&mut charged, &version.values)?;
-            candidates.push((row_id, version.values));
+    for (key, value) in &probe.keys {
+        for entry in index.entries(&table.index_segments, snapshot, Some(key))? {
+            check_sql_cancelled()?;
+            let (_, row_id) = entry?;
+            let Some(version) =
+                row_security::visible(table, row_id, snapshot, state.request_identity.as_deref())?
+            else {
+                continue;
+            };
+            if compare_values(&version.values[probe.column], value) != Some(Ordering::Equal) {
+                continue;
+            }
+            let mut residual = true;
+            for conjunct in &probe.residual {
+                if !matches(Some(conjunct), &version.values)? {
+                    residual = false;
+                    break;
+                }
+            }
+            if residual {
+                retain(&mut candidates, row_id)?;
+            }
         }
     }
     Ok(candidates)
 }
 
-fn indexed_selection_probe(
+/// The current image of a mutation candidate. The statement has not changed
+/// it yet: candidates are distinct and each is changed once.
+fn mutation_candidate_values(
     state: &RelationalState,
-    _snapshot: u64,
+    table_name: &str,
+    row_id: u64,
+    snapshot: u64,
+) -> Result<RowValues> {
+    let table = state
+        .tables
+        .get(table_name)
+        .ok_or_else(|| invalid(format!("table {table_name} does not exist")))?;
+    Ok(
+        row_security::visible(table, row_id, snapshot, state.request_identity.as_deref())?
+            .ok_or_else(|| invalid(format!("row {row_id} of {table_name} is no longer visible")))?
+            .values,
+    )
+}
+
+/// The probe term of a WHERE: the first equality, else the first IN list, on
+/// a column with a single-column index. Shared with EXPLAIN.
+fn probe_term<'e>(table: &TableState, conjuncts: &[&'e Expr]) -> Option<ProbeTerm<'e>> {
+    conjuncts
+        .iter()
+        .enumerate()
+        .filter_map(|(conjunct, expression)| {
+            let (column, operands) = match expression {
+                Expr::BinaryOp {
+                    left,
+                    op: BinaryOperator::Eq,
+                    right,
+                } => {
+                    if expression_column_name(left).is_ok() {
+                        (&**left, vec![&**right])
+                    } else {
+                        (&**right, vec![&**left])
+                    }
+                }
+                Expr::In {
+                    expr,
+                    target: InTarget::List(list),
+                    negated: false,
+                    global: false,
+                } if !list.is_empty() => (&**expr, list.iter().collect()),
+                _ => return None,
+            };
+            let column = expression_column_name(column).ok()?;
+            // A computed operand (`col = COALESCE($1, col)`) may read the row,
+            // so it is not a probe key; the predicate evaluates it per row.
+            if operands.iter().any(|operand| {
+                expression_column_name(operand).is_ok() || scalar::is_computed(operand)
+            }) || !table.indexes.contains_key(std::slice::from_ref(&column))
+            {
+                return None;
+            }
+            Some(ProbeTerm {
+                conjunct,
+                column,
+                operands,
+            })
+        })
+        .min_by_key(|term| term.operands.len() > 1)
+}
+
+fn indexed_selection_probe<'e>(
+    state: &RelationalState,
     factor: &TableFactor,
-    selection: Option<&Expr>,
+    selection: Option<&'e Expr>,
     parameters: &[RelationalValue],
-    parameter_cursor: usize,
-) -> Result<Option<IndexedSelectionProbe>> {
-    let Some(Expr::BinaryOp { left, op, right }) = selection else {
+) -> Result<Option<IndexedSelectionProbe<'e>>> {
+    let Some(selection) = selection else {
         return Ok(None);
     };
-    if *op != BinaryOperator::Eq {
-        return Ok(None);
-    }
     let table_name = table_factor_name(factor)?;
     let table = state
         .tables
         .get(&table_name)
         .ok_or_else(|| invalid(format!("table {table_name} does not exist")))?;
-    let (column_expression, value_expression) = if expression_column_name(left).is_ok() {
-        (&**left, &**right)
-    } else if expression_column_name(right).is_ok() {
-        (&**right, &**left)
-    } else {
+    let mut conjuncts = Vec::new();
+    split_conjuncts(selection, &mut conjuncts);
+    let Some(term) = probe_term(table, &conjuncts) else {
         return Ok(None);
     };
-    if expression_column_name(value_expression).is_ok() {
-        return Ok(None);
-    }
-    let column = expression_column_name(column_expression)?;
-    let columns = vec![column.clone()];
-    if !table.indexes.contains_key(&columns) {
-        return Ok(None);
-    }
-    let index = column_index(&table.definition, &column)?;
-    let mut parameter_cursor = parameter_cursor;
-    let value = expression_value(
-        value_expression,
-        &table.definition.columns[index].data_type,
-        parameters,
-        &mut parameter_cursor,
-    )?;
-    let key = table
+    let column = column_index(&table.definition, &term.column)?;
+    let data_type = &table.definition.columns[column].data_type;
+    let columns = vec![term.column];
+    let index = table
         .indexes
         .get(&columns)
-        .expect("indexed selection checked membership")
-        .key(&[&value])?;
-    Ok(Some(IndexedSelectionProbe { columns, key }))
+        .expect("probe term checked index membership");
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(term.operands.len())
+        .map_err(|_| sql_overloaded())?;
+    for operand in term.operands {
+        check_sql_cancelled()?;
+        let value = expression_value(operand, data_type, parameters, &mut 0)?;
+        if let Some(key) = index.key(&[&value])? {
+            keys.push((key, value));
+        }
+    }
+    keys.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    keys.dedup_by(|left, right| left.0 == right.0);
+    conjuncts.remove(term.conjunct);
+    Ok(Some(IndexedSelectionProbe {
+        columns,
+        column,
+        keys,
+        residual: conjuncts,
+    }))
 }
 
 fn apply_join(
@@ -8681,6 +9681,14 @@ fn query_predicate_result(
             )?
             .map(|value| !value))
         }
+        _ if scalar::is_computed_predicate(expression) => scalar::predicate(
+            expression,
+            &scalar::QueryScalarRow {
+                columns,
+                row: Some(row),
+            },
+            parameters,
+        ),
         Expr::Exists { subquery, negated } => {
             let SqlResult::Rows { rows, .. } =
                 execute_query(state, snapshot, subquery, parameters)?
@@ -8801,6 +9809,31 @@ fn query_predicate_result(
             parameters,
             cursor,
         ),
+        Expr::Like {
+            negated,
+            any: false,
+            expr,
+            pattern,
+            escape_char,
+        }
+        | Expr::ILike {
+            negated,
+            any: false,
+            expr,
+            pattern,
+            escape_char,
+        } => {
+            let index = query_column_index(columns, expr)?;
+            like_predicate(
+                &row[index],
+                pattern,
+                escape_char.as_deref(),
+                matches!(expression, Expr::ILike { .. }),
+                *negated,
+                parameters,
+                cursor,
+            )
+        }
         _ => Err(unsupported("predicate expression is outside relational v1")),
     }
 }
@@ -8872,6 +9905,7 @@ fn between_predicate(
 fn query_projection(
     columns: &[QueryColumn],
     projection: &[SelectItem],
+    parameters: &[RelationalValue],
 ) -> Result<Vec<QueryProjection>> {
     let mut output = Vec::new();
     for item in projection {
@@ -8902,13 +9936,16 @@ fn query_projection(
                 }
             }
             SelectItem::UnnamedExpr(expression) => {
-                output.push(projection_expression(columns, expression, None)?);
+                output.push(projection_expression(
+                    columns, expression, None, parameters,
+                )?);
             }
             SelectItem::ExprWithAlias { expr, alias } => {
                 output.push(projection_expression(
                     columns,
                     expr,
                     Some(normalize_ident(&alias.value)),
+                    parameters,
                 )?);
             }
             _ => {
@@ -8936,12 +9973,18 @@ fn query_projection_with_subqueries(
                 (expr, Some(normalize_ident(&alias.value)))
             }
             _ => {
-                output.extend(query_projection(columns, std::slice::from_ref(item))?);
+                output.extend(query_projection(
+                    columns,
+                    std::slice::from_ref(item),
+                    parameters,
+                )?);
                 continue;
             }
         };
         let Expr::Subquery(subquery) = expression else {
-            output.push(projection_expression(columns, expression, alias)?);
+            output.push(projection_expression(
+                columns, expression, alias, parameters,
+            )?);
             continue;
         };
         let SqlResult::Rows {
@@ -8975,6 +10018,7 @@ fn projection_expression(
     columns: &[QueryColumn],
     expression: &Expr,
     alias: Option<String>,
+    parameters: &[RelationalValue],
 ) -> Result<QueryProjection> {
     if let Some((namespace, id_column)) = record_ref_projection(columns, expression)? {
         return Ok(QueryProjection {
@@ -8986,12 +10030,58 @@ fn projection_expression(
             data_type: RelationalType::RecordRef { namespace },
         });
     }
+    if !matches!(
+        expression,
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_)
+    ) {
+        return computed_projection(columns, expression, alias, parameters);
+    }
     let index = query_column_index(columns, expression)?;
     Ok(QueryProjection {
         source: QueryProjectionSource::Column(index),
         name: alias.unwrap_or_else(|| columns[index].name.clone()),
         data_type: columns[index].data_type.clone(),
     })
+}
+
+/// A select-list expression other than a column: a literal, parameter,
+/// scalar function, `CASE`, arithmetic or boolean test. PostgreSQL names an
+/// unaliased function after the function and anything else `?column?`.
+fn computed_projection(
+    columns: &[QueryColumn],
+    expression: &Expr,
+    alias: Option<String>,
+    parameters: &[RelationalValue],
+) -> Result<QueryProjection> {
+    let planning = scalar::QueryScalarRow { columns, row: None };
+    let data_type =
+        scalar::scalar_type(expression, &planning, parameters)?.unwrap_or(RelationalType::Text);
+    let name = alias.unwrap_or_else(|| projection_default_name(expression));
+    Ok(QueryProjection {
+        source: QueryProjectionSource::Expression(Box::new(ProjectedExpression {
+            expression: expression.clone(),
+            columns: columns.to_vec(),
+            parameters: parameters.to_vec(),
+        })),
+        name,
+        data_type,
+    })
+}
+
+fn projection_default_name(expression: &Expr) -> String {
+    match expression {
+        Expr::Function(function) => function
+            .name
+            .0
+            .last()
+            .map(|part| normalize_ident(&part.to_string()))
+            .unwrap_or_else(|| "?column?".to_string()),
+        Expr::Nested(inner) => projection_default_name(inner),
+        Expr::Case { .. } => "case".to_string(),
+        Expr::Substring { .. } => "substring".to_string(),
+        Expr::Trim { .. } => "btrim".to_string(),
+        _ => "?column?".to_string(),
+    }
 }
 
 fn record_ref_projection(
@@ -9635,6 +10725,12 @@ fn expression_value(
             }
             value
         }
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+            return Err(unsupported(format!(
+                "column {expression} is not in scope; correlated subqueries are outside \
+                 relational v1 (rewrite as NOT IN (SELECT ...) or LEFT JOIN ... IS NULL)"
+            )));
+        }
         _ => {
             return Err(unsupported(
                 "expression is outside the scalar relational v1 subset",
@@ -9780,8 +10876,113 @@ fn predicate_matches(
     row: &[RelationalValue],
     parameters: &[RelationalValue],
     cursor: &mut usize,
+    subqueries: &DmlSubqueries,
 ) -> Result<bool> {
-    Ok(predicate_result(expression, definition, row, parameters, cursor)?.unwrap_or(false))
+    Ok(
+        predicate_result(expression, definition, row, parameters, cursor, subqueries)?
+            .unwrap_or(false),
+    )
+}
+
+/// Uncorrelated subqueries of an UPDATE/DELETE predicate, evaluated once
+/// against the statement snapshot before any row changes (PostgreSQL reads
+/// the pre-statement state; this also keeps a self-referencing
+/// `DELETE … WHERE id IN (SELECT id FROM same_table …)` well defined).
+#[derive(Default)]
+struct DmlSubqueries(Vec<(*const Query, DmlSubquery)>);
+
+enum DmlSubquery {
+    Values(Vec<RelationalValue>),
+    Exists(bool),
+}
+
+impl DmlSubqueries {
+    fn get(&self, query: &Query) -> Result<&DmlSubquery> {
+        self.0
+            .iter()
+            .find(|(candidate, _)| std::ptr::eq(*candidate, query))
+            .map(|(_, value)| value)
+            .ok_or_else(|| invalid("subquery was not materialized"))
+    }
+
+    fn collect(
+        state: &RelationalState,
+        snapshot: u64,
+        definition: &TableDefinition,
+        expression: Option<&Expr>,
+        parameters: &[RelationalValue],
+    ) -> Result<Self> {
+        let mut subqueries = Self::default();
+        if let Some(expression) = expression {
+            subqueries.walk(state, snapshot, definition, expression, parameters)?;
+        }
+        Ok(subqueries)
+    }
+
+    fn walk(
+        &mut self,
+        state: &RelationalState,
+        snapshot: u64,
+        definition: &TableDefinition,
+        expression: &Expr,
+        parameters: &[RelationalValue],
+    ) -> Result<()> {
+        match expression {
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::And | BinaryOperator::Or,
+                right,
+            } => {
+                self.walk(state, snapshot, definition, left, parameters)?;
+                self.walk(state, snapshot, definition, right, parameters)
+            }
+            Expr::UnaryOp { expr, .. } | Expr::Nested(expr) => {
+                self.walk(state, snapshot, definition, expr, parameters)
+            }
+            Expr::In {
+                expr,
+                target: InTarget::Subquery(subquery),
+                global: false,
+                ..
+            } => {
+                let index = column_index(definition, &expression_column_name(expr)?)?;
+                let SqlResult::Rows {
+                    column_types, rows, ..
+                } = execute_query(state, snapshot, subquery, parameters)?
+                else {
+                    return Err(unsupported("IN requires a read-only subquery"));
+                };
+                if column_types.len() != 1 || rows.iter().any(|candidate| candidate.len() != 1) {
+                    return Err(invalid("IN subquery must return exactly one column"));
+                }
+                if column_types[0] != definition.columns[index].data_type {
+                    return Err(invalid(
+                        "IN subquery column type does not match left operand",
+                    ));
+                }
+                let values = rows
+                    .into_iter()
+                    .map(|mut candidate| candidate.remove(0))
+                    .collect();
+                self.0
+                    .push((&**subquery as *const Query, DmlSubquery::Values(values)));
+                Ok(())
+            }
+            Expr::Exists { subquery, .. } => {
+                let SqlResult::Rows { rows, .. } =
+                    execute_query(state, snapshot, subquery, parameters)?
+                else {
+                    return Err(unsupported("EXISTS requires a read-only subquery"));
+                };
+                self.0.push((
+                    &**subquery as *const Query,
+                    DmlSubquery::Exists(!rows.is_empty()),
+                ));
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 fn predicate_result(
@@ -9790,21 +10991,32 @@ fn predicate_result(
     row: &[RelationalValue],
     parameters: &[RelationalValue],
     cursor: &mut usize,
+    subqueries: &DmlSubqueries,
 ) -> Result<Option<bool>> {
     let Some(expression) = expression else {
         return Ok(Some(true));
     };
     match expression {
         Expr::BinaryOp { left, op, right } if *op == BinaryOperator::And => Ok(sql_and(
-            predicate_result(Some(left), definition, row, parameters, cursor)?,
-            predicate_result(Some(right), definition, row, parameters, cursor)?,
+            predicate_result(Some(left), definition, row, parameters, cursor, subqueries)?,
+            predicate_result(Some(right), definition, row, parameters, cursor, subqueries)?,
         )),
         Expr::BinaryOp { left, op, right } if *op == BinaryOperator::Or => Ok(sql_or(
-            predicate_result(Some(left), definition, row, parameters, cursor)?,
-            predicate_result(Some(right), definition, row, parameters, cursor)?,
+            predicate_result(Some(left), definition, row, parameters, cursor, subqueries)?,
+            predicate_result(Some(right), definition, row, parameters, cursor, subqueries)?,
         )),
         Expr::UnaryOp { op, expr } if op.to_string().eq_ignore_ascii_case("not") => Ok(
-            predicate_result(Some(expr), definition, row, parameters, cursor)?.map(|value| !value),
+            predicate_result(Some(expr), definition, row, parameters, cursor, subqueries)?
+                .map(|value| !value),
+        ),
+        _ if scalar::is_computed_predicate(expression) => scalar::predicate(
+            expression,
+            &scalar::TableScalarRow {
+                definition,
+                row,
+                excluded: None,
+            },
+            parameters,
         ),
         Expr::In {
             expr,
@@ -9893,11 +11105,174 @@ fn predicate_result(
                 _ => Err(invalid("bare predicate column must be BOOLEAN")),
             }
         }
-        Expr::Nested(expression) => {
-            predicate_result(Some(expression), definition, row, parameters, cursor)
+        Expr::Nested(expression) => predicate_result(
+            Some(expression),
+            definition,
+            row,
+            parameters,
+            cursor,
+            subqueries,
+        ),
+        Expr::In {
+            expr,
+            target: InTarget::Subquery(subquery),
+            negated,
+            global: false,
+        } => {
+            let index = column_index(definition, &expression_column_name(expr)?)?;
+            let DmlSubquery::Values(values) = subqueries.get(subquery)? else {
+                return Err(invalid("IN subquery was materialized as EXISTS"));
+            };
+            Ok(in_list_predicate(&row[index], values, *negated))
+        }
+        Expr::Exists { subquery, negated } => {
+            let DmlSubquery::Exists(exists) = subqueries.get(subquery)? else {
+                return Err(invalid("EXISTS subquery was materialized as IN"));
+            };
+            Ok(Some(*exists != *negated))
+        }
+        Expr::Like {
+            negated,
+            any: false,
+            expr,
+            pattern,
+            escape_char,
+        }
+        | Expr::ILike {
+            negated,
+            any: false,
+            expr,
+            pattern,
+            escape_char,
+        } => {
+            let index = column_index(definition, &expression_column_name(expr)?)?;
+            like_predicate(
+                &row[index],
+                pattern,
+                escape_char.as_deref(),
+                matches!(expression, Expr::ILike { .. }),
+                *negated,
+                parameters,
+                cursor,
+            )
         }
         _ => Err(unsupported("predicate expression is outside relational v1")),
     }
+}
+
+/// `column [NOT] [I]LIKE pattern [ESCAPE e]` with PostgreSQL semantics: `%`
+/// matches any run of characters, `_` exactly one, and the escape character
+/// (backslash unless `ESCAPE` names another; `ESCAPE ''` disables it) makes
+/// the next character literal. NULL on either side yields NULL.
+fn like_predicate(
+    value: &RelationalValue,
+    pattern: &Expr,
+    escape: Option<&Expr>,
+    case_insensitive: bool,
+    negated: bool,
+    parameters: &[RelationalValue],
+    cursor: &mut usize,
+) -> Result<Option<bool>> {
+    let pattern = expression_value(pattern, &RelationalType::Text, parameters, cursor)?;
+    let escape = escape
+        .map(|escape| expression_value(escape, &RelationalType::Text, parameters, cursor))
+        .transpose()?;
+    like_values(value, &pattern, escape.as_ref(), case_insensitive, negated)
+}
+
+/// LIKE over already evaluated operands; `escape` is `None` when the query
+/// names no `ESCAPE` clause.
+fn like_values(
+    value: &RelationalValue,
+    pattern: &RelationalValue,
+    escape: Option<&RelationalValue>,
+    case_insensitive: bool,
+    negated: bool,
+) -> Result<Option<bool>> {
+    let escape = match escape {
+        None => Some('\\'),
+        Some(RelationalValue::Text(text)) => {
+            let mut chars = text.chars();
+            match (chars.next(), chars.next()) {
+                (None, _) => None,
+                (Some(character), None) => Some(character),
+                _ => return Err(invalid("LIKE ESCAPE must be a single character")),
+            }
+        }
+        Some(RelationalValue::Null) => return Ok(None),
+        Some(_) => return Err(invalid("LIKE ESCAPE must be TEXT")),
+    };
+    let (text, pattern) = match (value, pattern) {
+        (RelationalValue::Null, _) | (_, RelationalValue::Null) => return Ok(None),
+        (RelationalValue::Text(text), RelationalValue::Text(pattern)) => (text, pattern),
+        _ => return Err(invalid("LIKE requires a TEXT column and a TEXT pattern")),
+    };
+    let matched = if case_insensitive {
+        like_matches(&text.to_lowercase(), &pattern.to_lowercase(), escape)?
+    } else {
+        like_matches(text, pattern, escape)?
+    };
+    Ok(Some(matched != negated))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LikeToken {
+    Literal(char),
+    One,
+    Any,
+}
+
+fn like_matches(text: &str, pattern: &str, escape: Option<char>) -> Result<bool> {
+    let mut tokens = Vec::new();
+    let mut characters = pattern.chars();
+    while let Some(character) = characters.next() {
+        tokens.push(if Some(character) == escape {
+            LikeToken::Literal(
+                characters.next().ok_or_else(|| {
+                    invalid("LIKE pattern must not end with the escape character")
+                })?,
+            )
+        } else if character == '%' {
+            LikeToken::Any
+        } else if character == '_' {
+            LikeToken::One
+        } else {
+            LikeToken::Literal(character)
+        });
+    }
+    let text = text.chars().collect::<Vec<_>>();
+    // Greedy match with single backtrack point at the most recent `%`:
+    // linear in text length times pattern length, no recursion.
+    let (mut t, mut p) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p % 64 == 0 {
+            check_sql_cancelled()?;
+        }
+        match tokens.get(p) {
+            Some(LikeToken::Any) => {
+                star = Some((p, t));
+                p += 1;
+            }
+            Some(LikeToken::One) => {
+                t += 1;
+                p += 1;
+            }
+            Some(LikeToken::Literal(character)) if *character == text[t] => {
+                t += 1;
+                p += 1;
+            }
+            _ => match star {
+                Some((star_p, star_t)) => {
+                    p = star_p + 1;
+                    t = star_t + 1;
+                    star = Some((star_p, star_t + 1));
+                }
+                None => return Ok(false),
+            },
+        }
+    }
+    Ok(tokens[p..].iter().all(|token| *token == LikeToken::Any))
 }
 
 fn reverse_operator(operator: &BinaryOperator) -> BinaryOperator {
@@ -10464,7 +11839,11 @@ fn validate_mutations(
                 .iter()
                 .any(|index| matches!(row[*index], RelationalValue::Null))
             {
-                return Err(invalid("primary-key columns cannot be NULL"));
+                return Err(sql_violation(
+                    SqlErrorKind::NotNullViolation,
+                    None,
+                    "primary-key columns cannot be NULL",
+                ));
             }
             for (constraint, expression) in table
                 .definition
@@ -10473,10 +11852,14 @@ fn validate_mutations(
                 .zip(&check_expressions)
             {
                 if check_constraint_result(expression, &table.definition, &row)? == Some(false) {
-                    return Err(invalid(format!(
-                        "check constraint {} violated",
-                        constraint.name.as_deref().unwrap_or("<unnamed>")
-                    )));
+                    return Err(sql_violation(
+                        SqlErrorKind::CheckViolation,
+                        constraint.name.as_deref(),
+                        format!(
+                            "check constraint {} violated",
+                            constraint.name.as_deref().unwrap_or("<unnamed>")
+                        ),
+                    ));
                 }
             }
             for foreign_key in &table.definition.foreign_keys {
@@ -10496,10 +11879,14 @@ fn validate_mutations(
                     if foreign_key.match_kind == ForeignKeyMatch::Full
                         && null_count != local_indexes.len()
                     {
-                        return Err(invalid(format!(
-                            "foreign key {} violates MATCH FULL null semantics",
-                            foreign_key.name.as_deref().unwrap_or("<unnamed>")
-                        )));
+                        return Err(sql_violation(
+                            SqlErrorKind::ForeignKeyViolation,
+                            foreign_key.name.as_deref(),
+                            format!(
+                                "foreign key {} violates MATCH FULL null semantics",
+                                foreign_key.name.as_deref().unwrap_or("<unnamed>")
+                            ),
+                        ));
                     }
                     continue;
                 }
@@ -10523,10 +11910,14 @@ fn validate_mutations(
                     .lookup(&parent.index_segments, parent.index_snapshot, &values)?
                     .is_empty()
                 {
-                    return Err(invalid(format!(
-                        "foreign key {} violated",
-                        foreign_key.name.as_deref().unwrap_or("<unnamed>")
-                    )));
+                    return Err(sql_violation(
+                        SqlErrorKind::ForeignKeyViolation,
+                        foreign_key.name.as_deref(),
+                        format!(
+                            "foreign key {} violated",
+                            foreign_key.name.as_deref().unwrap_or("<unnamed>")
+                        ),
+                    ));
                 }
             }
             current_rows.push(StoredRow {
@@ -10588,10 +11979,14 @@ fn validate_mutations(
                         child.indexed_entries(&foreign_key.columns, &old_values)?
                         && children.next().transpose()?.is_some()
                     {
-                        return Err(invalid(format!(
-                            "foreign key {} violated",
-                            foreign_key.name.as_deref().unwrap_or("<unnamed>")
-                        )));
+                        return Err(sql_violation(
+                            SqlErrorKind::ForeignKeyViolation,
+                            foreign_key.name.as_deref(),
+                            format!(
+                                "foreign key {} violated",
+                                foreign_key.name.as_deref().unwrap_or("<unnamed>")
+                            ),
+                        ));
                     }
                 }
             }
@@ -10695,7 +12090,11 @@ fn validate_database(
                 .iter()
                 .any(|index| matches!(row[*index], RelationalValue::Null))
             {
-                return Err(invalid("primary-key columns cannot be NULL"));
+                return Err(sql_violation(
+                    SqlErrorKind::NotNullViolation,
+                    None,
+                    "primary-key columns cannot be NULL",
+                ));
             }
             for (constraint, expression) in table
                 .definition
@@ -10704,10 +12103,14 @@ fn validate_database(
                 .zip(&check_expressions)
             {
                 if check_constraint_result(expression, &table.definition, &row)? == Some(false) {
-                    return Err(invalid(format!(
-                        "check constraint {} violated",
-                        constraint.name.as_deref().unwrap_or("<unnamed>")
-                    )));
+                    return Err(sql_violation(
+                        SqlErrorKind::CheckViolation,
+                        constraint.name.as_deref(),
+                        format!(
+                            "check constraint {} violated",
+                            constraint.name.as_deref().unwrap_or("<unnamed>")
+                        ),
+                    ));
                 }
             }
         }
@@ -10777,10 +12180,14 @@ fn validate_database(
                     if foreign_key.match_kind == ForeignKeyMatch::Full
                         && null_count != local_indexes.len()
                     {
-                        return Err(invalid(format!(
-                            "foreign key {} violates MATCH FULL null semantics",
-                            foreign_key.name.as_deref().unwrap_or("<unnamed>")
-                        )));
+                        return Err(sql_violation(
+                            SqlErrorKind::ForeignKeyViolation,
+                            foreign_key.name.as_deref(),
+                            format!(
+                                "foreign key {} violates MATCH FULL null semantics",
+                                foreign_key.name.as_deref().unwrap_or("<unnamed>")
+                            ),
+                        ));
                     }
                     continue;
                 }
@@ -10796,10 +12203,14 @@ fn validate_database(
                     )?
                     .is_empty()
                 {
-                    return Err(invalid(format!(
-                        "foreign key {} violated",
-                        foreign_key.name.as_deref().unwrap_or("<unnamed>")
-                    )));
+                    return Err(sql_violation(
+                        SqlErrorKind::ForeignKeyViolation,
+                        foreign_key.name.as_deref(),
+                        format!(
+                            "foreign key {} violated",
+                            foreign_key.name.as_deref().unwrap_or("<unnamed>")
+                        ),
+                    ));
                 }
             }
         }
@@ -10815,10 +12226,11 @@ fn validate_unique_constraints(table: &TableState) -> Result<()> {
             ))
         })?;
         if entries.has_duplicates(&table.index_segments, table.index_snapshot)? {
-            return Err(invalid(format!(
-                "unique constraint {} violated",
-                constraint_name
-            )));
+            return Err(sql_violation(
+                SqlErrorKind::UniqueViolation,
+                Some(constraint_name.as_str()),
+                format!("unique constraint {constraint_name} violated"),
+            ));
         }
     }
     Ok(())
@@ -10841,10 +12253,11 @@ fn validate_updated_unique_constraints(table: &TableState, rows: &[StoredRow]) -
                 .map(|index| &row.values[*index])
                 .collect::<Vec<_>>();
             if entries.has_duplicate_key(&table.index_segments, table.index_snapshot, &values)? {
-                return Err(invalid(format!(
-                    "unique constraint {} violated",
-                    constraint_name
-                )));
+                return Err(sql_violation(
+                    SqlErrorKind::UniqueViolation,
+                    Some(constraint_name.as_str()),
+                    format!("unique constraint {constraint_name} violated"),
+                ));
             }
         }
     }
@@ -10885,7 +12298,11 @@ fn validate_row(definition: &TableDefinition, row: &[RelationalValue]) -> Result
     for (column, value) in definition.columns.iter().zip(row) {
         if matches!(value, RelationalValue::Null) {
             if !column.nullable {
-                return Err(invalid(format!("column {} cannot be NULL", column.name)));
+                return Err(sql_violation(
+                    SqlErrorKind::NotNullViolation,
+                    None,
+                    format!("column {} cannot be NULL", column.name),
+                ));
             }
         } else {
             validate_value(&column.data_type, value)?;
@@ -11925,38 +13342,127 @@ fn prepare_live_checkpoint_backings(
         .collect()
 }
 
+/// `captured` holds the tables this checkpoint was captured from, aligned with
+/// `checkpoint.tables`. With it, a table changed after the capture still gets
+/// its base: the changes committed since stay in the overlay. Without it (a
+/// newer checkpoint found on disk), such a table keeps its live state.
 fn install_checkpoint_backings(
     state: &mut RelationalState,
     checkpoint: &RelationalCheckpoint,
     backings: Vec<CheckpointTableBackings>,
     permit: catalog::WritePermit,
+    captured: Option<&[Arc<TableState>]>,
 ) -> bool {
     let Some(mut tables) = state.tables.begin_prepared(permit) else {
         metrics::counter!("chirondb_relational_checkpoint_install_deferred_total").increment(1);
         return false;
     };
-    for (persisted, backings) in checkpoint.tables.iter().zip(backings) {
+    for (position, (persisted, backings)) in checkpoint.tables.iter().zip(backings).enumerate() {
         let Some(table) = tables.get_mut(&persisted.definition.name) else {
             continue;
         };
-        if table.definition.table_id != persisted.definition.table_id {
-            continue;
-        }
-        if table.definition.as_ref() != &persisted.definition
-            || !table.rows.can_install_base(checkpoint.sequence)
+        if table.definition.table_id != persisted.definition.table_id
+            || table.definition.as_ref() != &persisted.definition
         {
             continue;
         }
-        let table = Arc::make_mut(table);
-        table.rows.install_base(backings.rows, checkpoint.sequence);
-        table.index_segments = backings.indexes;
-        table.index_snapshot = checkpoint.sequence;
-        // Prepared before manifest publication: installation does not fork
-        // an index catalog or allocate new index descriptors under pressure.
-        table.indexes = backings.scalar_indexes;
+        if table.rows.can_install_base(checkpoint.sequence) {
+            let table = Arc::make_mut(table);
+            table.rows.install_base(backings.rows, checkpoint.sequence);
+            table.index_segments = backings.indexes;
+            table.index_snapshot = checkpoint.sequence;
+            // Prepared before manifest publication: installation does not fork
+            // an index catalog or allocate new index descriptors under pressure.
+            table.indexes = backings.scalar_indexes;
+            metrics::counter!("chirondb_relational_checkpoint_table_installs_total", "overlay" => "none")
+                .increment(1);
+            continue;
+        }
+        let Some(source) = captured.and_then(|tables| tables.get(position)) else {
+            metrics::counter!("chirondb_relational_checkpoint_table_skips_total").increment(1);
+            continue;
+        };
+        match install_keeping_overlay(table, source, backings, checkpoint.sequence) {
+            Ok(Some(installed)) => {
+                *table = Arc::new(installed);
+                metrics::counter!("chirondb_relational_checkpoint_table_installs_total", "overlay" => "kept")
+                    .increment(1);
+            }
+            Ok(None) => {
+                metrics::counter!("chirondb_relational_checkpoint_table_skips_total").increment(1);
+            }
+            Err(error) => {
+                // The live table is untouched; the next checkpoint retries.
+                metrics::counter!("chirondb_relational_checkpoint_table_skips_total").increment(1);
+                tracing::warn!(table = %persisted.definition.name, %error,
+                    "relational checkpoint kept the live overlay of a changed table");
+            }
+        }
     }
     state.tables = tables.finish();
     true
+}
+
+fn indexed_values<'a>(version: &'a RowVersion, positions: &[usize]) -> Vec<&'a RelationalValue> {
+    positions
+        .iter()
+        .map(|position| &version.values[*position])
+        .collect()
+}
+
+/// The live table with the checkpoint base installed and every change since
+/// the capture kept in the row and index overlays, or `None` to keep it as is.
+/// Index overlays hold current membership on top of the disk index as of the
+/// base, so only rows whose versions changed after the capture can differ:
+/// each such row's membership at the capture is replaced by its current one.
+fn install_keeping_overlay(
+    live: &TableState,
+    captured: &TableState,
+    backings: CheckpointTableBackings,
+    sequence: u64,
+) -> Result<Option<TableState>> {
+    if captured.definition.table_id != live.definition.table_id {
+        return Ok(None);
+    }
+    let Some((rows, kept)) =
+        live.rows
+            .with_base_keeping_overlay(backings.rows, sequence, &captured.rows)?
+    else {
+        return Ok(None);
+    };
+    let mut indexes = backings.scalar_indexes;
+    if !indexes.is_empty() && !kept.is_empty() {
+        for (columns, index) in indexes.iter_mut()? {
+            let positions = columns
+                .iter()
+                .map(|column| column_index(&live.definition, column))
+                .collect::<Result<Vec<_>>>()?;
+            for id in &kept {
+                check_sql_cancelled()?;
+                let (at, now) = live.rows.current_at_and_now(*id, sequence);
+                let before = at.map(|version| indexed_values(version, &positions));
+                let after = now.map(|version| indexed_values(version, &positions));
+                let key = |values: &Option<Vec<&RelationalValue>>| {
+                    values.as_ref().map(|values| index.key(values)).transpose()
+                };
+                if key(&before)?.flatten() == key(&after)?.flatten() {
+                    continue;
+                }
+                if let Some(before) = &before {
+                    index.set(*id, before, false)?;
+                }
+                if let Some(after) = &after {
+                    index.set(*id, after, true)?;
+                }
+            }
+        }
+    }
+    let mut installed = live.clone();
+    installed.rows = rows;
+    installed.index_segments = backings.indexes;
+    installed.index_snapshot = sequence;
+    installed.indexes = indexes;
+    Ok(Some(installed))
 }
 
 fn cleanup_unreferenced_checkpoint_segments(
@@ -12576,22 +14082,17 @@ fn query_uses_scalar_index(state: &RelationalState, query: &Query) -> Result<boo
     if select.from.len() != 1 || !select.from[0].joins.is_empty() {
         return Ok(false);
     }
-    let Some(Expr::BinaryOp { left, op, right }) = select.selection.as_ref() else {
+    let Some(selection) = select.selection.as_ref() else {
         return Ok(false);
-    };
-    if *op != BinaryOperator::Eq {
-        return Ok(false);
-    }
-    let column = match (expression_column_name(left), expression_column_name(right)) {
-        (Ok(column), Err(_)) | (Err(_), Ok(column)) => column,
-        _ => return Ok(false),
     };
     let table_name = table_factor_name(&select.from[0].relation)?;
     let table = state
         .tables
         .get(&table_name)
         .ok_or_else(|| invalid(format!("table {table_name} does not exist")))?;
-    Ok(table.indexes.contains_key(&vec![column]))
+    let mut conjuncts = Vec::new();
+    split_conjuncts(selection, &mut conjuncts);
+    Ok(probe_term(table, &conjuncts).is_some())
 }
 
 fn is_ddl(statement: &Statement) -> bool {
@@ -12699,6 +14200,14 @@ fn value_key(value: &RelationalValue) -> String {
 
 fn invalid(message: impl Into<String>) -> GaussError {
     GaussError::InvalidRequest(message.into())
+}
+
+fn sql_violation(
+    kind: SqlErrorKind,
+    constraint: Option<&str>,
+    message: impl Into<String>,
+) -> GaussError {
+    SqlError::new(kind, constraint, message).into()
 }
 
 fn unsupported(message: impl Into<String>) -> GaussError {
@@ -13580,7 +15089,7 @@ mod tests {
         }
         let invalid_then_write = SqlExecutionRequest {
             statements: [
-                "SELECT id FROM ranking WHERE id + 1 = 2 ORDER BY id LIMIT 0",
+                "SELECT id FROM ranking WHERE unknown_fn(id) = 2 ORDER BY id LIMIT 0",
                 "INSERT INTO ranking VALUES (7, 1)",
             ]
             .into_iter()
@@ -13794,6 +15303,584 @@ mod tests {
                 assert_eq!(row[0], RelationalValue::Integer(id));
                 assert_eq!(row[1], RelationalValue::Text("x".repeat(8192)));
             }
+        });
+    }
+
+    fn integer_column(result: &SqlResult) -> Vec<i64> {
+        let SqlResult::Rows { rows, .. } = result else {
+            panic!("expected rows: {result:?}")
+        };
+        rows.iter()
+            .map(|row| match row[0] {
+                RelationalValue::Integer(id) => id,
+                ref other => panic!("unexpected id {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn closed_primary_key_ranges_walk_the_key_instead_of_sorting_the_table() {
+        // A full scan + sort of this table exceeds the 8 MiB SQL operator budget
+        // (20k rows still fit, 30k do not); a key walk touches only the range.
+        const ROWS: i64 = 30_000;
+        memory::with_storage_pool(1024 * 1024 * 1024, |_| {
+            let directory = tempdir().unwrap();
+            let journal = TransactionJournal::open(directory.path()).unwrap();
+            let engine = RelationalEngine::open(directory.path(), journal).unwrap();
+            engine
+                .execute(request(
+                    "CREATE TABLE big (id BIGINT PRIMARY KEY, bucket BIGINT NOT NULL, amount BIGINT NOT NULL)",
+                ))
+                .unwrap();
+            // Descending batches keep physical row ids out of key order.
+            for start in (0..ROWS / 1000).rev().map(|batch| batch * 1000) {
+                let tuples = (start..start + 1000)
+                    .map(|id| format!("({id},{},{})", id % 100, (id * 37) % 1_000_000))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                engine
+                    .execute(request(&format!("INSERT INTO big VALUES {tuples}")))
+                    .unwrap();
+            }
+            engine
+                .execute(request("CREATE INDEX big_bucket ON big (bucket)"))
+                .unwrap();
+            let select = "SELECT id, bucket, amount FROM big WHERE";
+            let cases: Vec<(String, Vec<i64>)> = vec![
+                (
+                    format!("{select} id >= 5000 AND id < 6000 ORDER BY id"),
+                    (5000..6000).collect(),
+                ),
+                (
+                    format!("{select} id > 5000 AND id <= 6000 ORDER BY id"),
+                    (5001..=6000).collect(),
+                ),
+                (
+                    format!("{select} id BETWEEN 5000 AND 6000 ORDER BY id"),
+                    (5000..=6000).collect(),
+                ),
+                (
+                    format!("{select} id >= 0 AND id < 100 ORDER BY id ASC"),
+                    (0..100).collect(),
+                ),
+                (
+                    format!("{select} id >= 5000 AND id < 6000 ORDER BY id LIMIT 10"),
+                    (5000..5010).collect(),
+                ),
+                (
+                    format!("{select} id > 5000 AND id <= 6000 ORDER BY id LIMIT 10"),
+                    (5001..5011).collect(),
+                ),
+                (
+                    format!("{select} id BETWEEN 5000 AND 6000 ORDER BY id LIMIT 10"),
+                    (5000..5010).collect(),
+                ),
+                (
+                    format!("{select} id >= 5000 AND id < 6000 ORDER BY id LIMIT 10 OFFSET 995"),
+                    (5995..6000).collect(),
+                ),
+                (
+                    format!("{select} id BETWEEN 5000 AND 6000 ORDER BY id LIMIT 3 OFFSET 20"),
+                    (5020..5023).collect(),
+                ),
+                (
+                    format!("{select} id > 5000 AND id <= 6000 ORDER BY id OFFSET 990"),
+                    (5991..=6000).collect(),
+                ),
+                (
+                    format!("{select} id >= 7000 AND id < 7000 ORDER BY id"),
+                    vec![],
+                ),
+                (
+                    format!("{select} id BETWEEN 7000 AND 6000 ORDER BY id"),
+                    vec![],
+                ),
+                (
+                    format!("{select} id >= 5000 AND id < 6000 ORDER BY id LIMIT 5 OFFSET 2000"),
+                    vec![],
+                ),
+                (
+                    format!("{select} id >= {ROWS} AND id < {} ORDER BY id", ROWS + 500),
+                    vec![],
+                ),
+                (
+                    format!(
+                        "{select} id > {} AND id <= {} ORDER BY id",
+                        ROWS - 10,
+                        ROWS * 2
+                    ),
+                    (ROWS - 9..ROWS).collect(),
+                ),
+                (format!("{select} id < 50 ORDER BY id"), (0..50).collect()),
+                (
+                    format!("{select} id >= {} ORDER BY id", ROWS - 50),
+                    (ROWS - 50..ROWS).collect(),
+                ),
+                (
+                    format!(
+                        "{select} (id >= 10 AND id >= 20) AND id < 40 AND id <= 30 ORDER BY id"
+                    ),
+                    (20..=30).collect(),
+                ),
+            ];
+            for (sql, expected) in cases {
+                rows::VISIBLE_ROW_SCANS.with(|scans| scans.set(0));
+                let response = engine.execute(request(&sql)).unwrap_or_else(|error| {
+                    panic!("{sql}: {error}");
+                });
+                let SqlResult::Rows { rows, .. } = &response.response.results[0] else {
+                    panic!("{sql}: expected rows")
+                };
+                let actual = rows
+                    .iter()
+                    .map(|row| match row.as_slice() {
+                        [
+                            RelationalValue::Integer(id),
+                            RelationalValue::Integer(bucket),
+                            RelationalValue::Integer(amount),
+                        ] => {
+                            assert_eq!((*bucket, *amount), (id % 100, (id * 37) % 1_000_000));
+                            *id
+                        }
+                        other => panic!("{sql}: unexpected row {other:?}"),
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected, "{sql}");
+                assert_eq!(
+                    rows::VISIBLE_ROW_SCANS.with(|scans| scans.get()),
+                    0,
+                    "{sql} scanned the table"
+                );
+            }
+            // Without ORDER BY a closed range takes the same bounded walk.
+            rows::VISIBLE_ROW_SCANS.with(|scans| scans.set(0));
+            let response = engine
+                .execute(request(&format!("{select} id >= 5000 AND id < 6000")))
+                .unwrap();
+            let mut unordered = integer_column(&response.response.results[0]);
+            unordered.sort_unstable();
+            assert_eq!(unordered, (5000..6000).collect::<Vec<_>>());
+            assert_eq!(rows::VISIBLE_ROW_SCANS.with(|scans| scans.get()), 0);
+        });
+    }
+
+    #[test]
+    fn primary_key_range_walk_matches_the_full_scan_plan_for_seeded_ranges() {
+        let directory = tempdir().unwrap();
+        let open = || {
+            let journal = TransactionJournal::open(directory.path()).unwrap();
+            RelationalEngine::open(directory.path(), journal).unwrap()
+        };
+        let engine = open();
+        engine
+            .execute(request(
+                "CREATE TABLE ranged (id BIGINT PRIMARY KEY, bucket BIGINT NOT NULL)",
+            ))
+            .unwrap();
+        // Even ids 0..600 inserted out of key order, half checkpointed to disk,
+        // then overlay updates, deletes and inserts on top.
+        let mut seed = 0x5eed_u64;
+        let mut next = |bound: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % bound
+        };
+        let mut ids = (0..300).map(|id| id * 2).collect::<Vec<i64>>();
+        for index in (1..ids.len()).rev() {
+            ids.swap(index, next(index as u64 + 1) as usize);
+        }
+        let insert = |ids: &[i64]| {
+            let tuples = ids
+                .iter()
+                .map(|id| format!("({id},{})", id % 7))
+                .collect::<Vec<_>>()
+                .join(",");
+            engine
+                .execute(request(&format!("INSERT INTO ranged VALUES {tuples}")))
+                .unwrap();
+        };
+        insert(&ids[..150]);
+        engine.checkpoint().unwrap();
+        drop(engine);
+        let engine = open();
+        let insert = |ids: &[i64]| {
+            let tuples = ids
+                .iter()
+                .map(|id| format!("({id},{})", id % 7))
+                .collect::<Vec<_>>()
+                .join(",");
+            engine
+                .execute(request(&format!("INSERT INTO ranged VALUES {tuples}")))
+                .unwrap();
+        };
+        insert(&ids[150..]);
+        engine
+            .execute(request("DELETE FROM ranged WHERE id >= 100 AND id < 140"))
+            .unwrap();
+        engine
+            .execute(request("UPDATE ranged SET bucket = 99 WHERE id = 200"))
+            .unwrap();
+        insert(&[101, 103, 599, 601]);
+
+        let lower_ops = ["", ">", ">="];
+        let upper_ops = ["", "<", "<="];
+        for _ in 0..400 {
+            let mut predicates = Vec::new();
+            let mut parameters = Vec::new();
+            let bound = |parameters: &mut Vec<RelationalValue>, value: i64, literal: bool| {
+                if literal && value >= 0 {
+                    value.to_string()
+                } else {
+                    parameters.push(RelationalValue::Integer(value));
+                    format!("${}", parameters.len())
+                }
+            };
+            let (mut has_lower, mut has_upper) = (false, false);
+            if next(4) == 0 {
+                let low = next(640) as i64 - 20;
+                let high = low + next(120) as i64 - 10;
+                let low = bound(&mut parameters, low, next(2) == 0);
+                let high = bound(&mut parameters, high, next(2) == 0);
+                predicates.push(format!("id BETWEEN {low} AND {high}"));
+                (has_lower, has_upper) = (true, true);
+            } else {
+                for _ in 0..1 + next(2) {
+                    let lower = lower_ops[next(3) as usize];
+                    if !lower.is_empty() {
+                        let value = next(640) as i64 - 20;
+                        let value = bound(&mut parameters, value, next(2) == 0);
+                        predicates.push(format!("id {lower} {value}"));
+                        has_lower = true;
+                    }
+                    let upper = upper_ops[next(3) as usize];
+                    if !upper.is_empty() {
+                        let value = next(640) as i64 - 20;
+                        let value = bound(&mut parameters, value, next(2) == 0);
+                        predicates.push(format!("id {upper} {value}"));
+                        has_upper = true;
+                    }
+                }
+            }
+            let ordered = next(4) != 0;
+            let limit = (ordered && next(2) == 0).then(|| 1 + next(40));
+            let offset = (limit.is_some() && next(2) == 0).then(|| next(30));
+            let mut tail = String::new();
+            if ordered {
+                tail.push_str(" ORDER BY id");
+            }
+            if let Some(limit) = limit {
+                tail.push_str(&format!(" LIMIT {limit}"));
+            }
+            if let Some(offset) = offset {
+                tail.push_str(&format!(" OFFSET {offset}"));
+            }
+            let fast_where = if predicates.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", predicates.join(" AND "))
+            };
+            // A non-key conjunct (always true) keeps the reference on the old plan.
+            let mut reference_predicates = predicates.clone();
+            reference_predicates.push("bucket >= 0".into());
+            let fast = format!("SELECT id, bucket FROM ranged{fast_where}{tail}");
+            let reference = format!(
+                "SELECT id, bucket FROM ranged WHERE {}{tail}",
+                reference_predicates.join(" AND ")
+            );
+            let run = |sql: &str| {
+                let mut statement = request(sql);
+                statement.statements[0].parameters = parameters.clone();
+                rows::VISIBLE_ROW_SCANS.with(|scans| scans.set(0));
+                let result = engine.execute(statement).unwrap_or_else(|error| {
+                    panic!("{sql} {parameters:?}: {error}");
+                });
+                let SqlResult::Rows { rows, .. } = &result.response.results[0] else {
+                    panic!("{sql}: expected rows")
+                };
+                let mut rows = rows.clone();
+                if !ordered {
+                    rows.sort_by(|left, right| {
+                        compare_values(&left[0], &right[0]).unwrap_or(Ordering::Equal)
+                    });
+                }
+                (rows, rows::VISIBLE_ROW_SCANS.with(|scans| scans.get()))
+            };
+            let (expected, reference_scans) = run(&reference);
+            let (actual, fast_scans) = run(&fast);
+            assert_eq!(actual, expected, "{fast} {parameters:?}");
+            assert!(reference_scans > 0, "{reference} must use the old plan");
+            let walked = if ordered {
+                limit.is_some() || has_lower || has_upper
+            } else {
+                has_upper
+            };
+            assert_eq!(fast_scans == 0, walked, "{fast} {parameters:?}");
+        }
+    }
+
+    /// `records (id, bucket, amount)` with rows i -> (i, i % 100, (i * 37) % 1e6),
+    /// an index on `bucket`, checkpointed and reopened so every row, locator
+    /// and index entry is read from disk segments.
+    fn disk_bucket_table(rows: i64) -> (tempfile::TempDir, Arc<RelationalEngine>) {
+        let directory = tempdir().unwrap();
+        let journal = TransactionJournal::open(directory.path()).unwrap();
+        let engine = RelationalEngine::open(directory.path(), journal).unwrap();
+        engine
+            .execute(request(
+                "CREATE TABLE records (id BIGINT PRIMARY KEY, bucket BIGINT NOT NULL, amount BIGINT NOT NULL)",
+            ))
+            .unwrap();
+        for start in (0..rows).step_by(1000) {
+            let tuples = (start..(start + 1000).min(rows))
+                .map(|id| format!("({id},{},{})", id % 100, (id * 37) % 1_000_000))
+                .collect::<Vec<_>>()
+                .join(",");
+            engine
+                .execute(request(&format!("INSERT INTO records VALUES {tuples}")))
+                .unwrap();
+        }
+        engine
+            .execute(request("CREATE INDEX records_bucket ON records (bucket)"))
+            .unwrap();
+        engine.checkpoint().unwrap();
+        drop(engine);
+        let journal = TransactionJournal::open(directory.path()).unwrap();
+        let reopened = RelationalEngine::open(directory.path(), journal).unwrap();
+        (directory, reopened)
+    }
+
+    /// Rows, segment frames read and point row resolutions for one query.
+    fn measured_rows(
+        engine: &RelationalEngine,
+        sql: &str,
+    ) -> (Vec<Vec<RelationalValue>>, usize, usize) {
+        segment::FRAMES_READ.with(|frames| frames.set(0));
+        rows::ROW_RESOLUTIONS.with(|resolutions| resolutions.set(0));
+        let response = engine.execute(request(sql)).unwrap().response;
+        let frames = segment::FRAMES_READ.with(|frames| frames.get());
+        let resolutions = rows::ROW_RESOLUTIONS.with(|resolutions| resolutions.get());
+        let SqlResult::Rows { rows, .. } = &response.results[0] else {
+            panic!("{sql}: expected rows")
+        };
+        (rows.clone(), frames, resolutions)
+    }
+
+    #[test]
+    fn indexed_equality_primary_page_work_is_bounded_by_the_page() {
+        // Bound, independent of table size N: the query reads one index frame
+        // per equality candidate (the cheap membership scan), then walks the
+        // primary key only until LIMIT rows match (bucket density 1/100, so
+        // about 100 * LIMIT key entries) and resolves exactly LIMIT rows, each
+        // at most one sparse stride of locator frames plus its row frame.
+        const LIMIT: usize = 10;
+        const BOUND: usize = 100 * LIMIT + LIMIT * (128 + 2) + 64;
+        memory::with_storage_pool(1024 * 1024 * 1024, |_| {
+            let mut measured = Vec::new();
+            for rows in [2_000_i64, 20_000] {
+                let (_directory, engine) = disk_bucket_table(rows);
+                let bucket = 7;
+                let (actual, frames, resolutions) = measured_rows(
+                    &engine,
+                    &format!(
+                        "SELECT id, amount FROM records WHERE bucket = {bucket} ORDER BY id LIMIT {LIMIT}"
+                    ),
+                );
+                let expected = (bucket..rows)
+                    .step_by(100)
+                    .take(LIMIT)
+                    .map(|id| {
+                        vec![
+                            RelationalValue::Integer(id),
+                            RelationalValue::Integer((id * 37) % 1_000_000),
+                        ]
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected, "{rows} rows");
+                let candidates = usize::try_from(rows / 100).unwrap();
+                eprintln!(
+                    "rows={rows} candidates={candidates} frames={frames} resolutions={resolutions} bound={}",
+                    candidates + BOUND
+                );
+                measured.push((rows, candidates, frames, resolutions));
+            }
+            for (rows, candidates, frames, resolutions) in measured {
+                assert_eq!(resolutions, LIMIT, "{rows} rows: resolved rows");
+                assert!(
+                    frames <= candidates + BOUND,
+                    "{rows} rows: {frames} frames exceeds {candidates} + {BOUND}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn indexed_equality_primary_page_matches_the_general_plan() {
+        memory::with_storage_pool(1024 * 1024 * 1024, |_| {
+            let directory = tempdir().unwrap();
+            let journal = TransactionJournal::open(directory.path()).unwrap();
+            let engine = RelationalEngine::open(directory.path(), journal).unwrap();
+            engine
+                .execute(request(
+                    "CREATE TABLE seeded (id BIGINT PRIMARY KEY, bucket BIGINT NOT NULL, amount BIGINT NOT NULL)",
+                ))
+                .unwrap();
+            // Seeded LCG: shuffled primary keys keep row identities out of key
+            // order, and a seven-value bucket domain duplicates every key.
+            let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+            let mut next = move |modulo: u64| {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (seed >> 33) % modulo
+            };
+            let mut ids = (0..1_500_i64).map(|id| id * 3).collect::<Vec<_>>();
+            for index in (1..ids.len()).rev() {
+                ids.swap(index, usize::try_from(next(index as u64 + 1)).unwrap());
+            }
+            for chunk in ids.chunks(250) {
+                let tuples = chunk
+                    .iter()
+                    .map(|id| format!("({id},{},{})", next(7), next(1000)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                engine
+                    .execute(request(&format!("INSERT INTO seeded VALUES {tuples}")))
+                    .unwrap();
+            }
+            engine
+                .execute(request("CREATE INDEX seeded_bucket ON seeded (bucket)"))
+                .unwrap();
+            engine.checkpoint().unwrap();
+            drop(engine);
+            let journal = TransactionJournal::open(directory.path()).unwrap();
+            let engine = RelationalEngine::open(directory.path(), journal).unwrap();
+            let run = |sql: &str, parameters: &[RelationalValue]| {
+                let mut statement = request(sql);
+                statement.statements[0].parameters = parameters.to_vec();
+                rows::ROW_RESOLUTIONS.with(|resolutions| resolutions.set(0));
+                let response = engine
+                    .execute(statement)
+                    .unwrap_or_else(|error| panic!("{sql}: {error}"))
+                    .response;
+                let resolutions = rows::ROW_RESOLUTIONS.with(|resolutions| resolutions.get());
+                let SqlResult::Rows { rows, .. } = &response.results[0] else {
+                    panic!("{sql}: expected rows")
+                };
+                (rows.clone(), resolutions)
+            };
+            let check = |phase: &str| {
+                let mut walked = 0;
+                for bucket in [0, 3, 6, 9] {
+                    for predicate in [
+                        format!("bucket = {bucket}"),
+                        format!("{bucket} = bucket"),
+                        format!("bucket = {bucket} AND amount > 400"),
+                        format!("amount < 700 AND (bucket = {bucket})"),
+                        format!("bucket = {bucket} AND id >= 1200 AND id < 3600"),
+                        format!("bucket = {bucket} AND id > 4000"),
+                        "bucket = $1 AND amount >= $2".to_string(),
+                    ] {
+                        for (limit, offset) in
+                            [(1, 0), (3, 0), (10, 2), (10, 50), (5_000, 0), (7, 600)]
+                        {
+                            let parameters = [
+                                RelationalValue::Integer(bucket),
+                                RelationalValue::Integer(250),
+                            ];
+                            let tail = format!("LIMIT {limit} OFFSET {offset}");
+                            let fast = format!(
+                                "SELECT id, bucket, amount FROM seeded WHERE {predicate} ORDER BY id {tail}"
+                            );
+                            // Two sort keys keep the reference on the general top-k
+                            // plan, and `IN` keeps it off the index (a full scan).
+                            let reference = format!(
+                                "SELECT id, bucket, amount FROM seeded WHERE {} ORDER BY id, amount {tail}",
+                                predicate
+                                    .replace(
+                                        &format!("bucket = {bucket}"),
+                                        &format!("bucket IN ({bucket})")
+                                    )
+                                    .replace(
+                                        &format!("{bucket} = bucket"),
+                                        &format!("bucket IN ({bucket})")
+                                    )
+                                    .replace("bucket = $1", "bucket IN ($1)")
+                            );
+                            let indexed_reference = format!(
+                                "SELECT id, bucket, amount FROM seeded WHERE {predicate} ORDER BY id, amount {tail}"
+                            );
+                            let (expected, _) = run(&reference, &parameters);
+                            let (indexed, reference_resolutions) =
+                                run(&indexed_reference, &parameters);
+                            assert_eq!(indexed, expected, "{phase}: {indexed_reference}");
+                            let (actual, fast_resolutions) = run(&fast, &parameters);
+                            assert_eq!(actual, expected, "{phase}: {fast}");
+                            if fast_resolutions < reference_resolutions {
+                                walked += 1;
+                            }
+                        }
+                    }
+                }
+                assert!(walked > 0, "{phase}: the key walk never ran");
+            };
+            check("disk");
+            // Overlay tombstones, newer versions, bucket moves and new keys.
+            for sql in [
+                "DELETE FROM seeded WHERE id % 9 = 0",
+                "UPDATE seeded SET bucket = 3 WHERE id % 7 = 1",
+                "UPDATE seeded SET amount = amount + 500 WHERE id % 5 = 2",
+                "UPDATE seeded SET bucket = 6, amount = 1 WHERE id % 11 = 4",
+                "INSERT INTO seeded VALUES (1, 3, 999), (2, 0, 10), (4000, 6, 450), (4001, 3, 1)",
+                "DELETE FROM seeded WHERE id = 4000",
+            ] {
+                engine.execute(request(sql)).unwrap();
+            }
+            check("overlay");
+        });
+    }
+
+    #[test]
+    fn batched_segment_lookup_metrics_match_per_frame_totals() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let total = |rendered: &str, name: &str| {
+            rendered
+                .lines()
+                .find_map(|line| line.strip_prefix(&format!("{name} ")))
+                .map_or(0, |value| value.trim().parse::<u64>().unwrap())
+        };
+        memory::with_storage_pool(1024 * 1024 * 1024, |_| {
+            let (_directory, engine) = disk_bucket_table(3_000);
+            metrics::with_local_recorder(&recorder, || {
+                segment::PREFIX_FRAMES.with(|frames| frames.set((0, 0)));
+                for sql in [
+                    "SELECT id, amount FROM records WHERE bucket = 4 ORDER BY id LIMIT 10",
+                    "SELECT id, amount FROM records WHERE bucket = 4 ORDER BY id, amount LIMIT 10",
+                    "SELECT id FROM records WHERE bucket = 9",
+                    "SELECT id FROM records WHERE id >= 100 AND id < 900 ORDER BY id",
+                    "SELECT id FROM records WHERE id = 2500",
+                ] {
+                    engine.execute(request(sql)).unwrap();
+                }
+                let (frames, bytes) = segment::PREFIX_FRAMES.with(|frames| frames.get());
+                let rendered = handle.render();
+                assert!(frames > 1_000, "workload must read many frames: {frames}");
+                assert_eq!(
+                    total(
+                        &rendered,
+                        "chirondb_relational_segment_lookup_records_total"
+                    ),
+                    frames
+                );
+                assert_eq!(
+                    total(
+                        &rendered,
+                        "chirondb_relational_segment_lookup_plaintext_bytes_total"
+                    ),
+                    bytes
+                );
+            });
         });
     }
 
@@ -15419,6 +17506,555 @@ mod tests {
     }
 
     #[test]
+    fn insert_returning_and_on_conflict_do_nothing_use_unique_indexes() {
+        let directory = tempdir().unwrap();
+        let journal = TransactionJournal::open(directory.path()).unwrap();
+        let engine = RelationalEngine::open(directory.path(), journal).unwrap();
+        engine
+            .execute(request(
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, CONSTRAINT users_email_key UNIQUE (email))",
+            ))
+            .unwrap();
+        let inserted = engine
+            .execute(request(
+                "INSERT INTO users VALUES (1, 'a@example.test') RETURNING id, email",
+            ))
+            .unwrap()
+            .response;
+        assert!(matches!(
+            &inserted.results[0],
+            SqlResult::Rows { rows, .. }
+                if rows == &vec![vec![
+                    RelationalValue::Integer(1),
+                    RelationalValue::Text("a@example.test".into()),
+                ]]
+        ));
+        let ignored = engine
+            .execute(request(
+                "INSERT INTO users VALUES (2, 'a@example.test') ON CONFLICT ON CONSTRAINT users_email_key DO NOTHING RETURNING id",
+            ))
+            .unwrap()
+            .response;
+        assert!(matches!(
+            &ignored.results[0],
+            SqlResult::Rows { rows, .. } if rows.is_empty()
+        ));
+        let count = engine
+            .execute(request("SELECT COUNT(*) FROM users"))
+            .unwrap()
+            .response;
+        assert!(matches!(
+            &count.results[0],
+            SqlResult::Rows { rows, .. }
+                if rows == &vec![vec![RelationalValue::Integer(1)]]
+        ));
+        let updated = engine
+            .execute(request(
+                "UPDATE users SET email = 'b@example.test' WHERE id = 1 RETURNING email",
+            ))
+            .unwrap()
+            .response;
+        assert!(matches!(
+            &updated.results[0],
+            SqlResult::Rows { rows, .. }
+                if rows == &vec![vec![RelationalValue::Text("b@example.test".into())]]
+        ));
+        let deleted = engine
+            .execute(request("DELETE FROM users WHERE id = 1 RETURNING id"))
+            .unwrap()
+            .response;
+        assert!(matches!(
+            &deleted.results[0],
+            SqlResult::Rows { rows, .. }
+                if rows == &vec![vec![RelationalValue::Integer(1)]]
+        ));
+    }
+
+    #[test]
+    fn update_and_delete_accept_uncorrelated_subqueries() {
+        let directory = tempdir().unwrap();
+        let journal = TransactionJournal::open(directory.path()).unwrap();
+        let engine = RelationalEngine::open(directory.path(), Arc::clone(&journal)).unwrap();
+        for sql in [
+            "CREATE TABLE chunk (id TEXT PRIMARY KEY, kb TEXT NOT NULL, ord INTEGER NOT NULL)",
+            "CREATE TABLE mentions (chunk TEXT NOT NULL, entity TEXT NOT NULL, PRIMARY KEY (chunk, entity))",
+            "INSERT INTO chunk VALUES ('c1','kb1',1), ('c2','kb1',2), ('c3','kb1',3), ('c4','kb2',1)",
+            "INSERT INTO mentions VALUES ('c1','e1'), ('c2','e1'), ('gone','e2')",
+        ] {
+            engine.execute(request(sql)).unwrap();
+        }
+        let ids = |sql: &str| -> Vec<RelationalValue> {
+            let response = engine.execute(request(sql)).unwrap().response;
+            let SqlResult::Rows { rows, .. } = &response.results[0] else {
+                panic!("{sql} must return rows");
+            };
+            let mut ids = rows.iter().map(|row| row[0].clone()).collect::<Vec<_>>();
+            ids.sort_by_key(|value| format!("{value:?}"));
+            ids
+        };
+        let text = |value: &str| RelationalValue::Text(value.into());
+
+        // prune_graph: drop edges whose chunk no longer exists.
+        assert_eq!(
+            ids("DELETE FROM mentions WHERE chunk NOT IN (SELECT id FROM chunk) RETURNING chunk"),
+            [text("gone")]
+        );
+        // Bounded background delete that reads the table it deletes from.
+        assert_eq!(
+            ids(
+                "DELETE FROM chunk WHERE id IN (SELECT id FROM chunk WHERE kb = 'kb1' ORDER BY ord LIMIT 2) RETURNING id"
+            ),
+            [text("c1"), text("c2")]
+        );
+        assert_eq!(
+            ids(
+                "UPDATE chunk SET ord = ord + 100 WHERE id IN (SELECT chunk FROM mentions) OR kb = 'kb2' RETURNING id"
+            ),
+            [text("c4")]
+        );
+        assert_eq!(
+            ids(
+                "DELETE FROM mentions WHERE EXISTS (SELECT id FROM chunk WHERE kb = 'none') RETURNING chunk"
+            ),
+            Vec::<RelationalValue>::new()
+        );
+        assert_eq!(
+            ids(
+                "DELETE FROM mentions WHERE NOT EXISTS (SELECT id FROM chunk WHERE kb = 'none') RETURNING chunk"
+            ),
+            [text("c1"), text("c2")]
+        );
+        assert_eq!(ids("SELECT id FROM chunk"), [text("c3"), text("c4")]);
+
+        let mismatch = engine.execute(request(
+            "DELETE FROM chunk WHERE id IN (SELECT ord FROM chunk)",
+        ));
+        assert!(matches!(mismatch, Err(error) if error.to_string().contains("does not match")));
+        engine
+            .execute(request("INSERT INTO mentions VALUES ('c3','e1')"))
+            .unwrap();
+        let correlated = engine.execute(request(
+            "DELETE FROM chunk WHERE EXISTS (SELECT entity FROM mentions WHERE mentions.chunk = chunk.id)",
+        ));
+        assert!(
+            correlated.is_err(),
+            "correlated subqueries stay outside relational v1"
+        );
+        assert_eq!(ids("SELECT id FROM chunk"), [text("c3"), text("c4")]);
+    }
+
+    #[test]
+    fn like_patterns_follow_postgresql_semantics() {
+        let cases = [
+            ("report.pdf", "%.pdf", Some('\\'), true),
+            ("report.pdf", "report._df", Some('\\'), true),
+            ("report.pdf", "%.doc", Some('\\'), false),
+            ("100%", "100\\%", Some('\\'), true),
+            ("100x", "100\\%", Some('\\'), false),
+            ("a_b", "a!_b", Some('!'), true),
+            ("axb", "a!_b", Some('!'), false),
+            ("axb", "a\\_b", None, false),
+            ("a\\xb", "a\\_b", None, true),
+            ("", "%", Some('\\'), true),
+            ("", "_", Some('\\'), false),
+            ("abcabcab", "%abc%ab", Some('\\'), true),
+            ("aaa", "%a%a%a%a%", Some('\\'), false),
+            ("ünïcode", "_n_code", Some('\\'), true),
+        ];
+        for (text, pattern, escape, expected) in cases {
+            assert_eq!(
+                like_matches(text, pattern, escape).unwrap(),
+                expected,
+                "{text:?} LIKE {pattern:?}"
+            );
+        }
+        assert!(like_matches("x", "x\\", Some('\\')).is_err());
+    }
+
+    #[test]
+    fn like_and_ilike_filter_reads_and_mutations() {
+        let directory = tempdir().unwrap();
+        let journal = TransactionJournal::open(directory.path()).unwrap();
+        let engine = RelationalEngine::open(directory.path(), Arc::clone(&journal)).unwrap();
+        engine
+            .execute(request(
+                "CREATE TABLE files (id INTEGER PRIMARY KEY, name TEXT, size INTEGER)",
+            ))
+            .unwrap();
+        engine
+            .execute(request(
+                "INSERT INTO files VALUES (1, 'Report.PDF', 1), (2, 'notes.md', 2), (3, 'scan.pdf', 3), (4, NULL, 4)",
+            ))
+            .unwrap();
+        let ids = |sql: &str| -> Vec<RelationalValue> {
+            let response = engine.execute(request(sql)).unwrap().response;
+            let SqlResult::Rows { rows, .. } = &response.results[0] else {
+                panic!("{sql} must return rows");
+            };
+            rows.iter().map(|row| row[0].clone()).collect()
+        };
+        let int = RelationalValue::Integer;
+        assert_eq!(
+            ids("SELECT id FROM files WHERE name LIKE '%.pdf' ORDER BY id"),
+            [int(3)]
+        );
+        assert_eq!(
+            ids("SELECT id FROM files WHERE name ILIKE '%.pdf' ORDER BY id"),
+            [int(1), int(3)]
+        );
+        // NULL names match neither LIKE nor NOT LIKE.
+        assert_eq!(
+            ids("SELECT id FROM files WHERE name NOT LIKE '%.pdf' ORDER BY id"),
+            [int(1), int(2)]
+        );
+        assert_eq!(
+            ids("SELECT id FROM files WHERE name LIKE 'n%' AND size > 1 ORDER BY id"),
+            [int(2)]
+        );
+        assert_eq!(
+            ids("UPDATE files SET size = size + 10 WHERE name ILIKE 'report%' RETURNING id"),
+            [int(1)]
+        );
+        assert_eq!(
+            ids("DELETE FROM files WHERE name LIKE '%.md' RETURNING id"),
+            [int(2)]
+        );
+        assert_eq!(
+            ids("SELECT id FROM files ORDER BY id"),
+            [int(1), int(3), int(4)]
+        );
+        assert!(
+            engine
+                .execute(request("SELECT id FROM files WHERE size LIKE '1%'"))
+                .is_err(),
+            "LIKE on a non-text column is rejected"
+        );
+    }
+
+    #[test]
+    fn aggregates_and_dml_on_unindexed_tables_larger_than_the_operator_budget() {
+        let directory = tempdir().unwrap();
+        let journal = TransactionJournal::open(directory.path()).unwrap();
+        let engine = RelationalEngine::open(directory.path(), Arc::clone(&journal)).unwrap();
+        engine
+            .execute(request(
+                "CREATE TABLE chunk (id INTEGER PRIMARY KEY, doc TEXT NOT NULL, chars INTEGER, body TEXT)",
+            ))
+            .unwrap();
+        engine
+            .execute(request(
+                "CREATE TABLE document (id TEXT PRIMARY KEY, n_chars INTEGER)",
+            ))
+            .unwrap();
+        engine
+            .execute(request("INSERT INTO document VALUES ('b', NULL)"))
+            .unwrap();
+        // Three times the budget in total; no index on chunk(doc).
+        let body = "x".repeat(query_operator_budget() / 32);
+        let docs = ["a", "b", "c"];
+        let mut expected = BTreeMap::<&str, Vec<i64>>::new();
+        for id in 0..96_i64 {
+            let doc = docs[(id % 3) as usize];
+            let chars = id * 7 % 50;
+            expected.entry(doc).or_default().push(chars);
+            engine
+                .execute(request(&format!(
+                    "INSERT INTO chunk VALUES ({id}, '{doc}', {chars}, '{body}')"
+                )))
+                .unwrap();
+        }
+        // A small document among the large ones, for UPDATE and DELETE.
+        for id in 96..98_i64 {
+            expected.entry("d").or_default().push(id);
+            engine
+                .execute(request(&format!(
+                    "INSERT INTO chunk VALUES ({id}, 'd', {id}, '{body}')"
+                )))
+                .unwrap();
+        }
+        let rows = |sql: &str| -> Vec<Vec<RelationalValue>> {
+            let response = engine
+                .execute(request(sql))
+                .unwrap_or_else(|error| panic!("{sql}: {error}"))
+                .response;
+            let SqlResult::Rows { rows, .. } = &response.results[0] else {
+                panic!("{sql} must return rows");
+            };
+            rows.clone()
+        };
+        let int = RelationalValue::Integer;
+        let sum = |doc: &str| expected[doc].iter().sum::<i64>();
+
+        assert_eq!(
+            rows("SELECT SUM(chars) FROM chunk WHERE doc = 'a'"),
+            vec![vec![int(sum("a"))]]
+        );
+        assert_eq!(
+            rows("SELECT COALESCE(SUM(chars), 0) FROM chunk WHERE doc = 'missing'"),
+            vec![vec![int(0)]]
+        );
+        assert_eq!(
+            rows("SELECT SUM(chars / 2) FROM chunk"),
+            vec![vec![int(expected.values().flatten().map(|c| c / 2).sum())]]
+        );
+        let grouped = rows(
+            "SELECT doc, COUNT(*), SUM(chars), MIN(chars), MAX(chars), AVG(chars) FROM chunk GROUP BY doc HAVING COUNT(*) > 2 ORDER BY doc DESC LIMIT 2",
+        );
+        let expected_groups = ["c", "b"]
+            .into_iter()
+            .map(|doc| {
+                let values = &expected[doc];
+                vec![
+                    RelationalValue::Text(doc.into()),
+                    int(values.len() as i64),
+                    int(sum(doc)),
+                    int(*values.iter().min().unwrap()),
+                    int(*values.iter().max().unwrap()),
+                    RelationalValue::Float(sum(doc) as f64 / values.len() as f64),
+                ]
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(grouped, expected_groups);
+
+        engine
+            .execute(request(
+                "UPDATE document SET n_chars = (SELECT SUM(chars) FROM chunk WHERE doc = 'b') WHERE id = 'b'",
+            ))
+            .unwrap();
+        assert_eq!(
+            rows("SELECT n_chars FROM document"),
+            vec![vec![int(sum("b"))]]
+        );
+        engine
+            .execute(request(
+                "UPDATE chunk SET chars = chars + 1 WHERE doc = 'd'",
+            ))
+            .unwrap();
+        assert_eq!(
+            rows("SELECT SUM(chars) FROM chunk WHERE doc = 'd'"),
+            vec![vec![int(sum("d") + 2)]]
+        );
+        engine
+            .execute(request("DELETE FROM chunk WHERE doc = 'd'"))
+            .unwrap();
+        assert_eq!(rows("SELECT COUNT(*) FROM chunk"), vec![vec![int(96)]]);
+
+        // Retaining what is aggregated still has a bound: one group per row
+        // whose key is the wide body, or DISTINCT values, need the budget.
+        for sql in [
+            "SELECT body, id, COUNT(*) FROM chunk GROUP BY body, id",
+            "SELECT COUNT(DISTINCT body) FROM chunk",
+        ] {
+            let error = match engine.execute(request(sql)) {
+                Ok(_) => panic!("{sql} must exceed the operator budget"),
+                Err(error) => error,
+            };
+            assert!(
+                error.to_string().contains("SQL operator memory budget"),
+                "{sql}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn scalar_functions_case_and_computed_aggregates_follow_postgresql() {
+        let directory = tempdir().unwrap();
+        let journal = TransactionJournal::open(directory.path()).unwrap();
+        let engine = RelationalEngine::open(directory.path(), Arc::clone(&journal)).unwrap();
+        engine
+            .execute(request(
+                "CREATE TABLE kb (id TEXT PRIMARY KEY, name TEXT NOT NULL, chunks INTEGER, score DOUBLE PRECISION)",
+            ))
+            .unwrap();
+        engine
+            .execute(request(
+                "CREATE TABLE doc (id TEXT PRIMARY KEY, kb TEXT NOT NULL, chars INTEGER, title TEXT)",
+            ))
+            .unwrap();
+        engine
+            .execute(request(
+                "INSERT INTO kb VALUES ('k1', 'Handbook', 4, 1.5), ('k2', '  Policies ', NULL, NULL), ('k3', 'empty', 0, 2.0)",
+            ))
+            .unwrap();
+        engine
+            .execute(request(
+                "INSERT INTO doc VALUES ('d1', 'k1', 100, 'Refund Policy'), ('d2', 'k1', 40, NULL), ('d3', 'k2', 7, 'faq')",
+            ))
+            .unwrap();
+        let rows = |sql: &str| -> Vec<Vec<RelationalValue>> {
+            let response = engine
+                .execute(request(sql))
+                .unwrap_or_else(|error| panic!("{sql}: {error}"))
+                .response;
+            let SqlResult::Rows { rows, .. } = &response.results[0] else {
+                panic!("{sql} must return rows");
+            };
+            rows.clone()
+        };
+        let text = |value: &str| RelationalValue::Text(value.to_string());
+        let int = RelationalValue::Integer;
+        let null = RelationalValue::Null;
+
+        // Text functions in the select list and in predicates.
+        assert_eq!(
+            rows("SELECT lower(name) FROM kb WHERE lower(name) = 'handbook'"),
+            [vec![text("handbook")]]
+        );
+        assert_eq!(
+            rows("SELECT id, upper(trim(name)), length(name) FROM kb WHERE id = 'k2'"),
+            [vec![text("k2"), text("POLICIES"), int(11)]]
+        );
+        assert_eq!(
+            rows(
+                "SELECT substr(name, 2, 3), substring(name FROM 5), substr(name, 0, 3) FROM kb WHERE id = 'k1'"
+            ),
+            [vec![text("and"), text("book"), text("Ha")]]
+        );
+        assert_eq!(
+            rows("SELECT id FROM kb WHERE trim(name) ILIKE 'pol%'"),
+            [vec![text("k2")]]
+        );
+        assert_eq!(
+            rows("SELECT id FROM doc WHERE title LIKE '%' || 'Policy' ORDER BY id"),
+            [vec![text("d1")]]
+        );
+        // Null handling, literals, boolean tests and CASE.
+        assert_eq!(
+            rows(
+                "SELECT id, COALESCE(chunks, 0), chunks IS NULL, 1, 'x', NULLIF(chunks, 0) FROM kb ORDER BY id"
+            ),
+            [
+                vec![
+                    text("k1"),
+                    int(4),
+                    RelationalValue::Boolean(false),
+                    int(1),
+                    text("x"),
+                    int(4)
+                ],
+                vec![
+                    text("k2"),
+                    int(0),
+                    RelationalValue::Boolean(true),
+                    int(1),
+                    text("x"),
+                    null.clone()
+                ],
+                vec![
+                    text("k3"),
+                    int(0),
+                    RelationalValue::Boolean(false),
+                    int(1),
+                    text("x"),
+                    null.clone()
+                ],
+            ]
+        );
+        assert_eq!(
+            rows(
+                "SELECT id, CASE WHEN chunks IS NULL THEN 'unknown' WHEN chunks > 0 THEN 'ready' ELSE 'empty' END AS state FROM kb ORDER BY id"
+            ),
+            [
+                vec![text("k1"), text("ready")],
+                vec![text("k2"), text("unknown")],
+                vec![text("k3"), text("empty")],
+            ]
+        );
+        assert_eq!(
+            rows(
+                "SELECT CASE id WHEN 'k1' THEN 1 ELSE 0 END, chunks * 2 + 1, score + 1 FROM kb WHERE id = 'k1'"
+            ),
+            [vec![int(1), int(9), RelationalValue::Float(2.5)]]
+        );
+        assert_eq!(
+            rows("SELECT id FROM kb WHERE COALESCE(chunks, 0) + 1 > 1 ORDER BY id"),
+            [vec![text("k1")]]
+        );
+        // Aggregates over expressions and expressions over aggregates.
+        assert_eq!(
+            rows(
+                "SELECT kb, SUM(chars / 4) AS tokens, COUNT(title) FROM doc GROUP BY kb ORDER BY kb"
+            ),
+            [
+                vec![text("k1"), int(35), int(1)],
+                vec![text("k2"), int(1), int(1)]
+            ]
+        );
+        assert_eq!(
+            rows(
+                "SELECT k.id, COUNT(d.id) AS documents, COALESCE(SUM(d.chars), 0) AS chars FROM kb k LEFT JOIN doc d ON d.kb = k.id GROUP BY k.id ORDER BY k.id"
+            ),
+            [
+                vec![text("k1"), int(2), int(140)],
+                vec![text("k2"), int(1), int(7)],
+                vec![text("k3"), int(0), int(0)],
+            ]
+        );
+        assert_eq!(
+            rows(
+                "SELECT upper(kb), MAX(length(COALESCE(title, ''))) FROM doc GROUP BY kb ORDER BY 1"
+            ),
+            [vec![text("K1"), int(13)], vec![text("K2"), int(3)]]
+        );
+        assert_eq!(
+            rows("SELECT COALESCE(SUM(chars), 0) FROM doc WHERE kb = 'none'"),
+            [vec![int(0)]]
+        );
+        // Mutations: computed predicates and assignments.
+        assert_eq!(
+            rows(
+                "UPDATE kb SET name = lower(trim(name)) WHERE lower(name) LIKE '%policies%' RETURNING name"
+            ),
+            [vec![text("policies")]]
+        );
+        assert_eq!(
+            rows(
+                "UPDATE kb SET chunks = COALESCE(chunks, 0) + 1 WHERE chunks IS NULL RETURNING chunks"
+            ),
+            [vec![int(1)]]
+        );
+        assert_eq!(
+            rows("DELETE FROM doc WHERE length(COALESCE(title, '')) < 4 RETURNING id"),
+            [vec![text("d2")], vec![text("d3")]]
+        );
+        // Scalar subqueries in SET run once at the statement snapshot.
+        assert_eq!(
+            rows(
+                "UPDATE kb SET chunks = (SELECT SUM(chars) FROM doc WHERE kb = 'k1') WHERE id = 'k1' RETURNING chunks"
+            ),
+            [vec![int(100)]]
+        );
+        assert_eq!(
+            rows(
+                "UPDATE kb SET chunks = (SELECT chars FROM doc WHERE id = 'missing') WHERE id = 'k3' RETURNING chunks"
+            ),
+            [vec![null.clone()]]
+        );
+        assert!(
+            engine
+                .execute(request(
+                    "UPDATE kb SET chunks = (SELECT chunks FROM kb) WHERE id = 'k1'"
+                ))
+                .is_err(),
+            "more than one row is an error"
+        );
+        // A computed comparison against the indexed key is not an index probe.
+        assert_eq!(
+            rows("SELECT id FROM kb WHERE id = COALESCE(NULL, id) ORDER BY id").len(),
+            3
+        );
+        // Errors stay errors.
+        for sql in [
+            "SELECT unknown_fn(name) FROM kb",
+            "SELECT substr(name, 1, -1) FROM kb",
+            "SELECT lower(name, 1) FROM kb",
+            "SELECT kb, upper(title) FROM doc GROUP BY kb",
+        ] {
+            assert!(engine.execute(request(sql)).is_err(), "{sql} must fail");
+        }
+    }
+
+    #[test]
     fn parser_upgrade_preserves_native_sql_semantics() {
         let directory = tempdir().unwrap();
         let journal = TransactionJournal::open(directory.path()).unwrap();
@@ -15533,67 +18169,80 @@ mod tests {
     }
 
     #[test]
-    fn insert_returning_and_on_conflict_do_nothing_use_unique_indexes() {
+    fn update_assignments_read_the_current_row_and_survive_recovery() {
         let directory = tempdir().unwrap();
         let journal = TransactionJournal::open(directory.path()).unwrap();
-        let engine = RelationalEngine::open(directory.path(), journal).unwrap();
+        let engine = RelationalEngine::open(directory.path(), Arc::clone(&journal)).unwrap();
         engine
             .execute(request(
-                "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, CONSTRAINT users_email_key UNIQUE (email))",
+                "CREATE TABLE docs (id TEXT PRIMARY KEY, kb TEXT NOT NULL, n_embedded INTEGER NOT NULL, title TEXT, n_chars BIGINT)",
             ))
             .unwrap();
-        let inserted = engine
+        engine
             .execute(request(
-                "INSERT INTO users VALUES (1, 'a@example.test') RETURNING id, email",
+                "INSERT INTO docs VALUES ('a', 'kb1', 0, 'x', 10), ('b', 'kb1', 5, 'y', NULL), ('c', 'kb2', 7, 'z', 3)",
             ))
-            .unwrap()
-            .response;
-        assert!(matches!(
-            &inserted.results[0],
-            SqlResult::Rows { rows, .. }
-                if rows == &vec![vec![
-                    RelationalValue::Integer(1),
-                    RelationalValue::Text("a@example.test".into()),
-                ]]
-        ));
-        let ignored = engine
-            .execute(request(
-                "INSERT INTO users VALUES (2, 'a@example.test') ON CONFLICT ON CONSTRAINT users_email_key DO NOTHING RETURNING id",
-            ))
-            .unwrap()
-            .response;
-        assert!(matches!(
-            &ignored.results[0],
-            SqlResult::Rows { rows, .. } if rows.is_empty()
-        ));
-        let count = engine
-            .execute(request("SELECT COUNT(*) FROM users"))
-            .unwrap()
-            .response;
-        assert!(matches!(
-            &count.results[0],
-            SqlResult::Rows { rows, .. }
-                if rows == &vec![vec![RelationalValue::Integer(1)]]
-        ));
+            .unwrap();
+
         let updated = engine
             .execute(request(
-                "UPDATE users SET email = 'b@example.test' WHERE id = 1 RETURNING email",
+                "UPDATE docs SET n_embedded = n_embedded + 8, title = docs.title || '!', n_chars = n_chars * 2 WHERE kb = 'kb1' RETURNING id, n_embedded, title, n_chars",
             ))
             .unwrap()
             .response;
-        assert!(matches!(
-            &updated.results[0],
-            SqlResult::Rows { rows, .. }
-                if rows == &vec![vec![RelationalValue::Text("b@example.test".into())]]
-        ));
-        let deleted = engine
-            .execute(request("DELETE FROM users WHERE id = 1 RETURNING id"))
+        let SqlResult::Rows { rows, .. } = &updated.results[0] else {
+            panic!("RETURNING must produce rows");
+        };
+        let mut rows = rows.clone();
+        rows.sort_by(|left, right| format!("{:?}", left[0]).cmp(&format!("{:?}", right[0])));
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    RelationalValue::Text("a".into()),
+                    RelationalValue::Integer(8),
+                    RelationalValue::Text("x!".into()),
+                    RelationalValue::Integer(20),
+                ],
+                vec![
+                    RelationalValue::Text("b".into()),
+                    RelationalValue::Integer(13),
+                    RelationalValue::Text("y!".into()),
+                    RelationalValue::Null,
+                ],
+            ]
+        );
+
+        let excluded =
+            match engine.execute(request("UPDATE docs SET n_embedded = excluded.n_embedded")) {
+                Ok(_) => panic!("EXCLUDED is not a row source outside ON CONFLICT"),
+                Err(error) => error,
+            };
+        assert!(
+            excluded
+                .to_string()
+                .contains("only available in ON CONFLICT")
+        );
+        let unknown = engine.execute(request("UPDATE docs SET n_embedded = missing + 1"));
+        assert!(unknown.is_err(), "an unknown column must be rejected");
+
+        drop(engine);
+        let engine = RelationalEngine::open(directory.path(), Arc::clone(&journal)).unwrap();
+        let recovered = engine
+            .execute(request("SELECT n_embedded FROM docs WHERE id = 'c'"))
             .unwrap()
             .response;
         assert!(matches!(
-            &deleted.results[0],
-            SqlResult::Rows { rows, .. }
-                if rows == &vec![vec![RelationalValue::Integer(1)]]
+            &recovered.results[0],
+            SqlResult::Rows { rows, .. } if rows == &vec![vec![RelationalValue::Integer(7)]]
+        ));
+        let recovered = engine
+            .execute(request("SELECT n_embedded FROM docs WHERE id = 'b'"))
+            .unwrap()
+            .response;
+        assert!(matches!(
+            &recovered.results[0],
+            SqlResult::Rows { rows, .. } if rows == &vec![vec![RelationalValue::Integer(13)]]
         ));
     }
 
@@ -20380,7 +23029,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_dml_candidates_and_fk_actions_reject_before_partial_mutation() {
+    fn wide_fk_actions_reject_before_partial_mutation_and_wide_dml_candidates_commit() {
         let directory = tempdir().unwrap();
         let journal = TransactionJournal::open(directory.path()).unwrap();
         let engine = RelationalEngine::open(directory.path(), Arc::clone(&journal)).unwrap();
@@ -20404,17 +23053,13 @@ mod tests {
                 .unwrap();
         }
 
-        for sql in [
-            "UPDATE child SET payload = 'changed' WHERE id > 0",
-            "DELETE FROM parent WHERE id = 1",
-        ] {
-            let error = match engine.execute(request(sql)) {
-                Ok(_) => panic!("oversized DML unexpectedly committed: {sql}"),
-                Err(error) => error,
-            };
-            assert!(matches!(&error, GaussError::SqlLimitExceeded(_)));
-            assert!(error.to_string().contains("SQL operator memory budget"));
-        }
+        // Cascaded child images are still charged to the operator budget.
+        let error = match engine.execute(request("DELETE FROM parent WHERE id = 1")) {
+            Ok(_) => panic!("oversized cascade unexpectedly committed"),
+            Err(error) => error,
+        };
+        assert!(matches!(&error, GaussError::SqlLimitExceeded(_)));
+        assert!(error.to_string().contains("SQL operator memory budget"));
         drop(engine);
         drop(journal);
 
@@ -20438,6 +23083,15 @@ mod tests {
                 if rows == &vec![vec![RelationalValue::Text(payload.clone())]])
             );
         }
+        // Direct UPDATE/DELETE candidates retain identities, not images, so
+        // the same wide rows are changed by one statement.
+        let updated = reopened
+            .execute(request("UPDATE child SET payload = 'changed' WHERE id > 0"))
+            .unwrap();
+        assert!(matches!(
+            &updated.response.results[0],
+            SqlResult::Mutation { affected_rows: 2 }
+        ));
     }
 
     #[test]

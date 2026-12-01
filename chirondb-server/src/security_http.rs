@@ -43,6 +43,9 @@ impl From<SecurityError> for Failure {
 }
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
+        // Only the retry hint leaves the protected envelope; the code stays
+        // in the security family so hidden rows and objects remain hidden.
+        let retryable = self.0.detail().retryable;
         let (status, code) = match self.0 {
             GaussError::Security(error) => (
                 match error {
@@ -59,15 +62,27 @@ impl IntoResponse for Failure {
             GaussError::PointNotFound(_) | GaussError::CollectionNotFound(_) => {
                 (StatusCode::NOT_FOUND, "security.not_found")
             }
-            GaussError::InvalidRequest(_) | GaussError::DimensionMismatch { .. } => {
-                (StatusCode::BAD_REQUEST, "security.invalid")
-            }
+            // Ordinary request and SQL failures are the caller's, not the
+            // authority's: they must not read as `security.unavailable`.
+            GaussError::InvalidRequest(_)
+            | GaussError::Sql(_)
+            | GaussError::DimensionMismatch { .. }
+            | GaussError::InvalidCollectionName(_) => (StatusCode::BAD_REQUEST, "security.invalid"),
+            GaussError::DuplicateKey
+            | GaussError::CollectionExists(_)
+            | GaussError::SqlRowPreconditionFailed { .. }
+            | GaussError::CommitRejected { .. } => (StatusCode::CONFLICT, "security.conflict"),
             GaussError::ResourceExhausted(_) | GaussError::SqlLimitExceeded(_) => {
                 (StatusCode::TOO_MANY_REQUESTS, "security.budget_exceeded")
             }
             _ => (StatusCode::SERVICE_UNAVAILABLE, "security.unavailable"),
         };
-        (status, Json(json!({"error":{"code":code}}))).into_response()
+        let body = if retryable {
+            json!({"error":{"code":code,"retryable":true}})
+        } else {
+            json!({"error":{"code":code}})
+        };
+        (status, Json(body)).into_response()
     }
 }
 
@@ -707,7 +722,7 @@ async fn delete_filter(
         name,
         Action::Delete,
         Some("deleted"),
-        move |db, ctx| db.delete_filter_authorized(&ctx, r.filter),
+        move |db, ctx| db.delete_filter_authorized(&ctx, r.filter, r.match_all),
     )
     .await
 }
@@ -871,6 +886,54 @@ mod tests {
             assert_eq!(
                 serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
                 json!({"error":{"code":"security.budget_exceeded"}})
+            );
+        }
+    }
+
+    /// Ordinary SQL failures must not read as `security.unavailable` (503),
+    /// and the body still names no table, constraint or row.
+    #[tokio::test]
+    async fn sql_failures_keep_a_redacted_but_truthful_class() {
+        use crate::error::{SqlError, SqlErrorKind};
+        let cases = [
+            (
+                SqlError::new(
+                    SqlErrorKind::UniqueViolation,
+                    Some("private_key"),
+                    "unique constraint private_key violated",
+                )
+                .into(),
+                StatusCode::BAD_REQUEST,
+                json!({"error":{"code":"security.invalid"}}),
+            ),
+            (
+                SqlError::new(
+                    SqlErrorKind::SerializationFailure,
+                    None,
+                    "serialization conflict: relational snapshot 1 is stale at 2; retry the transaction",
+                )
+                .into(),
+                StatusCode::BAD_REQUEST,
+                json!({"error":{"code":"security.invalid","retryable":true}}),
+            ),
+            (
+                GaussError::SqlRowPreconditionFailed {
+                    expected: 1,
+                    actual: 0,
+                },
+                StatusCode::CONFLICT,
+                json!({"error":{"code":"security.conflict"}}),
+            ),
+        ];
+        for (error, status, expected) in cases {
+            let response = Failure(error).into_response();
+            assert_eq!(response.status(), status);
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                expected
             );
         }
     }

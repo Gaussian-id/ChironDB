@@ -355,6 +355,7 @@ fn exec_create_table(
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     };
 
     if ct.if_not_exists && db.list_collections().iter().any(|c| c.name == ct.name) {
@@ -438,6 +439,7 @@ fn exec_create_table_protected(
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     };
     let revision = db
         .catalog_revision_authorized(identity)
@@ -739,7 +741,7 @@ fn exec_delete(
     let n = match principal {
         Some(principal) => {
             let scope = principal.tenant_scope(principal.id.clone());
-            db.delete_by_filter_scoped(&del.table, &filter, &scope)
+            db.delete_by_filter_scoped(&del.table, &filter, false, &scope)
         }
         None => db.delete_by_filter(&del.table, &filter),
     }
@@ -771,7 +773,7 @@ fn exec_delete_protected(
             .map_err(exec_error_from_engine)?
     } else {
         let filter = expr_to_filter(&predicate)?;
-        db.delete_filter_authorized(&context, filter)
+        db.delete_filter_authorized(&context, filter, false)
             .map_err(exec_error_from_engine)?
             .publish(|count| count)
             .map_err(exec_error_from_engine)?

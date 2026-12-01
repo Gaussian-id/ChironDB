@@ -88,10 +88,10 @@ impl Pool {
                             }
                         });
                         metrics::counter!("chirondb_relational_storage_rejections_total").increment(1);
-                        GaussError::ResourceExhausted("relational storage memory is full; release readers or retry after maintenance".into())
+                        GaussError::ResourceExhausted(crate::error::messages::RELATIONAL_STORAGE_MEMORY_FULL.into())
                     } else {
                         metrics::counter!("chirondb_relational_retained_rejections_total").increment(1);
-                        GaussError::ResourceExhausted("relational retained memory is full; release old transactions or retry after checkpoint".into())
+                        GaussError::ResourceExhausted(crate::error::messages::RELATIONAL_RETAINED_MEMORY_FULL.into())
                     }
                 })?;
             match self
@@ -99,10 +99,12 @@ impl Pool {
                 .compare_exchange_weak(used, next, Ordering::AcqRel, Ordering::Acquire)
             {
                 Ok(_) => {
+                    // ponytail: Storage/Retained gauges are sampled at
+                    // /metrics time (`publish_pool_gauges`). These pools are
+                    // charged per vector read, and a registry lookup per
+                    // charge cost ~1/3 of search CPU in the 2026-11-23 profile.
                     if matches!(self.kind, PoolKind::History) {
                         self.observe_history();
-                    } else {
-                        metrics::gauge!(self.gauge()).set(next as f64);
                     }
                     return Ok(());
                 }
@@ -116,9 +118,11 @@ impl Pool {
         debug_assert!(previous >= bytes);
         if matches!(self.kind, PoolKind::History) {
             self.observe_history();
-        } else {
-            metrics::gauge!(self.gauge()).set(previous.saturating_sub(bytes) as f64);
         }
+    }
+
+    fn publish_gauge(&self) {
+        metrics::gauge!(self.gauge()).set(self.used.load(Ordering::Acquire) as f64);
     }
 
     fn observe_history(&self) {
@@ -128,6 +132,14 @@ impl Pool {
         metrics::gauge!(self.gauge()).set(self.used.load(Ordering::Acquire) as f64);
         metrics::gauge!("chirondb_sql_history_capacity_bytes").set(self.capacity as f64);
     }
+}
+
+/// Publish the hot pools' reservation gauges from their counters. Called when
+/// metrics or health are observed, like the other runtime gauges, so the
+/// per-charge path does no metrics-registry work.
+pub(crate) fn publish_pool_gauges() {
+    RETAINED_POOL.publish_gauge();
+    STORAGE_POOL.publish_gauge();
 }
 
 #[derive(Debug)]
@@ -193,6 +205,14 @@ impl Charge {
         Self {
             lease: None,
             pool: Some(history_pool()),
+        }
+    }
+
+    /// An empty charge in this one's pool, or in the current pool if it has none.
+    pub(super) fn sibling(&self) -> Self {
+        Self {
+            lease: None,
+            pool: self.pool.clone(),
         }
     }
 
@@ -288,6 +308,29 @@ pub(super) fn initialize_history_metrics() {
 
 pub(super) fn flush_threshold() -> u64 {
     (current_pool().capacity / 8).max(1)
+}
+
+/// Writers wait for an in-flight checkpoint only above this overlay size H.
+/// The checkpoint keeps its captured generation (at most H) charged until it
+/// installs, and each commit forks the live overlay (at most H), charging the
+/// fork in full while the previous generation is still alive: about 3H at the
+/// peak. A quarter of the pool keeps that peak at three quarters, leaving room
+/// for index overlays and concurrent requests. Twice the flush threshold.
+pub(super) fn checkpoint_high_water() -> u64 {
+    (current_pool().capacity / 4).max(1)
+}
+
+/// Writers also wait for an in-flight checkpoint once a quarter of the storage
+/// pool is in use. That pool holds the overlay's row payloads, commits whose
+/// projection markers are not yet durable, and the checkpoint's decode scratch
+/// (several times its widest row); `checkpoint_high_water` counts only the
+/// retained pool. Above this, a commit can take the memory the checkpoint
+/// needs, and the larger overlay it leaves can make every later checkpoint fail
+/// while the refused writer retries. A quarter of the storage pool is the
+/// flush threshold, the bound writers waited at before 0.7.1.
+pub(super) fn storage_under_checkpoint_pressure() -> bool {
+    let pool = storage_pool();
+    pool.used.load(Ordering::Acquire) >= pool.capacity / 4
 }
 
 // imbl 7's ordered nodes contain at most sixteen keys. For the small fixed

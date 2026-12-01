@@ -108,6 +108,14 @@ const BATCH_SIZE: usize = 128;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+thread_local! {
+    /// Parallel flushes started on this thread; proves which reranks enter
+    /// `SEARCH_POOL`.
+    pub(crate) static SEARCH_POOL_FLUSHES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 pub(crate) struct DenseSearchParams<'a> {
     pub(crate) query: &'a [f32],
     pub(crate) vector_name: Option<&'a str>,
@@ -123,6 +131,7 @@ pub(crate) struct DenseSearchParams<'a> {
 
 pub(crate) struct DenseRanker<'a, 'p> {
     params: DenseSearchParams<'p>,
+    scorer: chirondb_types::distance::PreparedQuery<'p>,
     pending: AdmittedVec<DenseInput<'a>>,
     ranked: RankedHeap,
     pub(crate) searched: usize,
@@ -135,6 +144,7 @@ impl<'a, 'p> DenseRanker<'a, 'p> {
     pub(crate) fn new(params: DenseSearchParams<'p>) -> Self {
         Self {
             ranked: RankedHeap::new(params.k),
+            scorer: params.metric.prepare(params.query),
             params,
             pending: AdmittedVec::default(),
             searched: 0,
@@ -205,10 +215,8 @@ impl<'a, 'p> DenseRanker<'a, 'p> {
         // Preserve the existing serial/parallel named-vector counters.
         self.searched += 1;
         if let Some(vector) = input.vector(self.params.vector_name) {
-            self.ranked.copy_push(
-                input.id(),
-                self.params.metric.score(self.params.query, vector)?,
-            )?;
+            self.ranked
+                .copy_push(input.id(), self.scorer.score(vector)?)?;
             self.scored += 1;
         }
         Ok(())
@@ -217,8 +225,9 @@ impl<'a, 'p> DenseRanker<'a, 'p> {
     fn flush(&mut self, parallel: bool) -> Result<()> {
         let mut pending = std::mem::take(&mut self.pending);
         if parallel {
-            let query = self.params.query;
-            let metric = self.params.metric;
+            #[cfg(test)]
+            SEARCH_POOL_FLUSHES.with(|flushes| flushes.set(flushes.get() + 1));
+            let scorer = self.scorer;
             let vector_name = self.params.vector_name;
             let filter = self.params.filter.filter(|_| !self.params.payload_free);
             let k = self.params.k;
@@ -237,7 +246,7 @@ impl<'a, 'p> DenseRanker<'a, 'p> {
                                     continue;
                                 }
                                 if let Some(vector) = point.vector(vector_name) {
-                                    heap.copy_push(point.id(), metric.score(query, vector)?)?;
+                                    heap.copy_push(point.id(), scorer.score(vector)?)?;
                                     searched += 1;
                                 }
                             }

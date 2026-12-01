@@ -1,5 +1,6 @@
 //! Rebuildable disk index over verified audit records. The only live history is
-//! a preadmitted 512-record delta; immutable cursor pins survive merges.
+//! a preadmitted 512-record delta plus at most one full delta whose disk flush
+//! runs outside the writer lock; immutable cursor pins survive merges.
 use super::*;
 use crate::relational::{
     disk_map::{Cursor, DiskMap},
@@ -48,8 +49,15 @@ fn prefix(namespace: u8, id: &str) -> [u8; 33] {
 
 #[derive(Debug)]
 pub(super) struct Registry {
-    pub(super) disk: DiskMap,
+    /// `None` only while a [`Flush`] owns the map outside the writer lock.
+    pub(super) disk: Option<DiskMap>,
     delta: Vec<Owned<Entry>>,
+    /// A full delta that is not yet on disk: either a running [`Flush`]
+    /// (`disk` is `None`) or a failed one that the next append retries
+    /// before writing audit bytes. Lookups consult it like the delta.
+    flushing: Option<Arc<Vec<Owned<Entry>>>>,
+    /// Preadmitted storage for the next delta, so a swap cannot allocate.
+    spare: Vec<Owned<Entry>>,
     _memory: MetadataCharge,
     #[cfg(test)]
     pub(super) recovery_decoded_records: u64,
@@ -60,15 +68,21 @@ impl Registry {
         journal: Option<&crate::transaction_journal::TransactionJournal>,
     ) -> Result<(Self, String, u64)> {
         let mut memory = MetadataCharge::default();
-        memory.prepare((std::mem::size_of::<Owned<Entry>>() * DELTA) as u64 + 4096)?;
-        let mut delta = Vec::new();
-        delta
-            .try_reserve_exact(DELTA)
-            .map_err(|_| invalid("audit registry allocation failed"))?;
+        // Two deltas: the active one and one being flushed outside the lock.
+        memory.prepare((std::mem::size_of::<Owned<Entry>>() * DELTA * 2) as u64 + 4096)?;
+        let (mut delta, mut spare) = (Vec::new(), Vec::new());
+        for buffer in [&mut delta, &mut spare] {
+            buffer
+                .try_reserve_exact(DELTA)
+                .map_err(|_| invalid("audit registry allocation failed"))?;
+        }
         let path = audit_log_path(root);
         let mut registry = Self {
-            disk: DiskMap::new(path.parent().expect("audit parent"))?,
+            // Rebuilt from the verified log on every start: scratch, not fsynced.
+            disk: Some(DiskMap::scratch(path.parent().expect("audit parent"))?),
             delta,
+            flushing: None,
+            spare,
             _memory: memory,
             #[cfg(test)]
             recovery_decoded_records: 0,
@@ -154,8 +168,18 @@ impl Registry {
         let entry = Owned::from_parts(entry, memory.into_reservation());
         Ok(Some(entry))
     }
+    /// A failed out-of-lock flush, or a full delta that could not start one,
+    /// is written synchronously before the next durable append, exactly as
+    /// before: on failure the append is refused with no audit bytes written.
     fn flush_if_full(&mut self) -> Result<()> {
-        if self.delta.len() == DELTA {
+        if self.disk.is_none() {
+            // The writer waits for a running flush while the delta is full.
+            if self.delta.len() == DELTA {
+                return Err(invalid("audit registry delta is full"));
+            }
+            return Ok(());
+        }
+        if self.flushing.is_some() || self.delta.len() == DELTA {
             self.flush()?;
         }
         Ok(())
@@ -168,25 +192,93 @@ impl Registry {
         self.delta.push(entry);
         Ok(())
     }
+    /// The disk map is owned by a running [`Flush`].
+    pub(super) fn flush_running(&self) -> bool {
+        self.disk.is_none()
+    }
+    /// Backpressure: the active delta is full and the previous one is still
+    /// being flushed. The appender waits instead of growing memory.
+    pub(super) fn must_wait_for_flush(&self) -> bool {
+        self.flush_running() && self.delta.len() == DELTA
+    }
+    pub(super) fn disk(&self) -> Result<&DiskMap> {
+        self.disk.as_ref().ok_or_else(flush_in_progress)
+    }
+    pub(super) fn disk_mut(&mut self) -> Result<&mut DiskMap> {
+        self.disk.as_mut().ok_or_else(flush_in_progress)
+    }
+    /// Synchronously write every entry not yet on disk.
     pub(super) fn flush(&mut self) -> Result<()> {
-        self.disk.insert_batch(|batch| {
-            for entry in &self.delta {
-                batch.insert(&entry.key(), &**entry)?;
-            }
-            Ok(())
-        })?;
+        if let Some(batch) = &self.flushing {
+            insert(self.disk.as_mut().ok_or_else(flush_in_progress)?, batch)?;
+            self.retire_flushing();
+        }
+        insert(
+            self.disk.as_mut().ok_or_else(flush_in_progress)?,
+            &self.delta,
+        )?;
         self.delta.clear();
         Ok(())
     }
-    pub(super) fn terminal(&self, id: &str) -> Result<Option<Owned<Terminal>>> {
-        for entry in self.delta.iter().rev() {
+    /// Hand a full delta and the disk map to an out-of-lock flush. Appends
+    /// continue into the preadmitted spare delta meanwhile.
+    pub(super) fn start_flush(&mut self) -> Option<Flush> {
+        if self.delta.len() != DELTA || self.flushing.is_some() || self.disk.is_none() {
+            return None;
+        }
+        // Normally preadmitted; if not, prepare() flushes synchronously.
+        if self.spare.capacity() < DELTA && self.spare.try_reserve_exact(DELTA).is_err() {
+            return None;
+        }
+        let batch = Arc::new(std::mem::replace(
+            &mut self.delta,
+            std::mem::take(&mut self.spare),
+        ));
+        self.flushing = Some(Arc::clone(&batch));
+        Some(Flush {
+            disk: self.disk.take()?,
+            batch,
+        })
+    }
+    /// Return the disk map. A failed batch stays visible and pending.
+    pub(super) fn finish_flush(&mut self, flush: Flush, result: Result<()>) -> Result<()> {
+        let Flush { disk, batch } = flush;
+        drop(batch);
+        self.disk = Some(disk);
+        if result.is_ok() {
+            self.retire_flushing();
+        }
+        result
+    }
+    fn retire_flushing(&mut self) {
+        let Some(batch) = self.flushing.take() else {
+            return;
+        };
+        if let Ok(mut batch) = Arc::try_unwrap(batch) {
+            batch.clear();
+            if self.spare.capacity() < batch.capacity() {
+                self.spare = batch;
+            }
+        }
+    }
+    /// Newest first: active delta, then the batch being flushed.
+    pub(super) fn memory_terminal(&self, id: &str) -> Result<Option<Owned<Terminal>>> {
+        let flushing = self.flushing.iter().flat_map(|batch| batch.iter().rev());
+        for entry in self.delta.iter().rev().chain(flushing) {
             if let Entry::Terminal(value) = &**entry
                 && value.operation_id == id
             {
                 return wal_decode::copy(value).map(Some);
             }
         }
-        let mut cursor = self.disk.prefix_cursor(&prefix(0, id))?;
+        Ok(None)
+    }
+    /// Callers wait until no flush is running, so no entry is ever invisible.
+    pub(super) fn terminal(&self, id: &str) -> Result<Option<Owned<Terminal>>> {
+        if let Some(value) = self.memory_terminal(id)? {
+            return Ok(Some(value));
+        }
+        let mut cursor = self.disk()?.prefix_cursor(&prefix(0, id))?;
         let Some(record) = cursor.next().transpose()? else {
             return Ok(None);
         };
@@ -205,8 +297,34 @@ impl Registry {
     }
     pub(super) fn orphan_cursor(&mut self) -> Result<Cursor> {
         self.flush()?;
-        self.disk.prefix_cursor(&[1])
+        self.disk()?.prefix_cursor(&[1])
     }
+}
+
+/// A full delta being written to disk without the writer lock. Only the
+/// thread holding it touches the map until [`Registry::finish_flush`].
+#[derive(Debug)]
+pub(super) struct Flush {
+    disk: DiskMap,
+    batch: Arc<Vec<Owned<Entry>>>,
+}
+impl Flush {
+    pub(super) fn run(&mut self) -> Result<()> {
+        insert(&mut self.disk, &self.batch)
+    }
+}
+
+fn insert(disk: &mut DiskMap, entries: &[Owned<Entry>]) -> Result<()> {
+    disk.insert_batch(|batch| {
+        for entry in entries {
+            batch.insert(&entry.key(), &**entry)?;
+        }
+        Ok(())
+    })
+}
+
+fn flush_in_progress() -> GaussError {
+    invalid("audit registry flush in progress")
 }
 
 pub(super) fn validate(
@@ -222,12 +340,7 @@ pub(super) fn validate(
 }
 
 pub(super) fn recover_orphans(writer: &AuditWriter) -> Result<()> {
-    let mut cursor = writer
-        .state
-        .lock()
-        .map_err(|_| invalid("audit writer lock poisoned"))?
-        .registry
-        .orphan_cursor()?;
+    let mut cursor = writer.idle_registry()?.registry.orphan_cursor()?;
     let mut previous: Option<[u8; 33]> = None;
     for record in &mut cursor {
         let record = record?;
@@ -248,9 +361,7 @@ pub(super) fn recover_orphans(writer: &AuditWriter) -> Result<()> {
             _ => Err(invalid("audit registry intent binding changed")),
         })?;
         if writer
-            .state
-            .lock()
-            .map_err(|_| invalid("audit writer lock poisoned"))?
+            .idle_registry()?
             .registry
             .terminal(&intent.operation_id)?
             .is_some()
@@ -267,6 +378,7 @@ pub(super) fn recover_orphans(writer: &AuditWriter) -> Result<()> {
             Some("process_interrupted"),
             Value::Null,
             true,
+            false,
         )?;
     }
     Ok(())
@@ -311,6 +423,478 @@ mod tests {
             assert_eq!(fs::read_dir(root.path().join("audit")).unwrap().count(), 1);
         });
     }
+    #[cfg(feature = "fault-injection")]
+    fn grouped_read(context: &AuditContext) -> AuditEvent<'_> {
+        AuditEvent {
+            category: "access",
+            operation: "search",
+            outcome: "authorized",
+            collection: Some("docs"),
+            context,
+            error_code: None,
+            details: Value::Null,
+            durable: false,
+        }
+    }
+
+    /// Liveness only: how long the system may take to REACH a state (pause
+    /// reached, setup finished) on slow, CPU-limited storage.
+    #[cfg(feature = "fault-injection")]
+    const LIVENESS: Duration = Duration::from_secs(300);
+    /// While a flush is held at its failpoint it cannot finish, so an
+    /// operation that completes within any bound did not wait for it. The
+    /// bound only stops a regression from hanging the suite.
+    #[cfg(feature = "fault-injection")]
+    const NOT_BLOCKED: Duration = Duration::from_secs(60);
+    /// Evidence that an operation waits: it is still pending this long after
+    /// it started, with the flush held, and completes only after release.
+    #[cfg(feature = "fault-injection")]
+    const HELD: Duration = Duration::from_secs(2);
+
+    #[cfg(feature = "fault-injection")]
+    fn wait_for(marker: &Path) -> bool {
+        let deadline = Instant::now() + LIVENESS;
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        marker.exists()
+    }
+
+    /// A full delta's merge, segment write and fsync must not run under the
+    /// writer lock: a concurrent grouped read appends and acknowledges while
+    /// the flush is paused at its storage boundary.
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn registry_flush_does_not_block_grouped_read_appends() {
+        let root = tempfile::tempdir().unwrap();
+        let writer = AuditWriter::open(root.path()).unwrap();
+        writer.set_relaxed(true);
+        writer.set_read_ack(ReadAck::Grouped);
+        let marker = root.path().join("marker");
+        let release = root.path().join("release");
+        let _env = crate::failpoint::test_env(
+            "pause:transaction_decisions.before_publish",
+            &marker,
+            &release,
+        );
+        // DELTA + 1 records fill one delta and start its flush, whether the
+        // flush begins at the filling record or at the one that follows it.
+        let filler = {
+            let writer = Arc::clone(&writer);
+            std::thread::spawn(move || {
+                let context = AuditContext::embedded();
+                for _ in 0..=DELTA {
+                    writer.record(grouped_read(&context)).unwrap();
+                }
+            })
+        };
+        let paused = wait_for(&marker);
+        let (send, receive) = std::sync::mpsc::channel();
+        let reader = {
+            let writer = Arc::clone(&writer);
+            std::thread::spawn(move || {
+                let context = AuditContext::embedded();
+                let acknowledged = writer
+                    .record_deferred(grouped_read(&context))
+                    .and_then(AuditReceipt::acknowledge_read);
+                send.send(acknowledged).unwrap();
+            })
+        };
+        let appended = receive.recv_timeout(NOT_BLOCKED);
+        // Release before asserting so a regression cannot strand the flush.
+        std::fs::write(&release, b"continue").unwrap();
+        filler.join().unwrap();
+        reader.join().unwrap();
+        assert!(paused, "registry flush did not reach its storage boundary");
+        appended
+            .expect("a grouped read append must not wait for a registry flush")
+            .unwrap();
+        writer.flush_and_shutdown().unwrap();
+        assert_eq!(writer.state.lock().unwrap().sequence, DELTA as u64 + 2);
+        verify_hash_chain(root.path()).unwrap();
+    }
+
+    #[cfg(feature = "fault-injection")]
+    fn mutation_audit() -> crate::transaction_journal::TransactionAudit {
+        crate::transaction_journal::TransactionAudit::mutation(
+            "insert",
+            None,
+            &AuditContext::embedded(),
+            Value::Null,
+        )
+    }
+
+    /// The authoritative crash image: the audit log alone. Registry runs are
+    /// scratch and are rebuilt from it.
+    #[cfg(feature = "fault-injection")]
+    fn crash_image(from: &Path) -> tempfile::TempDir {
+        let image = tempfile::tempdir().unwrap();
+        fs::create_dir_all(audit_log_path(image.path()).parent().unwrap()).unwrap();
+        fs::copy(audit_log_path(from), audit_log_path(image.path())).unwrap();
+        image
+    }
+
+    /// Fill one delta with projections while paying two fsyncs, not one per
+    /// record: all but the last append deferred, one barrier syncs them, and
+    /// the last is a durable projection that fills the delta and triggers the
+    /// out-of-lock flush. The registry entries are identical either way.
+    #[cfg(feature = "fault-injection")]
+    fn fill_with_projections(
+        writer: &AuditWriter,
+        ids: &[crate::transaction_journal::TransactionId],
+    ) {
+        let (last, rest) = ids.split_last().unwrap();
+        for id in rest {
+            writer
+                .project_committed_transaction_deferred(*id, &mutation_audit())
+                .unwrap();
+        }
+        writer.sync_appended().unwrap();
+        writer
+            .project_committed_transaction(*last, &mutation_audit())
+            .unwrap();
+    }
+
+    /// Run `work` on a thread; `Some` if it finished within `limit`.
+    #[cfg(feature = "fault-injection")]
+    fn within<T: Send + 'static>(
+        limit: Duration,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> (Option<T>, std::sync::mpsc::Receiver<T>, JoinHandle<()>) {
+        let (send, receive) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = send.send(work());
+        });
+        (receive.recv_timeout(limit).ok(), receive, handle)
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn flushing_entries_stay_visible_to_dedupe_and_lookup_during_flush() {
+        let root = tempfile::tempdir().unwrap();
+        let writer = AuditWriter::open(root.path()).unwrap();
+        let ids: Vec<_> = (0..DELTA)
+            .map(|_| crate::transaction_journal::TransactionId::new())
+            .collect();
+        let marker = root.path().join("marker");
+        let release = root.path().join("release");
+        let env = crate::failpoint::test_env(
+            "pause:transaction_decisions.before_publish",
+            &marker,
+            &release,
+        );
+        // The DELTA-th durable projection fills the delta and, after its
+        // append released the writer lock, pauses inside the registry flush.
+        let filler = {
+            let (writer, ids) = (Arc::clone(&writer), ids.clone());
+            std::thread::spawn(move || fill_with_projections(&writer, &ids))
+        };
+        let paused = wait_for(&marker);
+        let limit = NOT_BLOCKED;
+        let observed = {
+            let writer = Arc::clone(&writer);
+            within(limit, move || {
+                let state = writer.state.lock().unwrap();
+                (
+                    state.registry.flush_running(),
+                    state.registry.delta.len(),
+                    state.registry.flushing.as_ref().map(|batch| batch.len()),
+                    state.sequence,
+                )
+            })
+        };
+        let image = crash_image(root.path());
+        let (first, last) = (ids[0], ids[DELTA - 1]);
+        let present = {
+            let writer = Arc::clone(&writer);
+            within(limit, move || {
+                (
+                    writer.has_durable_transaction_projection(first).unwrap(),
+                    writer.has_durable_transaction_projection(last).unwrap(),
+                )
+            })
+        };
+        let retried = {
+            let writer = Arc::clone(&writer);
+            within(limit, move || {
+                writer.project_committed_transaction(first, &mutation_audit())
+            })
+        };
+        let changed = {
+            let writer = Arc::clone(&writer);
+            within(limit, move || {
+                let changed = crate::transaction_journal::TransactionAudit::mutation(
+                    "delete",
+                    None,
+                    &AuditContext::embedded(),
+                    Value::Null,
+                );
+                writer.project_committed_transaction(first, &changed)
+            })
+        };
+        let sequence_during = {
+            let writer = Arc::clone(&writer);
+            within(limit, move || writer.state.lock().unwrap().sequence)
+        };
+        // An ID that is not in memory cannot be declared absent until the
+        // disk map is back: the lookup waits rather than missing an entry.
+        let absent_id = crate::transaction_journal::TransactionId::new();
+        let (absent_early, absent_late, absent_thread) = {
+            let writer = Arc::clone(&writer);
+            within(HELD, move || {
+                writer.has_durable_transaction_projection(absent_id)
+            })
+        };
+        // Still held: the flush never moved past its failpoint meanwhile.
+        let still_paused =
+            !release.exists() && writer.state.lock().unwrap().registry.flush_running();
+        std::fs::write(&release, b"continue").unwrap();
+        filler.join().unwrap();
+        for handle in [
+            observed.2,
+            present.2,
+            retried.2,
+            changed.2,
+            sequence_during.2,
+        ] {
+            handle.join().unwrap();
+        }
+        absent_thread.join().unwrap();
+        assert!(paused, "registry flush did not reach its storage boundary");
+        assert_eq!(
+            observed
+                .0
+                .expect("state lock must be free during the flush"),
+            (true, 0, Some(DELTA), DELTA as u64)
+        );
+        assert_eq!(
+            present.0.expect("in-memory lookup during flush"),
+            (true, true)
+        );
+        retried
+            .0
+            .expect("dedupe of a flushing entry must not wait for the flush")
+            .unwrap();
+        let error = changed
+            .0
+            .expect("changed-semantics check during flush")
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed its committed semantics"),
+            "{error}"
+        );
+        assert_eq!(sequence_during.0.unwrap(), DELTA as u64, "dedupe appended");
+        assert!(
+            absent_early.is_none(),
+            "absence decided without the disk map"
+        );
+        assert!(still_paused, "flush finished before the absence check");
+        assert!(!absent_late.recv().unwrap().unwrap());
+        {
+            let state = writer.state.lock().unwrap();
+            assert!(!state.registry.flush_running());
+            assert!(state.registry.flushing.is_none());
+            assert!(state.registry.delta.is_empty());
+        }
+        for id in &ids {
+            assert!(writer.has_durable_transaction_projection(*id).unwrap());
+        }
+        drop(env);
+        writer.flush_and_shutdown().unwrap();
+        drop(writer);
+        verify_hash_chain(root.path()).unwrap();
+        // A crash during the flush loses only scratch: the image recovers
+        // every terminal from the audit log and keeps one chain.
+        for root in [root.path(), image.path()] {
+            verify_hash_chain(root).unwrap();
+            let writer = AuditWriter::open(root).unwrap();
+            assert_eq!(writer.state.lock().unwrap().sequence, DELTA as u64);
+            for id in &ids {
+                assert!(writer.has_durable_transaction_projection(*id).unwrap());
+            }
+            writer
+                .project_committed_transaction(ids[0], &mutation_audit())
+                .unwrap();
+            assert_eq!(writer.state.lock().unwrap().sequence, DELTA as u64);
+        }
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn second_full_delta_waits_for_the_running_flush() {
+        let root = tempfile::tempdir().unwrap();
+        let writer = AuditWriter::open(root.path()).unwrap();
+        writer.set_relaxed(true);
+        writer.set_read_ack(ReadAck::Grouped);
+        let marker = root.path().join("marker");
+        let release = root.path().join("release");
+        let env = crate::failpoint::test_env(
+            "pause:transaction_decisions.before_publish",
+            &marker,
+            &release,
+        );
+        let append = |count: usize| {
+            let writer = Arc::clone(&writer);
+            move || {
+                let context = AuditContext::embedded();
+                for _ in 0..count {
+                    writer.record(grouped_read(&context)).unwrap();
+                }
+            }
+        };
+        let flusher = std::thread::spawn(append(DELTA));
+        let paused = wait_for(&marker);
+        // Grouped reads may still wait for group fsyncs at the backlog cap;
+        // those are not paused, so completion here proves no flush wait.
+        let limit = LIVENESS;
+        // A whole second delta is accepted while the first is flushed.
+        let second = within(limit, append(DELTA));
+        let observed = {
+            let writer = Arc::clone(&writer);
+            within(limit, move || {
+                let state = writer.state.lock().unwrap();
+                (
+                    state.registry.must_wait_for_flush(),
+                    state.registry.delta.len(),
+                    state.registry.delta.capacity(),
+                    state.registry.flushing.as_ref().map(|batch| batch.len()),
+                    state.sequence,
+                )
+            })
+        };
+        // A third delta would exceed the bound: the appender waits, and its
+        // record has not taken a chain position while the flush is held.
+        let (blocked_early, blocked_late, blocked) = within(HELD, append(1));
+        let held = {
+            let state = writer.state.lock().unwrap();
+            (
+                state.registry.must_wait_for_flush(),
+                state.sequence,
+                release.exists(),
+            )
+        };
+        std::fs::write(&release, b"continue").unwrap();
+        flusher.join().unwrap();
+        second.2.join().unwrap();
+        observed.2.join().unwrap();
+        blocked.join().unwrap();
+        assert!(paused, "registry flush did not reach its storage boundary");
+        second
+            .0
+            .expect("the second delta must not wait for the flush");
+        assert_eq!(
+            observed
+                .0
+                .expect("state lock must be free during the flush"),
+            (true, DELTA, DELTA, Some(DELTA), 2 * DELTA as u64)
+        );
+        assert!(blocked_early.is_none(), "a third delta grew memory");
+        assert_eq!(held, (true, 2 * DELTA as u64, false));
+        blocked_late.recv().unwrap();
+        {
+            // The flushing thread wrote the queued second delta as well.
+            let state = writer.state.lock().unwrap();
+            assert!(!state.registry.flush_running());
+            assert!(state.registry.flushing.is_none());
+            assert_eq!(state.registry.delta.len(), 1);
+            assert_eq!(state.sequence, 2 * DELTA as u64 + 1);
+        }
+        drop(env);
+        writer.flush_and_shutdown().unwrap();
+        drop(writer);
+        verify_hash_chain(root.path()).unwrap();
+        let writer = AuditWriter::open(root.path()).unwrap();
+        assert_eq!(writer.state.lock().unwrap().sequence, 2 * DELTA as u64 + 1);
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn failed_out_of_lock_flush_stays_visible_and_fails_closed_until_retried() {
+        let root = tempfile::tempdir().unwrap();
+        let writer = AuditWriter::open(root.path()).unwrap();
+        let ids: Vec<_> = (0..=DELTA)
+            .map(|_| crate::transaction_journal::TransactionId::new())
+            .collect();
+        let marker = root.path().join("marker");
+        let release = root.path().join("release");
+        let env = crate::failpoint::test_env(
+            "error:transaction_decisions.before_publish",
+            &marker,
+            &release,
+        );
+        // The filling projection is durable and acknowledged; only the
+        // registry cache write behind it fails.
+        fill_with_projections(&writer, &ids[..DELTA]);
+        assert!(
+            !writer.is_available(),
+            "readiness hid a failed registry flush"
+        );
+        {
+            let state = writer.state.lock().unwrap();
+            assert!(state.writer_error.is_none());
+            assert!(state.preappend_unavailable);
+            assert!(!state.registry.flush_running());
+            assert_eq!(
+                state.registry.flushing.as_ref().map(|b| b.len()),
+                Some(DELTA)
+            );
+            assert_eq!(state.durable_sequence, DELTA as u64);
+        }
+        // Failed entries remain visible: dedupe and lookup still see them.
+        assert!(writer.has_durable_transaction_projection(ids[0]).unwrap());
+        writer
+            .project_committed_transaction(ids[0], &mutation_audit())
+            .unwrap();
+        // Every new append retries the flush first and is refused with no
+        // audit bytes while the registry cannot be written, as before.
+        let before = fs::read(audit_log_path(root.path())).unwrap();
+        assert!(
+            writer
+                .project_committed_transaction(ids[DELTA], &mutation_audit())
+                .is_err()
+        );
+        let context = AuditContext::embedded();
+        assert!(writer.record(grouped_read(&context)).is_err());
+        assert_eq!(fs::read(audit_log_path(root.path())).unwrap(), before);
+        assert_eq!(writer.state.lock().unwrap().sequence, DELTA as u64);
+        assert!(!writer.is_available());
+        // Crash now: the durable log alone recovers every acknowledged entry.
+        let image = crash_image(root.path());
+        drop(env);
+        {
+            verify_hash_chain(image.path()).unwrap();
+            let recovered = AuditWriter::open(image.path()).unwrap();
+            assert_eq!(recovered.state.lock().unwrap().sequence, DELTA as u64);
+            for id in &ids[..DELTA] {
+                assert!(recovered.has_durable_transaction_projection(*id).unwrap());
+            }
+        }
+        // Once storage recovers, the next append writes the pending batch,
+        // succeeds and clears readiness.
+        writer
+            .project_committed_transaction(ids[DELTA], &mutation_audit())
+            .unwrap();
+        assert!(writer.is_available());
+        {
+            let state = writer.state.lock().unwrap();
+            assert!(state.registry.flushing.is_none());
+            assert_eq!(state.registry.delta.len(), 1);
+            assert_eq!(state.sequence, DELTA as u64 + 1);
+        }
+        for id in &ids {
+            assert!(writer.has_durable_transaction_projection(*id).unwrap());
+        }
+        writer.flush_and_shutdown().unwrap();
+        drop(writer);
+        verify_hash_chain(root.path()).unwrap();
+        let writer = AuditWriter::open(root.path()).unwrap();
+        for id in &ids {
+            assert!(writer.has_durable_transaction_projection(*id).unwrap());
+        }
+    }
+
     #[test]
     fn denied_or_cancelled_registry_does_not_append_or_leak() {
         let root = tempfile::tempdir().unwrap();
@@ -328,5 +912,230 @@ mod tests {
             assert!(!audit_log_path(root.path()).exists());
             assert_eq!(used(), 0);
         });
+    }
+
+    /// Every `.rseg` file below the registry's scratch directories.
+    #[cfg(feature = "fault-injection")]
+    fn scratch_files(audit: &Path) -> Vec<PathBuf> {
+        fn walk(path: &Path, out: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(path).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    walk(&entry.path(), out);
+                } else {
+                    out.push(entry.path());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for entry in fs::read_dir(audit).unwrap() {
+            let entry = entry.unwrap();
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".chiron-decisions-")
+            {
+                walk(&entry.path(), &mut out);
+            }
+        }
+        out
+    }
+
+    /// Registry runs and merges are rebuildable scratch: writing several
+    /// deltas issues no file or directory fsync for them. The audit log
+    /// itself keeps its group commit (not an atomic write, so not counted).
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn registry_scratch_runs_and_merges_issue_no_durability_syncs() {
+        let root = tempfile::tempdir().unwrap();
+        let audit = audit_log_path(root.path()).parent().unwrap().to_path_buf();
+        let writer = AuditWriter::open(root.path()).unwrap();
+        writer.set_relaxed(true);
+        writer.set_read_ack(ReadAck::Grouped);
+        let recording = crate::fs_util::sync_log::record_under(root.path());
+        let context = AuditContext::embedded();
+        // Four full deltas: four sort runs and three level merges.
+        for _ in 0..4 * DELTA + 1 {
+            writer.record(grouped_read(&context)).unwrap();
+        }
+        writer.flush_and_shutdown().unwrap();
+        let synced = recording.synced();
+        let files = scratch_files(&audit);
+        assert!(
+            files.iter().any(|path| path
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name.to_string_lossy().starts_with("merge-"))),
+            "no registry merge was written: {files:?}"
+        );
+        let scratch: Vec<_> = synced
+            .iter()
+            .filter(|path| path.to_string_lossy().contains(".chiron-decisions-"))
+            .collect();
+        assert_eq!(
+            scratch.len(),
+            0,
+            "registry scratch durability syncs: {scratch:?}"
+        );
+        assert_eq!(writer.state.lock().unwrap().sequence, 4 * DELTA as u64 + 1);
+        drop(writer);
+        verify_hash_chain(root.path()).unwrap();
+    }
+
+    #[cfg(feature = "fault-injection")]
+    fn open_journal(root: &Path) -> Arc<crate::transaction_journal::TransactionJournal> {
+        let marker = root.join(crate::transaction_journal::TRANSACTION_FORMAT_MARKER);
+        if !marker.exists() {
+            fs::create_dir_all(marker.parent().unwrap()).unwrap();
+            fs::write(&marker, format!("CHIRONTXN2\n{}\n", uuid::Uuid::new_v4())).unwrap();
+            File::open(&marker).unwrap().sync_all().unwrap();
+            sync_directory(marker.parent().unwrap()).unwrap();
+        }
+        crate::transaction_journal::TransactionJournal::open(root).unwrap()
+    }
+
+    #[cfg(feature = "fault-injection")]
+    fn copy_tree(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                copy_tree(&entry.path(), &to.join(entry.file_name()));
+            } else if kind.is_file() {
+                fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+
+    /// Registry scratch is never fsynced, so recovery must not depend on it.
+    /// A recovery checkpoint fsyncs every run it publishes itself, and a
+    /// crash in the middle of a scratch flush (its unsynced files torn) still
+    /// recovers exactly the acknowledged audit log: with the journal the
+    /// leftover directory is removed, without it the leftover is ignored.
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn torn_unsynced_registry_scratch_cannot_change_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = open_journal(root.path());
+        let writer = AuditWriter::open_with_journal(root.path(), Arc::clone(&journal)).unwrap();
+        let ids: Vec<_> = (0..3 * DELTA)
+            .map(|_| crate::transaction_journal::TransactionId::new())
+            .collect();
+        fill_with_projections(&writer, &ids[..DELTA]);
+        fill_with_projections(&writer, &ids[DELTA..2 * DELTA]);
+        // Publication links the unsynced scratch runs into a generation and
+        // must fsync each of them and the generation before CURRENT.
+        let recording = crate::fs_util::sync_log::record_under(root.path());
+        writer.checkpoint_recovery().unwrap();
+        let synced = recording.synced();
+        drop(recording);
+        let checkpoints = root.path().join("audit/.chiron-decision-checkpoint");
+        let generation = fs::read_dir(&checkpoints)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("generation-")
+            })
+            .unwrap();
+        let runs: Vec<_> = fs::read_dir(&generation)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert!(!runs.is_empty());
+        for run in runs.iter().chain([&generation, &checkpoints]) {
+            assert!(synced.contains(run), "{} was not synced", run.display());
+        }
+
+        // Crash while the third delta's scratch flush is in flight.
+        let marker = root.path().join("marker");
+        let release = root.path().join("release");
+        let env = crate::failpoint::test_env(
+            "pause:transaction_decisions.before_publish",
+            &marker,
+            &release,
+        );
+        let filler = {
+            let (writer, ids) = (Arc::clone(&writer), ids[2 * DELTA..].to_vec());
+            std::thread::spawn(move || fill_with_projections(&writer, &ids))
+        };
+        let paused = wait_for(&marker);
+        let images = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        for image in &images {
+            copy_tree(root.path(), image.path());
+            for name in ["marker", "release"] {
+                let _ = fs::remove_file(image.path().join(name));
+            }
+            // Model lost unsynced writes: tear every scratch file.
+            let torn = scratch_files(&image.path().join("audit"));
+            assert!(!torn.is_empty());
+            for path in torn {
+                let length = fs::metadata(&path).unwrap().len();
+                fs::write(&path, vec![0xA5; (length / 2) as usize]).unwrap();
+            }
+        }
+        std::fs::write(&release, b"continue").unwrap();
+        filler.join().unwrap();
+        drop(env);
+        assert!(paused, "registry flush did not reach its storage boundary");
+        writer.flush_and_shutdown().unwrap();
+        drop(writer);
+        drop(journal);
+
+        let leftovers = |image: &Path| -> Vec<std::ffi::OsString> {
+            fs::read_dir(image.join("audit"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| name.to_string_lossy().starts_with(".chiron-decisions-"))
+                .collect()
+        };
+        // Journal installation: checkpoint prefix plus the verified suffix.
+        let image = images[0].path();
+        let copied = leftovers(image);
+        let recovered = AuditWriter::open_with_journal(image, open_journal(image)).unwrap();
+        assert_eq!(recovered.state.lock().unwrap().sequence, 3 * DELTA as u64);
+        assert_eq!(
+            recovered
+                .state
+                .lock()
+                .unwrap()
+                .registry
+                .recovery_decoded_records,
+            DELTA as u64,
+            "recovery must resume from the published checkpoint"
+        );
+        for id in &ids {
+            assert!(recovered.has_durable_transaction_projection(*id).unwrap());
+        }
+        let after = leftovers(image);
+        assert_eq!(after.len(), 1);
+        assert!(copied.iter().all(|name| !after.contains(name)));
+        drop(recovered);
+        verify_hash_chain(image).unwrap();
+
+        // Standalone writer: the full log is rebuilt; the torn leftover is
+        // never opened.
+        let image = images[1].path();
+        let copied = leftovers(image);
+        let recovered = AuditWriter::open(image).unwrap();
+        assert_eq!(recovered.state.lock().unwrap().sequence, 3 * DELTA as u64);
+        assert_eq!(
+            recovered
+                .state
+                .lock()
+                .unwrap()
+                .registry
+                .recovery_decoded_records,
+            3 * DELTA as u64
+        );
+        for id in &ids {
+            assert!(recovered.has_durable_transaction_projection(*id).unwrap());
+        }
+        assert!(copied.iter().all(|name| leftovers(image).contains(name)));
+        drop(recovered);
+        verify_hash_chain(image).unwrap();
     }
 }

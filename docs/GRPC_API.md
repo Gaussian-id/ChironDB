@@ -91,10 +91,57 @@ and reflection. Authentication failures use `UNAUTHENTICATED`, role/collection
 denials use `PERMISSION_DENIED`, audit failures use `UNAVAILABLE`, and bounded
 resource overload uses `RESOURCE_EXHAUSTED`. Messages are limited to 64 MiB.
 
+### Audit acknowledgement (`--audit-read-ack`)
+
+A request that is let through writes audit records for its authentication and,
+for a read, its authorization; for example, a legacy `Search` writes two. The
+flag decides whether the response waits for their fsync:
+
+- `durable` publishes the response only after those records are fsynced, so
+  every answered request has a durable audit trail.
+- `grouped` writes the same records, in the same hash-chain order, and starts
+  the background group commit, but does not wait for its fsync.
+
+The default follows the installation: `durable` under the production security
+profile (public listener without `--allow-insecure-non-loopback`, or an
+initialized protected installation), which refuses `grouped`; `grouped` on any
+other installation. Pass `--audit-read-ack durable` to wait on a standard
+installation too.
+
+PostgreSQL wire also appends a `received` record for each Query, Describe and
+Execute message before it runs. Under `grouped`, a successful read of a single
+statement outside an explicit transaction is answered without waiting for that
+record's fsync. Every other PostgreSQL wire response waits for it, including a
+multi-statement query and any statement inside an explicit transaction.
+
+The trade-offs of `grouped`:
+
+- A crash can lose the unsynced records. At most 1024 records may be unsynced;
+  at that cap the next request waits for durability, so a slow or stalled disk
+  applies backpressure instead of growing the window. The chain still verifies
+  after recovery.
+- A failed group fsync latches the writer exactly as in `durable` mode: later
+  requests fail with `UNAVAILABLE` and health reports the degraded audit.
+- In both modes, authentication failures, authorization denials, rate and
+  work-limit refusals, failed requests, admin events and mutations without a
+  commit decision stay durable before their response. A mutation that commits
+  through the transaction journal is covered by its durable commit decision,
+  from which recovery re-creates its audit record.
+
+When `grouped` is active, the server logs it at startup and sets the
+`chirondb_audit_read_ack_grouped` gauge to 1. The
+`chirondb_audit_grouped_read_acks_total` and
+`chirondb_audit_grouped_read_backpressure_total` counters show how often
+requests skipped the wait and how often the cap applied.
+
 ## Native relational SQL preview
 
 `chirondb.v1.ChironDb/ExecuteSql` accepts an atomic list of `SqlStatement`
-messages. `SqlValue` is a protobuf `oneof`, so parameters and result rows retain
+messages. The SQL subset matches the
+[HTTP contract](HTTP_API.md#native-relational-sql-preview). A call's gRPC
+deadline (`grpc-timeout`, e.g. `grpcurl -max-time 2`) bounds the request: on
+expiry or client cancellation the statement is canceled and nothing is
+committed. `ExecuteSqlTransaction` follows the same rule. `SqlValue` is a protobuf `oneof`, so parameters and result rows retain
 their boolean, integer, floating, decimal, text, bytes, date, UTC timestamp,
 UUID, JSONB, vector, record-reference, or NULL type without string inference.
 The additive fields are `bytes_value` (raw protobuf bytes), `date` (ISO
@@ -401,6 +448,10 @@ Legacy `hnswM`, `hnswEfConstruction` and `hnswEfSearch` fields retain
 zero-as-default compatibility. `hnswM=1` returns `INVALID_ARGUMENT` before
 collection mutation. Omitting these fields uses the engine defaults.
 
+`textAnalyzer` (field 16) is `""`/`"standard"` or `"english"`; `vectorDim: 0`
+creates a text-only collection. See
+[text-only collections and text analyzers](HTTP_API.md#text-only-collections-and-text-analyzers).
+
 ```json
 {
   "config": {
@@ -501,6 +552,20 @@ Use this message with `DeleteByFilter`:
 {
   "collection": "products",
   "filterJson": "{\"category\":\"archived\"}"
+}
+```
+
+A `filterJson` that matches every point (empty, `{}`, `null` or a non-object
+value) fails with `INVALID_ARGUMENT` instead of deleting every point. Set
+`matchAll` (field 3, `match_all`) and leave `filterJson` empty to delete every
+point; `matchAll` with a non-empty filter also fails with `INVALID_ARGUMENT`.
+ChironWire's `WireRequest.delete_by_filter` uses the same message and returns
+`error_code: "INVALID_ARGUMENT"`.
+
+```json
+{
+  "collection": "products",
+  "matchAll": true
 }
 ```
 
@@ -798,6 +863,21 @@ caller loses nothing by not being an HTTP caller:
 | `RESOURCE_EXHAUSTED` | Resource exhausted |
 | `INTERNAL` | Storage or I/O failure |
 
+**Engine errors** on the collection, SQL and admin RPCs keep their status
+code and message and add the same classification as the HTTP error body as
+ASCII status metadata (`Status.metadata()`, sent with the status trailers):
+
+| Metadata key | Value |
+| --- | --- |
+| `chirondb-error-code` | Stable dotted code, e.g. `sql.unique_violation` (see the HTTP error table) |
+| `chirondb-sqlstate` | PostgreSQL SQLSTATE, SQL errors only |
+| `chirondb-constraint` | Violated constraint, when known |
+| `chirondb-retryable` | `true` or `false` |
+
+ChironWire has no metadata: its `WireResponse.error_code` stays the gRPC code
+name (`INVALID_ARGUMENT`, …) and the same fields arrive as JSON in the existing
+optional `error_details_json`, which was empty for these errors before.
+
 `DELETE ... WHERE` counts first and refuses with `FAILED_PRECONDITION` and an
 `affected_estimate` until `confirm: true` is set. Nothing is deleted by the
 refused call.
@@ -825,7 +905,10 @@ Use this message with `Scroll`:
 ```
 
 Pass the response's `nextOffset` into the next request's `offset`. An empty
-`nextOffset` means there are no more pages.
+`nextOffset` means there are no more pages. `Scroll` is the bulk-export path:
+vectors are packed floats, about 4 bytes per component (25,000 × 1,024-d points
+in 103 MB and 0.26 s at `limit: 5000`, measured locally). Raise the client's
+receive-message limit for large pages.
 
 ### Compact and maintenance RPCs
 

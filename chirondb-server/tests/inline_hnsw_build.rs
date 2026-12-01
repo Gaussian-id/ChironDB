@@ -72,6 +72,7 @@ fn upsert_crossing_threshold_triggers_inline_hnsw_build() {
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     })
     .expect("create collection");
 
@@ -164,6 +165,7 @@ fn upsert_below_threshold_does_not_build_hnsw() {
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     })
     .expect("create collection");
 
@@ -232,6 +234,7 @@ fn incremental_inserts_past_threshold_are_searchable_without_compact() {
         max_sparse_weight: None,
         index_kind: None,
         streamer_max_bytes: 0,
+        text_analyzer: Default::default(),
     })
     .expect("create collection");
 

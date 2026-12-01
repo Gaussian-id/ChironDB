@@ -236,8 +236,27 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     })
 }
 
+/// Whether an atomic write must survive a crash. The owner of a directory
+/// fixes it when it creates that directory; it is never inferred from a path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Durability {
+    /// fsync the file before the rename and its directory after it.
+    Durable,
+    /// Process-private files that recovery never reads back: the rename stays
+    /// atomic for readers, but neither the file nor the directory is fsynced.
+    Scratch,
+}
+
 pub(crate) fn atomic_write_with(
     path: &Path,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    atomic_write_as(path, Durability::Durable, write)
+}
+
+pub(crate) fn atomic_write_as(
+    path: &Path,
+    durability: Durability,
     write: impl FnOnce(&mut File) -> Result<()>,
 ) -> Result<()> {
     let parent = path.parent().ok_or_else(|| {
@@ -252,11 +271,17 @@ pub(crate) fn atomic_write_with(
         let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
         write(&mut file)?;
         crate::failpoint::check("atomic.before_temp_sync")?;
-        file.sync_all()?;
+        if durability == Durability::Durable {
+            #[cfg(test)]
+            sync_log::note(&tmp);
+            file.sync_all()?;
+        }
         crate::failpoint::check("atomic.after_temp_sync")?;
         atomic_replace(&tmp, path)?;
         crate::failpoint::check("atomic.after_rename_before_dir_sync")?;
-        sync_directory(parent)?;
+        if durability == Durability::Durable {
+            sync_directory(parent)?;
+        }
         Ok(())
     })();
     if result.is_err() {
@@ -379,6 +404,8 @@ pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     if let Some(fault) = fault_injection::take_if(|fault| fault == fault_injection::Fault::Fsync) {
         return Err(fault_injection::injected_error(fault).into());
     }
+    #[cfg(test)]
+    sync_log::note(path);
     sync_directory_impl(path)?;
     crate::failpoint::check("fs.after_directory_sync")?;
     Ok(())
@@ -472,6 +499,8 @@ pub(crate) fn durable_remove_dir_all(path: &Path) -> Result<()> {
 /// leaves to root so a staged generation is safe to publish atomically.
 pub(crate) fn sync_tree(path: &Path) -> Result<()> {
     if path.is_file() {
+        #[cfg(test)]
+        sync_log::note(path);
         File::open(path)?.sync_all()?;
         return Ok(());
     }
@@ -481,6 +510,8 @@ pub(crate) fn sync_tree(path: &Path) -> Result<()> {
         if file_type.is_dir() {
             sync_tree(&entry.path())?;
         } else if file_type.is_file() {
+            #[cfg(test)]
+            sync_log::note(&entry.path());
             File::open(entry.path())?.sync_all()?;
         }
     }
@@ -546,6 +577,60 @@ pub(crate) fn count_wal_segment_files(path: &Path) -> Result<usize> {
         }
     }
     Ok(segments)
+}
+
+/// Test-only record of the paths passed to file and directory fsyncs in
+/// atomic writes, `sync_directory` and `sync_tree`, while a recording is open.
+#[cfg(test)]
+pub(crate) mod sync_log {
+    use std::{
+        path::{Path, PathBuf},
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    static LOG: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) struct Recording {
+        root: PathBuf,
+    }
+
+    /// Record syncs of paths under `root` until the returned guard drops.
+    pub(crate) fn record_under(root: &Path) -> Recording {
+        ACTIVE.fetch_add(1, Ordering::SeqCst);
+        Recording { root: root.into() }
+    }
+
+    impl Recording {
+        pub(crate) fn synced(&self) -> Vec<PathBuf> {
+            let log = LOG.lock().unwrap_or_else(|error| error.into_inner());
+            log.iter()
+                .filter(|path| path.starts_with(&self.root))
+                .cloned()
+                .collect()
+        }
+    }
+
+    impl Drop for Recording {
+        fn drop(&mut self) {
+            let mut log = LOG.lock().unwrap_or_else(|error| error.into_inner());
+            log.retain(|path| !path.starts_with(&self.root));
+            if ACTIVE.fetch_sub(1, Ordering::SeqCst) == 1 {
+                log.clear();
+            }
+        }
+    }
+
+    pub(super) fn note(path: &Path) {
+        if ACTIVE.load(Ordering::SeqCst) != 0 {
+            LOG.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(path.into());
+        }
+    }
 }
 
 #[cfg(test)]

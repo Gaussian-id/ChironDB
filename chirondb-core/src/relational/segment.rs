@@ -24,17 +24,27 @@ use serde::{Deserialize, Serialize};
 use crate::{
     GaussError, Result,
     encryption::{FileType, PersistentFile},
+    fs_util::Durability,
 };
 
 const MAGIC: &[u8; 8] = b"CHRNRSG1";
 const VERSION: u32 = 2;
 const HEADER_LEN: usize = 56;
 const RECORD_HEADER_LEN: usize = 12;
-const SPARSE_STRIDE: usize = 128;
+pub(super) const SPARSE_STRIDE: usize = 128;
 const BLOOM_HASHES: u8 = 3;
 const MIN_BLOOM_BYTES: usize = 64;
 const MAX_BLOOM_BYTES: usize = 8 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// Framed records decoded on this thread (index, locator and row loads).
+    pub(super) static FRAMES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Prefix-cursor frames and plaintext bytes, counted per frame where the
+    /// lookup metrics were once incremented.
+    pub(super) static PREFIX_FRAMES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -305,7 +315,43 @@ impl SegmentPrefixCursor {
         })
     }
 
+    /// Moves the cursor forward to `lower_bound`, which must not precede its
+    /// current bound. It re-seeks only when the sparse entry for the new bound
+    /// lies past the current position; otherwise it keeps reading forward,
+    /// which never reads more frames than a fresh seek would. Returns whether
+    /// it re-seeked.
+    pub(super) fn advance_to(&mut self, lower_bound: &[u8]) -> Result<bool> {
+        if lower_bound < self.lower_bound.as_slice() {
+            return Err(invalid("relational segment cursor cannot move backwards"));
+        }
+        let fresh = Self::new_inner(Arc::clone(&self.layout), &self.prefix, lower_bound)?;
+        if self.finished || fresh.finished || fresh.offset > self.offset {
+            *self = fresh;
+            return Ok(true);
+        }
+        self.lower_bound = RecordBytes::copy(lower_bound)?;
+        Ok(false)
+    }
+
     fn read_next(&mut self) -> Result<Option<SegmentRecord>> {
+        // Metric totals are identical to one increment per frame; they are
+        // published once per call instead of once per frame.
+        let (mut records, mut bytes) = (0_u64, 0_u64);
+        let result = self.read_next_counted(&mut records, &mut bytes);
+        if records > 0 {
+            metrics::counter!("chirondb_relational_segment_lookup_records_total")
+                .increment(records);
+            metrics::counter!("chirondb_relational_segment_lookup_plaintext_bytes_total")
+                .increment(bytes);
+        }
+        result
+    }
+
+    fn read_next_counted(
+        &mut self,
+        records: &mut u64,
+        bytes: &mut u64,
+    ) -> Result<Option<SegmentRecord>> {
         while self.offset < self.layout.body_end {
             super::check_sql_cancelled()?;
             let start = self.offset;
@@ -316,9 +362,13 @@ impl SegmentPrefixCursor {
                 crate::resource_profile::current().sql_request_working_set_bytes as usize,
             )?;
             self.offset = end;
-            metrics::counter!("chirondb_relational_segment_lookup_records_total").increment(1);
-            metrics::counter!("chirondb_relational_segment_lookup_plaintext_bytes_total")
-                .increment((end - start) as u64);
+            *records += 1;
+            *bytes += (end - start) as u64;
+            #[cfg(test)]
+            PREFIX_FRAMES.with(|frames| {
+                let (count, size) = frames.get();
+                frames.set((count + 1, size + (end - start) as u64));
+            });
             if record.key.as_slice() < self.lower_bound.as_slice() {
                 continue;
             }
@@ -344,6 +394,7 @@ impl Iterator for SegmentPrefixCursor {
     }
 }
 
+#[cfg(test)]
 pub(super) fn write_segment(
     path: &Path,
     kind: SegmentKind,
@@ -353,6 +404,7 @@ pub(super) fn write_segment(
     write_segment_iter(path, kind, sequence, records.iter(), records.len())
 }
 
+#[cfg(test)]
 pub(super) fn write_segment_iter<'a>(
     path: &Path,
     kind: SegmentKind,
@@ -360,7 +412,25 @@ pub(super) fn write_segment_iter<'a>(
     records: impl Iterator<Item = &'a SegmentRecord> + Clone,
     count: usize,
 ) -> Result<AccountedMetadata> {
-    streaming::write_records(path, kind, sequence, records, count)
+    streaming::write_records(path, kind, sequence, records, count, Durability::Durable)
+}
+
+/// [`write_segment`] with the durability chosen by the directory's owner.
+pub(super) fn write_segment_as(
+    path: &Path,
+    kind: SegmentKind,
+    sequence: u64,
+    records: &[SegmentRecord],
+    durability: Durability,
+) -> Result<AccountedMetadata> {
+    streaming::write_records(
+        path,
+        kind,
+        sequence,
+        records.iter(),
+        records.len(),
+        durability,
+    )
 }
 
 pub(super) fn write_segment_stream<I: Iterator<Item = Result<SegmentRecord>>>(
@@ -369,7 +439,18 @@ pub(super) fn write_segment_stream<I: Iterator<Item = Result<SegmentRecord>>>(
     sequence: u64,
     source: impl Fn() -> Result<I>,
 ) -> Result<AccountedMetadata> {
-    streaming::write_stream(path, kind, sequence, source)
+    write_segment_stream_as(path, kind, sequence, Durability::Durable, source)
+}
+
+/// [`write_segment_stream`] with the durability chosen by the directory's owner.
+pub(super) fn write_segment_stream_as<I: Iterator<Item = Result<SegmentRecord>>>(
+    path: &Path,
+    kind: SegmentKind,
+    sequence: u64,
+    durability: Durability,
+    source: impl Fn() -> Result<I>,
+) -> Result<AccountedMetadata> {
+    streaming::write_stream(path, kind, sequence, durability, source)
 }
 
 #[cfg(test)]
@@ -654,6 +735,8 @@ fn read_frame(
     record_limit: usize,
 ) -> Result<([u8; RECORD_HEADER_LEN], SegmentRecord, usize)> {
     super::check_sql_cancelled()?;
+    #[cfg(test)]
+    FRAMES_READ.with(|frames| frames.set(frames.get() + 1));
     let header_end = offset
         .checked_add(RECORD_HEADER_LEN)
         .filter(|end| offset >= layout.body_start && *end <= layout.body_end)

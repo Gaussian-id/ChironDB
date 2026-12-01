@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "chirondb"
-version = "0.5.0"
+version = "0.7.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -458,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "chirondb-core"
-version = "0.5.0"
+version = "0.7.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -486,6 +486,7 @@ dependencies = [
  "reqwest 0.13.4",
  "ring",
  "roaring",
+ "rust-stemmers",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -500,6 +501,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "unicode-normalization",
  "url",
  "uuid",
  "wide",
@@ -515,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "chirondb-types"
-version = "0.5.0"
+version = "0.7.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -527,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "chirondb-ui-server"
-version = "0.5.0"
+version = "0.7.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -2816,6 +2818,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust-stemmers"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e46a2036019fdb888131db7a4c847a1063a7493f971ed94ea82c67eada63ca54"
+dependencies = [
+ "serde",
+ "serde_derive",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "2.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3911,6 +3923,15 @@ name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-segmentation"

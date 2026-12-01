@@ -285,7 +285,8 @@ fn checkpoint_installs_preadmitted_empty_index_catalog_with_no_new_storage_quota
             &mut current,
             &persisted,
             backings,
-            permit
+            permit,
+            None
         ));
         assert_eq!(pool.used(), 0);
     });
