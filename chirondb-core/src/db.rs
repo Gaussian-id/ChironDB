@@ -21115,16 +21115,32 @@ mod tests {
                 }
                 assert_eq!(mutations.len(), EDGE_BATCH_SIZE);
                 let coll = db.get_coll("docs").unwrap();
-                db.commit_graph_batch_locked(
-                    &mut coll.write(),
-                    GraphBatch {
-                        graph_epoch: crate::graph::GraphEpoch::INITIAL,
-                        edge_mutations: mutations,
-                        ..GraphBatch::default()
-                    },
-                    false,
-                )
-                .unwrap();
+                let batch = GraphBatch {
+                    graph_epoch: crate::graph::GraphEpoch::INITIAL,
+                    edge_mutations: mutations,
+                    ..GraphBatch::default()
+                };
+                // A `wait=false` commit keeps its decoded PREPARE charged to
+                // the storage pool until the background WAL flusher persists
+                // its marker. A writer that outruns the flusher is refused
+                // before PREPARE with retryable memory back-pressure; retry it
+                // as a client would.
+                let mut retries = 0;
+                loop {
+                    match db.commit_graph_batch_locked(&mut coll.write(), batch.clone(), false) {
+                        Ok(_) => break,
+                        Err(error)
+                            if error.detail().code == "sql.resource_exhausted.memory_pressure"
+                                && retries < 500 =>
+                        {
+                            retries += 1;
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        Err(error) => {
+                            panic!("graph batch {batch_index} after {retries} retries: {error}")
+                        }
+                    }
+                }
 
                 if seal_boundary {
                     let seal = prepare_forced_graph_vector_seal(&db, temp.path(), "docs");
