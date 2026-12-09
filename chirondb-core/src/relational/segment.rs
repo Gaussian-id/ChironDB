@@ -44,6 +44,8 @@ thread_local! {
     /// Prefix-cursor frames and plaintext bytes, counted per frame where the
     /// lookup metrics were once incremented.
     pub(super) static PREFIX_FRAMES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// Frame keys compared against a prefix cursor's lower bound.
+    pub(super) static BOUND_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -242,7 +244,25 @@ pub(super) struct SegmentPrefixCursor {
     prefix: RecordBytes,
     lower_bound: RecordBytes,
     offset: usize,
+    /// A frame at or past `lower_bound` was reached. Keys only grow after it,
+    /// so later frames skip the bound comparison; `admits` still checks each.
+    reached_bound: bool,
     finished: bool,
+    /// Frames and plaintext bytes read but not yet published to the lookup
+    /// metrics. A registry lookup per record cost ~40% of an index walk.
+    unpublished: (u64, u64),
+}
+
+impl Drop for SegmentPrefixCursor {
+    fn drop(&mut self) {
+        let (records, bytes) = std::mem::take(&mut self.unpublished);
+        if records > 0 {
+            metrics::counter!("chirondb_relational_segment_lookup_records_total")
+                .increment(records);
+            metrics::counter!("chirondb_relational_segment_lookup_plaintext_bytes_total")
+                .increment(bytes);
+        }
+    }
 }
 
 impl SegmentPrefixCursor {
@@ -288,7 +308,9 @@ impl SegmentPrefixCursor {
                 layout,
                 prefix: RecordBytes::copy(prefix)?,
                 lower_bound: RecordBytes::copy(lower_bound)?,
+                reached_bound: false,
                 finished: true,
+                unpublished: (0, 0),
             });
         }
         let position = layout
@@ -311,7 +333,9 @@ impl SegmentPrefixCursor {
             prefix: RecordBytes::copy(prefix)?,
             lower_bound: RecordBytes::copy(lower_bound)?,
             offset,
+            reached_bound: false,
             finished: false,
+            unpublished: (0, 0),
         })
     }
 
@@ -330,20 +354,17 @@ impl SegmentPrefixCursor {
             return Ok(true);
         }
         self.lower_bound = RecordBytes::copy(lower_bound)?;
+        // The raised bound has not been reached yet: compare keys again.
+        self.reached_bound = false;
         Ok(false)
     }
 
     fn read_next(&mut self) -> Result<Option<SegmentRecord>> {
         // Metric totals are identical to one increment per frame; they are
-        // published once per call instead of once per frame.
-        let (mut records, mut bytes) = (0_u64, 0_u64);
+        // published once per cursor, when it is dropped or replaced.
+        let (mut records, mut bytes) = std::mem::take(&mut self.unpublished);
         let result = self.read_next_counted(&mut records, &mut bytes);
-        if records > 0 {
-            metrics::counter!("chirondb_relational_segment_lookup_records_total")
-                .increment(records);
-            metrics::counter!("chirondb_relational_segment_lookup_plaintext_bytes_total")
-                .increment(bytes);
-        }
+        self.unpublished = (records, bytes);
         result
     }
 
@@ -352,29 +373,107 @@ impl SegmentPrefixCursor {
         records: &mut u64,
         bytes: &mut u64,
     ) -> Result<Option<SegmentRecord>> {
-        while self.offset < self.layout.body_end {
-            super::check_sql_cancelled()?;
-            let start = self.offset;
+        while let Some(start) = self.skip_below_bound(records, bytes)? {
+            // [2] The first frame at or past the bound: full read and CRC.
             let (_, record, end) = read_frame(
                 &self.layout,
                 start,
                 None,
                 crate::resource_profile::current().sql_request_working_set_bytes as usize,
             )?;
-            self.offset = end;
-            *records += 1;
-            *bytes += (end - start) as u64;
-            #[cfg(test)]
-            PREFIX_FRAMES.with(|frames| {
-                let (count, size) = frames.get();
-                frames.set((count + 1, size + (end - start) as u64));
-            });
-            if record.key.as_slice() < self.lower_bound.as_slice() {
-                continue;
+            self.consumed(start, end, records, bytes);
+            match self.admits(&record.key) {
+                Some(true) => return Ok(Some(record)),
+                Some(false) => return Ok(None),
+                None => {}
             }
-            return Ok(record.key.starts_with(&self.prefix).then_some(record));
         }
         Ok(None)
+    }
+
+    /// The next record, borrowed by `visit` instead of returned. A frame of
+    /// up to [`SMALL_FRAME`] bytes is read and verified on the stack, so a
+    /// walk of small frames (index entries) allocates and charges nothing
+    /// per frame; a larger one takes the owned path of [`Iterator::next`].
+    pub(super) fn visit_next<T>(
+        &mut self,
+        mut visit: impl FnMut(&[u8], &[u8]) -> T,
+    ) -> Result<Option<T>> {
+        if self.finished {
+            return Ok(None);
+        }
+        let (mut records, mut bytes) = std::mem::take(&mut self.unpublished);
+        let result = (|| {
+            while let Some(start) = self.skip_below_bound(&mut records, &mut bytes)? {
+                let mut frame = [0; SMALL_FRAME];
+                let (admitted, end) = match read_small_frame(&self.layout, start, &mut frame)? {
+                    Some((key, value, end)) => (
+                        self.admits(key).map(|ok| ok.then(|| visit(key, value))),
+                        end,
+                    ),
+                    None => {
+                        let (_, record, end) = read_frame(
+                            &self.layout,
+                            start,
+                            None,
+                            crate::resource_profile::current().sql_request_working_set_bytes
+                                as usize,
+                        )?;
+                        let admitted = self
+                            .admits(&record.key)
+                            .map(|ok| ok.then(|| visit(&record.key, &record.value)));
+                        (admitted, end)
+                    }
+                };
+                self.consumed(start, end, &mut records, &mut bytes);
+                if let Some(visited) = admitted {
+                    return Ok(visited);
+                }
+            }
+            Ok(None)
+        })();
+        self.unpublished = (records, bytes);
+        if !matches!(result, Ok(Some(_))) {
+            self.finished = true;
+        }
+        result
+    }
+
+    /// [1] Steps over frames before the bound, comparing only their keys and
+    /// skipping value copy and CRC; returns where the next frame at or past
+    /// the bound starts. Every frame the cursor yields is read and verified.
+    fn skip_below_bound(&mut self, records: &mut u64, bytes: &mut u64) -> Result<Option<usize>> {
+        if self.reached_bound {
+            return Ok((self.offset < self.layout.body_end).then_some(self.offset));
+        }
+        while self.offset < self.layout.body_end {
+            super::check_sql_cancelled_hot()?;
+            let start = self.offset;
+            let (below, end) = frame_key_below(&self.layout, start, &self.lower_bound)?;
+            if !below {
+                self.reached_bound = true;
+                return Ok(Some(start));
+            }
+            self.consumed(start, end, records, bytes);
+        }
+        Ok(None)
+    }
+
+    fn consumed(&mut self, start: usize, end: usize, records: &mut u64, bytes: &mut u64) {
+        self.offset = end;
+        *records += 1;
+        *bytes += (end - start) as u64;
+        #[cfg(test)]
+        PREFIX_FRAMES.with(|frames| {
+            let (count, size) = frames.get();
+            frames.set((count + 1, size + (end - start) as u64));
+        });
+    }
+
+    /// For a verified key: `None` below the bound (read on), `Some(false)`
+    /// past the prefix (the cursor ends), `Some(true)` yielded.
+    fn admits(&self, key: &[u8]) -> Option<bool> {
+        (key >= self.lower_bound.as_slice()).then(|| key.starts_with(&self.prefix))
     }
 }
 
@@ -728,25 +827,18 @@ fn validate_metadata(
 
 /// Reserve each payload before copying/decrypting its range. Returned byte
 /// owners keep their leases after the cursor advances, closes, or is moved.
-fn read_frame(
-    layout: &SegmentLayout,
-    offset: usize,
-    expected_length: Option<usize>,
-    record_limit: usize,
-) -> Result<([u8; RECORD_HEADER_LEN], SegmentRecord, usize)> {
-    super::check_sql_cancelled()?;
+/// Whether the key of the frame at `offset` sorts before `bound`, and the
+/// frame's end, without reading its value or checking its CRC.
+fn frame_key_below(layout: &SegmentLayout, offset: usize, bound: &[u8]) -> Result<(bool, usize)> {
     #[cfg(test)]
-    FRAMES_READ.with(|frames| frames.set(frames.get() + 1));
+    BOUND_PROBES.with(|probes| probes.set(probes.get() + 1));
+    // [1] The header is copied to the stack: no allocation or memory charge.
     let header_end = offset
         .checked_add(RECORD_HEADER_LEN)
         .filter(|end| offset >= layout.body_start && *end <= layout.body_end)
         .ok_or_else(|| corruption("row locator points outside its source body"))?;
-    let header: [u8; RECORD_HEADER_LEN] = layout
-        .file
-        .read_range_admitted(offset..header_end)?
-        .as_ref()
-        .try_into()
-        .expect("bounded record header");
+    let mut header = [0; RECORD_HEADER_LEN];
+    layout.file.read_into(offset, &mut header)?;
     let key_len = u32::from_le_bytes(header[..4].try_into().expect("key length")) as usize;
     let value_len = u32::from_le_bytes(header[4..8].try_into().expect("value length")) as usize;
     let key_end = header_end
@@ -756,6 +848,30 @@ fn read_frame(
         .checked_add(value_len)
         .filter(|end| *end <= layout.body_end)
         .ok_or_else(|| corruption("truncated relational segment record"))?;
+    // [2] Short keys (every index and row key today) are compared from the
+    //     stack too; a longer one goes through an admitted range.
+    const STACK_KEY: usize = 64;
+    let below = if key_len <= STACK_KEY {
+        let mut key = [0; STACK_KEY];
+        layout.file.read_into(header_end, &mut key[..key_len])?;
+        &key[..key_len] < bound
+    } else {
+        layout
+            .file
+            .read_range_admitted(header_end..key_end)?
+            .as_ref()
+            < bound
+    };
+    Ok((below, end))
+}
+
+fn read_frame(
+    layout: &SegmentLayout,
+    offset: usize,
+    expected_length: Option<usize>,
+    record_limit: usize,
+) -> Result<([u8; RECORD_HEADER_LEN], SegmentRecord, usize)> {
+    let (header, header_end, key_end, end) = frame_bounds(layout, offset)?;
     if expected_length.is_some_and(|length| end - offset != length) {
         return Err(corruption("row locator frame length mismatch"));
     }
@@ -770,6 +886,87 @@ fn read_frame(
         return Err(corruption("relational segment record CRC mismatch"));
     }
     Ok((header, SegmentRecord { key, value }, end))
+}
+
+/// Frames up to this size are verified on the stack by
+/// [`SegmentPrefixCursor::visit_next`].
+const SMALL_FRAME: usize = 256;
+
+/// The header and the key, value and frame ends of the frame at `offset`,
+/// checked against the body. Counts the frame read for tests.
+fn frame_bounds(
+    layout: &SegmentLayout,
+    offset: usize,
+) -> Result<([u8; RECORD_HEADER_LEN], usize, usize, usize)> {
+    super::check_sql_cancelled_hot()?;
+    #[cfg(test)]
+    FRAMES_READ.with(|frames| frames.set(frames.get() + 1));
+    let mut header = [0; RECORD_HEADER_LEN];
+    frame_header_end(layout, offset)?;
+    layout.file.read_into(offset, &mut header)?;
+    let (header_end, key_end, end) = frame_ends(layout, offset, &header)?;
+    Ok((header, header_end, key_end, end))
+}
+
+/// Where the header of the frame at `offset` ends, if it lies in the body.
+fn frame_header_end(layout: &SegmentLayout, offset: usize) -> Result<usize> {
+    offset
+        .checked_add(RECORD_HEADER_LEN)
+        .filter(|end| offset >= layout.body_start && *end <= layout.body_end)
+        .ok_or_else(|| corruption("row locator points outside its source body"))
+}
+
+/// The header, key and frame ends of the frame at `offset` with `header`,
+/// checked against the body.
+fn frame_ends(
+    layout: &SegmentLayout,
+    offset: usize,
+    header: &[u8; RECORD_HEADER_LEN],
+) -> Result<(usize, usize, usize)> {
+    let header_end = frame_header_end(layout, offset)?;
+    let key_len = u32::from_le_bytes(header[..4].try_into().expect("key length")) as usize;
+    let value_len = u32::from_le_bytes(header[4..8].try_into().expect("value length")) as usize;
+    let key_end = header_end
+        .checked_add(key_len)
+        .ok_or_else(|| corruption("record key offset overflow"))?;
+    let end = key_end
+        .checked_add(value_len)
+        .filter(|end| *end <= layout.body_end)
+        .ok_or_else(|| corruption("truncated relational segment record"))?;
+    Ok((header_end, key_end, end))
+}
+
+/// A verified small frame's key, value and end offset.
+type SmallFrame<'f> = (&'f [u8], &'f [u8], usize);
+
+/// The CRC-verified key and value of a frame of at most [`SMALL_FRAME`]
+/// bytes and the frame's end. One read of up to [`SMALL_FRAME`] bytes covers
+/// header and body (one chunk lookup on encrypted storage instead of two);
+/// `None` for a larger frame, which [`read_frame`] reads again.
+fn read_small_frame<'f>(
+    layout: &SegmentLayout,
+    offset: usize,
+    frame: &'f mut [u8; SMALL_FRAME],
+) -> Result<Option<SmallFrame<'f>>> {
+    super::check_sql_cancelled_hot()?;
+    frame_header_end(layout, offset)?;
+    let read = (layout.body_end - offset).min(SMALL_FRAME);
+    layout.file.read_into(offset, &mut frame[..read])?;
+    let header: [u8; RECORD_HEADER_LEN] = frame[..RECORD_HEADER_LEN]
+        .try_into()
+        .expect("record header");
+    let (_, key_end, end) = frame_ends(layout, offset, &header)?;
+    if end - offset > SMALL_FRAME {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    FRAMES_READ.with(|frames| frames.set(frames.get() + 1));
+    let (key, value) =
+        frame[RECORD_HEADER_LEN..end - offset].split_at(key_end - offset - RECORD_HEADER_LEN);
+    if record_crc(key, value) != u32::from_le_bytes(header[8..].try_into().expect("record CRC")) {
+        return Err(corruption("relational segment record CRC mismatch"));
+    }
+    Ok(Some((key, value, end)))
 }
 
 #[cfg(test)]
@@ -1025,6 +1222,59 @@ mod tests {
         assert!(outside.finished);
         assert!(outside.next().is_none());
         assert!(reader.prefix_cursor_from(b"key-", b"other").is_err());
+    }
+
+    #[test]
+    fn visited_frames_match_owned_frames_and_small_frames_still_check_crc() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("visit.rseg");
+        // Every 7th frame is past SMALL_FRAME, so both read paths alternate.
+        let records = (0_u32..600)
+            .map(|value| SegmentRecord {
+                key: format!("key-{value:04}").into_bytes().into(),
+                value: vec![(value % 251) as u8; if value % 7 == 0 { 2 * SMALL_FRAME } else { 16 }]
+                    .into(),
+            })
+            .collect::<Vec<_>>();
+        write_segment(&path, SegmentKind::Index, 13, &records).unwrap();
+        let reader = SegmentReader::open(&path).unwrap();
+        for (prefix, lower) in [
+            (b"key-".as_slice(), b"key-".as_slice()),
+            (b"key-0", b"key-0123"),
+            (b"key-04", b"key-04"),
+            (b"key-", b"key-0599"),
+            (b"zzz", b"zzz"),
+        ] {
+            let owned = reader
+                .prefix_cursor_from(prefix, lower)
+                .unwrap()
+                .map(|record| record.map(|record| (record.key.to_vec(), record.value.to_vec())))
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            let mut cursor = reader.prefix_cursor_from(prefix, lower).unwrap();
+            let mut visited = Vec::new();
+            while let Some(record) = cursor
+                .visit_next(|key, value| (key.to_vec(), value.to_vec()))
+                .unwrap()
+            {
+                visited.push(record);
+            }
+            assert_eq!(visited, owned, "{prefix:?} from {lower:?}");
+            assert!(cursor.visit_next(|_, _| ()).unwrap().is_none());
+        }
+        // A flipped value byte in a small frame fails its CRC on the visit path.
+        let mut bytes = fs::read(&path).unwrap();
+        let at = bytes
+            .windows(8)
+            .position(|window| window == b"key-0123")
+            .unwrap()
+            + 8;
+        bytes[at] ^= 0xff;
+        fs::write(&path, bytes).unwrap();
+        let reader = SegmentReader::open(&path).unwrap();
+        let mut cursor = reader.prefix_cursor_from(b"key-", b"key-0123").unwrap();
+        assert!(cursor.visit_next(|_, _| ()).is_err());
+        assert!(cursor.visit_next(|_, _| ()).unwrap().is_none());
     }
 
     #[test]

@@ -120,6 +120,7 @@ impl WorkLimiter {
         Some(self.admit(&mut state, tenant))
     }
 
+    #[cfg(test)]
     pub(super) async fn acquire(&self, tenant: &str) -> Option<WorkPermit> {
         self.acquire_with_policy(tenant, Policy::Strict).await
     }

@@ -47,12 +47,28 @@ pub(crate) type CredentialLease<'a> = Option<parking_lot::RwLockReadGuard<'a, ()
 pub(super) struct ObservedCredentials {
     current: HashMap<[u8; 32], Arc<CredentialEpoch>>,
     retiring: Vec<Arc<CredentialEpoch>>,
+    /// The key list `current` was built from, so an unchanged list skips
+    /// rehashing on every request.
+    keys: Vec<Arc<str>>,
     pub(super) file_error: Option<io::ErrorKind>,
+    #[cfg(test)]
+    pub(super) full_observations: usize,
 }
 impl ObservedCredentials {
     pub(super) fn observe(&mut self, keys: &[Arc<str>]) -> Vec<Arc<CredentialEpoch>> {
+        // [1] Drop drained barriers; with none pending and the same list,
+        // nothing can change, so skip the hashing below.
         self.retiring
             .retain(|epoch| !epoch.drained.load(Ordering::Acquire));
+        if self.retiring.is_empty() && self.keys.as_slice() == keys {
+            return Vec::new();
+        }
+        // [2] Close every epoch whose key is gone and open one per new key.
+        #[cfg(test)]
+        {
+            self.full_observations += 1;
+        }
+        self.keys = keys.to_vec();
         let digests: HashSet<[u8; 32]> = keys
             .iter()
             .map(|key| Sha256::digest(key.as_bytes()).into())

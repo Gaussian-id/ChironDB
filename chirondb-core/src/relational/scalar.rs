@@ -417,7 +417,7 @@ pub(super) fn value(
     row: &dyn ScalarRow,
     parameters: &[RelationalValue],
 ) -> Result<RelationalValue> {
-    check_sql_cancelled()?;
+    check_sql_cancelled_hot()?;
     if let Some(value) = row.leaf_value(expression)? {
         return Ok(value);
     }

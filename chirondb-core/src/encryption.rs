@@ -936,6 +936,42 @@ impl PersistentFile {
         }
     }
 
+    /// Copies `out.len()` plaintext bytes at `offset` into a caller buffer:
+    /// no allocation and no memory charge, for small fixed reads such as
+    /// record headers. The decrypted chunks stay in the shared chunk cache.
+    pub(crate) fn read_into(&self, offset: usize, out: &mut [u8]) -> Result<()> {
+        let end = offset
+            .checked_add(out.len())
+            .filter(|end| *end <= self.len)
+            .ok_or_else(|| {
+                GaussError::InvalidRequest(format!(
+                    "persisted range at {offset} is outside {} ({} bytes)",
+                    self.path.display(),
+                    self.len
+                ))
+            })?;
+        match &self.storage {
+            PersistentStorage::Plain(mmap) => out.copy_from_slice(&mmap[offset..end]),
+            PersistentStorage::Encrypted { ciphertext, layout } => {
+                let chunk_size = layout.info().chunk_size;
+                let mut copied = 0;
+                while copied < out.len() {
+                    let position = offset + copied;
+                    let index = position / chunk_size;
+                    let chunk = self.encrypted_chunk(ciphertext, layout, index)?;
+                    let from = position - index * chunk_size;
+                    let take = (out.len() - copied).min(chunk.bytes.len().saturating_sub(from));
+                    if take == 0 {
+                        return Err(corruption("plaintext chunk slice is out of bounds"));
+                    }
+                    out[copied..copied + take].copy_from_slice(&chunk.bytes[from..from + take]);
+                    copied += take;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn reader(&self) -> PersistentReader<'_> {
         PersistentReader {
             file: self,

@@ -329,6 +329,12 @@ impl AuditWriter {
             }
             state.sequence.saturating_sub(state.durable_sequence)
         };
+        self.finish_grouped_ack(sequence, backlog)
+    }
+
+    /// The part of a grouped acknowledgement after the writer lock: wake the
+    /// committer and apply backpressure once too many reads are unsynced.
+    fn finish_grouped_ack(&self, sequence: u64, backlog: u64) -> Result<()> {
         self.wake_group_committer();
         if backlog >= AUDIT_GROUPED_UNSYNCED_MAX {
             metrics::counter!("chirondb_audit_grouped_read_backpressure_total").increment(1);
@@ -1090,8 +1096,37 @@ impl AuditWriter {
             && is_successful_access(category, outcome)
             && self.read_ack() == ReadAck::Grouped
         {
-            let sequence = append(false, false)?;
-            return self.acknowledge_grouped(sequence);
+            // [1] Append and observe the unsynced backlog under one lock.
+            let mut flush = None;
+            let (sequence, backlog) = self.append_locked(
+                category,
+                operation,
+                operation_id,
+                outcome,
+                collection,
+                context,
+                error_code,
+                &details,
+                false,
+                false,
+                false,
+                &mut flush,
+            )?;
+            // [2] A registry flush runs after the lock and can latch a writer
+            //     error: re-check under the lock exactly as before.
+            if let Some(flush) = flush {
+                self.run_registry_flush(flush);
+                return self.acknowledge_grouped(sequence);
+            }
+            // [3] Otherwise the append's own checks (open writer, no latched
+            //     error) are the acknowledgement's checks; only shutdown can
+            //     have changed since.
+            if self.closed.load(Ordering::Acquire) {
+                return Err(GaussError::AuditUnavailable(
+                    "audit writer is shutting down".to_string(),
+                ));
+            }
+            return self.finish_grouped_ack(sequence, backlog);
         }
         append(false, true).map(|_| ())
     }
@@ -1112,20 +1147,22 @@ impl AuditWriter {
         wait: bool,
     ) -> Result<u64> {
         let mut flush = None;
-        let appended = self.append_locked(
-            category,
-            operation,
-            operation_id,
-            outcome,
-            collection,
-            context,
-            error_code,
-            details,
-            durable,
-            once,
-            wait,
-            &mut flush,
-        );
+        let appended = self
+            .append_locked(
+                category,
+                operation,
+                operation_id,
+                outcome,
+                collection,
+                context,
+                error_code,
+                details,
+                durable,
+                once,
+                wait,
+                &mut flush,
+            )
+            .map(|(sequence, _)| sequence);
         // The writer lock is released: other appends proceed during the
         // registry's merge, segment write and fsync.
         if let Some(flush) = flush {
@@ -1149,7 +1186,7 @@ impl AuditWriter {
         once: bool,
         wait: bool,
         flush: &mut Option<registry::Flush>,
-    ) -> Result<u64> {
+    ) -> Result<(u64, u64)> {
         let mut state = self
             .state
             .lock()
@@ -1168,7 +1205,7 @@ impl AuditWriter {
                 return Err(audit_unavailable(invalid(error.to_string())));
             }
             let flushing = state.registry.flush_running();
-            if state.registry.must_wait_for_flush() {
+            if !state.registry.make_room() {
                 metrics::counter!("chirondb_audit_registry_backpressure_total").increment(1);
             } else if !once {
                 break None;
@@ -1221,10 +1258,16 @@ impl AuditWriter {
             if let Some(error) = state.writer_error.as_deref() {
                 return Err(audit_unavailable(invalid(error.to_string())));
             }
-            return Ok(frontier);
+            return Ok((
+                frontier,
+                state.sequence.saturating_sub(state.durable_sequence),
+            ));
         }
         let rotate = (|| -> Result<()> {
             crate::failpoint::check("audit.before_rotate")?;
+            // The length is read from the file, not tracked here: a segment
+            // grown or replaced outside the writer must still rotate (and so
+            // fail closed when its directory is gone).
             if state.file.metadata()?.len() >= AUDIT_SEGMENT_BYTES && state.group_pending > 0 {
                 state.file.sync_all()?;
                 state.durable_sequence = state.sequence;
@@ -1345,7 +1388,8 @@ impl AuditWriter {
                 return Err(audit_unavailable(invalid(error.to_string())));
             }
         }
-        Ok(next)
+        // The unsynced backlog this append leaves, for a grouped acknowledgement.
+        Ok((next, state.sequence.saturating_sub(state.durable_sequence)))
     }
 
     fn recover_interrupted(&self, _root: &Path) -> Result<()> {
@@ -2273,6 +2317,40 @@ mod tests {
             details: Value::Null,
             durable: false,
         }
+    }
+
+    #[test]
+    fn grouped_read_after_the_audit_directory_fails_is_not_acknowledged() {
+        // The MCP interoperability gate breaks audit storage from outside: it
+        // grows the active segment to the rotation size, then replaces the
+        // audit directory with a file. The next read must rotate, fail and be
+        // refused rather than served.
+        let temp = TempDir::new().unwrap();
+        let writer = AuditWriter::open(temp.path()).unwrap();
+        let context = AuditContext::embedded();
+        writer.set_relaxed(true);
+        writer.set_read_ack(ReadAck::Grouped);
+        writer
+            .record_deferred(grouped_read_event(&context))
+            .unwrap()
+            .acknowledge_read()
+            .unwrap();
+        let audit = temp.path().join("audit");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(audit.join("audit.jsonl"))
+            .unwrap()
+            .set_len(AUDIT_SEGMENT_BYTES)
+            .unwrap();
+        std::fs::rename(&audit, temp.path().join("audit-disabled")).unwrap();
+        std::fs::write(&audit, "audit storage failed").unwrap();
+        let served = writer
+            .record_deferred(grouped_read_event(&context))
+            .and_then(|receipt| receipt.acknowledge_read());
+        assert!(
+            matches!(served, Err(GaussError::AuditUnavailable(_))),
+            "{served:?}"
+        );
     }
 
     #[test]

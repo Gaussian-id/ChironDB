@@ -262,6 +262,19 @@ impl<K: Eq + Hash> Seen<K> {
     }
 }
 impl<'a> Seen<&'a str> {
+    /// A set admitted for `capacity` borrowed keys up front, so inserts up to
+    /// it neither grow the table nor touch the shared pool.
+    pub(super) fn with_capacity(capacity: usize) -> Result<Self> {
+        let mut seen = Self::default();
+        seen.keys.try_reserve(capacity).map_err(|_| exhausted())?;
+        seen.memory.prepare(
+            bytes(seen.keys.capacity(), 64)?
+                .checked_add(256)
+                .ok_or_else(exhausted)?,
+        )?;
+        Ok(seen)
+    }
+
     pub(super) fn insert(&mut self, id: &'a str) -> Result<bool> {
         if self.keys.contains(id) {
             return Ok(false);

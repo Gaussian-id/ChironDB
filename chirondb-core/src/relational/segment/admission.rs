@@ -103,7 +103,7 @@ impl EncodedBuffer {
         limit: usize,
         formatter: impl serde_json::ser::Formatter,
     ) -> Result<Self> {
-        super::super::check_sql_cancelled()?;
+        super::super::check_sql_cancelled_hot()?;
         let mut output = Self {
             bytes: Vec::new(),
             charge: Charge::storage(),
@@ -114,7 +114,7 @@ impl EncodedBuffer {
             &mut output,
             formatter,
         ));
-        super::super::check_sql_cancelled()?;
+        super::super::check_sql_cancelled_hot()?;
         if output.exhausted {
             return Err(super::super::sql_overloaded());
         }
@@ -142,7 +142,7 @@ impl EncodedBuffer {
 
 impl Write for EncodedBuffer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        super::super::check_sql_cancelled().map_err(io::Error::other)?;
+        super::super::check_sql_cancelled_hot().map_err(io::Error::other)?;
         if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
             self.exhausted = true;
             return Err(io::Error::other(

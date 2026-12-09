@@ -1,6 +1,7 @@
-//! Rebuildable disk index over verified audit records. The only live history is
-//! a preadmitted 512-record delta plus at most one full delta whose disk flush
-//! runs outside the writer lock; immutable cursor pins survive merges.
+//! Rebuildable disk index over verified audit records. The live history is a
+//! preadmitted 512-record delta plus up to [`PENDING`] full deltas not yet on
+//! disk, which one flush outside the writer lock writes as a single run;
+//! immutable cursor pins survive merges.
 use super::*;
 use crate::relational::{
     disk_map::{Cursor, DiskMap},
@@ -9,6 +10,14 @@ use crate::relational::{
 use serde::Deserialize;
 
 const DELTA: usize = 512;
+/// Full deltas that may wait for disk at once, the running flush's included.
+/// A cascading merge of large runs can outlast many deltas of appends; this
+/// queue absorbs it instead of stalling every audited request, and appenders
+/// wait only when it is full or its memory is not admitted.
+const PENDING: usize = 32;
+// Two was the old bound (one flushing, one filling) that stalled appends for
+// a large merge's whole duration.
+const _: () = assert!(PENDING * DELTA >= 16 * 1024);
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) struct Terminal {
     pub(super) operation_id: String,
@@ -52,13 +61,17 @@ pub(super) struct Registry {
     /// `None` only while a [`Flush`] owns the map outside the writer lock.
     pub(super) disk: Option<DiskMap>,
     delta: Vec<Owned<Entry>>,
-    /// A full delta that is not yet on disk: either a running [`Flush`]
-    /// (`disk` is `None`) or a failed one that the next append retries
-    /// before writing audit bytes. Lookups consult it like the delta.
-    flushing: Option<Arc<Vec<Owned<Entry>>>>,
+    /// Full deltas not yet on disk, oldest first: those a running [`Flush`]
+    /// writes (`disk` is `None`), deltas queued behind it, or a failed
+    /// flush's batches that the next append retries before writing audit
+    /// bytes. Lookups consult them like the delta.
+    flushing: Vec<Arc<Vec<Owned<Entry>>>>,
     /// Preadmitted storage for the next delta, so a swap cannot allocate.
     spare: Vec<Owned<Entry>>,
     _memory: MetadataCharge,
+    /// Delta storage beyond the two `_memory` admits: one per queued batch
+    /// after the first.
+    queued_memory: MetadataCharge,
     #[cfg(test)]
     pub(super) recovery_decoded_records: u64,
 }
@@ -77,13 +90,15 @@ impl Registry {
                 .map_err(|_| invalid("audit registry allocation failed"))?;
         }
         let path = audit_log_path(root);
+        let queued_memory = memory.empty_in_same_pool();
         let mut registry = Self {
             // Rebuilt from the verified log on every start: scratch, not fsynced.
             disk: Some(DiskMap::scratch(path.parent().expect("audit parent"))?),
             delta,
-            flushing: None,
+            flushing: Vec::new(),
             spare,
             _memory: memory,
+            queued_memory,
             #[cfg(test)]
             recovery_decoded_records: 0,
         };
@@ -179,7 +194,7 @@ impl Registry {
             }
             return Ok(());
         }
-        if self.flushing.is_some() || self.delta.len() == DELTA {
+        if !self.flushing.is_empty() || self.delta.len() == DELTA {
             self.flush()?;
         }
         Ok(())
@@ -196,10 +211,36 @@ impl Registry {
     pub(super) fn flush_running(&self) -> bool {
         self.disk.is_none()
     }
-    /// Backpressure: the active delta is full and the previous one is still
-    /// being flushed. The appender waits instead of growing memory.
-    pub(super) fn must_wait_for_flush(&self) -> bool {
-        self.flush_running() && self.delta.len() == DELTA
+    /// Room for the next entry. While a flush runs, a full delta queues
+    /// behind it; `false` is backpressure: the queue is full or its memory
+    /// was refused, and the appender waits instead of growing memory.
+    pub(super) fn make_room(&mut self) -> bool {
+        !self.flush_running() || self.delta.len() < DELTA || self.queue_full_delta()
+    }
+    /// Move the full delta behind the batches not yet on disk and continue
+    /// in admitted storage. `false` leaves everything unchanged.
+    fn queue_full_delta(&mut self) -> bool {
+        // [1] Bound the queue and admit the storage the next delta needs.
+        if self.flushing.len() >= PENDING {
+            return false;
+        }
+        let slot = (std::mem::size_of::<Owned<Entry>>() * DELTA) as u64;
+        let before = slot * self.flushing.len().saturating_sub(1) as u64;
+        if self
+            .queued_memory
+            .prepare(slot * self.flushing.len() as u64)
+            .is_err()
+        {
+            return false;
+        }
+        if self.spare.capacity() < DELTA && self.spare.try_reserve_exact(DELTA).is_err() {
+            self.queued_memory.reduce(before);
+            return false;
+        }
+        // [2] Swap: the full delta keeps its storage in the queue.
+        let full = std::mem::replace(&mut self.delta, std::mem::take(&mut self.spare));
+        self.flushing.push(Arc::new(full));
+        true
     }
     pub(super) fn disk(&self) -> Result<&DiskMap> {
         self.disk.as_ref().ok_or_else(flush_in_progress)
@@ -209,61 +250,73 @@ impl Registry {
     }
     /// Synchronously write every entry not yet on disk.
     pub(super) fn flush(&mut self) -> Result<()> {
-        if let Some(batch) = &self.flushing {
-            insert(self.disk.as_mut().ok_or_else(flush_in_progress)?, batch)?;
-            self.retire_flushing();
-        }
+        let entries = self.flushing.iter().flat_map(|batch| batch.iter());
         insert(
             self.disk.as_mut().ok_or_else(flush_in_progress)?,
-            &self.delta,
+            entries.chain(&self.delta),
         )?;
+        self.retire_flushed(self.flushing.len());
         self.delta.clear();
         Ok(())
     }
-    /// Hand a full delta and the disk map to an out-of-lock flush. Appends
-    /// continue into the preadmitted spare delta meanwhile.
+    /// Hand every full delta not yet on disk and the disk map to one
+    /// out-of-lock flush. Appends continue into the preadmitted spare delta
+    /// meanwhile. With the map present, the queue holds only a failed
+    /// flush's batches, which prepare() already retried synchronously.
     pub(super) fn start_flush(&mut self) -> Option<Flush> {
-        if self.delta.len() != DELTA || self.flushing.is_some() || self.disk.is_none() {
-            return None;
-        }
+        self.disk.as_ref()?;
         // Normally preadmitted; if not, prepare() flushes synchronously.
-        if self.spare.capacity() < DELTA && self.spare.try_reserve_exact(DELTA).is_err() {
+        if self.delta.len() == DELTA {
+            self.queue_full_delta();
+        }
+        if self.flushing.is_empty() {
             return None;
         }
-        let batch = Arc::new(std::mem::replace(
-            &mut self.delta,
-            std::mem::take(&mut self.spare),
-        ));
-        self.flushing = Some(Arc::clone(&batch));
         Some(Flush {
             disk: self.disk.take()?,
-            batch,
+            batches: self.flushing.clone(),
         })
     }
-    /// Return the disk map. A failed batch stays visible and pending.
+    /// Return the disk map. Failed batches stay visible and pending.
     pub(super) fn finish_flush(&mut self, flush: Flush, result: Result<()>) -> Result<()> {
-        let Flush { disk, batch } = flush;
-        drop(batch);
+        let Flush { disk, batches } = flush;
+        let written = batches.len();
+        drop(batches);
         self.disk = Some(disk);
         if result.is_ok() {
-            self.retire_flushing();
+            self.retire_flushed(written);
         }
         result
     }
-    fn retire_flushing(&mut self) {
-        let Some(batch) = self.flushing.take() else {
-            return;
-        };
-        if let Ok(mut batch) = Arc::try_unwrap(batch) {
-            batch.clear();
-            if self.spare.capacity() < batch.capacity() {
-                self.spare = batch;
+    /// Drop the oldest `count` batches, now on disk. Once the queue is empty
+    /// one of their buffers becomes the spare delta again.
+    fn retire_flushed(&mut self, count: usize) {
+        let mut recycled = None;
+        for batch in self.flushing.drain(..count) {
+            if recycled.is_none()
+                && let Ok(mut batch) = Arc::try_unwrap(batch)
+            {
+                batch.clear();
+                recycled = Some(batch);
             }
         }
+        if self.flushing.is_empty()
+            && let Some(batch) = recycled
+            && self.spare.capacity() < batch.capacity()
+        {
+            self.spare = batch;
+        }
+        let slot = (std::mem::size_of::<Owned<Entry>>() * DELTA) as u64;
+        self.queued_memory
+            .reduce(slot * self.flushing.len().saturating_sub(1) as u64);
     }
-    /// Newest first: active delta, then the batch being flushed.
+    /// Newest first: active delta, then the batches not yet on disk.
     pub(super) fn memory_terminal(&self, id: &str) -> Result<Option<Owned<Terminal>>> {
-        let flushing = self.flushing.iter().flat_map(|batch| batch.iter().rev());
+        let flushing = self
+            .flushing
+            .iter()
+            .rev()
+            .flat_map(|batch| batch.iter().rev());
         for entry in self.delta.iter().rev().chain(flushing) {
             if let Entry::Terminal(value) = &**entry
                 && value.operation_id == id
@@ -301,20 +354,26 @@ impl Registry {
     }
 }
 
-/// A full delta being written to disk without the writer lock. Only the
-/// thread holding it touches the map until [`Registry::finish_flush`].
+/// Full deltas being written to disk as one run without the writer lock.
+/// Only the thread holding it touches the map until [`Registry::finish_flush`].
 #[derive(Debug)]
 pub(super) struct Flush {
     disk: DiskMap,
-    batch: Arc<Vec<Owned<Entry>>>,
+    batches: Vec<Arc<Vec<Owned<Entry>>>>,
 }
 impl Flush {
     pub(super) fn run(&mut self) -> Result<()> {
-        insert(&mut self.disk, &self.batch)
+        insert(
+            &mut self.disk,
+            self.batches.iter().flat_map(|batch| batch.iter()),
+        )
     }
 }
 
-fn insert(disk: &mut DiskMap, entries: &[Owned<Entry>]) -> Result<()> {
+fn insert<'e>(
+    disk: &mut DiskMap,
+    entries: impl IntoIterator<Item = &'e Owned<Entry>>,
+) -> Result<()> {
     disk.insert_batch(|batch| {
         for entry in entries {
             batch.insert(&entry.key(), &**entry)?;
@@ -598,7 +657,12 @@ mod tests {
                 (
                     state.registry.flush_running(),
                     state.registry.delta.len(),
-                    state.registry.flushing.as_ref().map(|batch| batch.len()),
+                    state
+                        .registry
+                        .flushing
+                        .iter()
+                        .map(|batch| batch.len())
+                        .sum::<usize>(),
                     state.sequence,
                 )
             })
@@ -665,7 +729,7 @@ mod tests {
             observed
                 .0
                 .expect("state lock must be free during the flush"),
-            (true, 0, Some(DELTA), DELTA as u64)
+            (true, 0, DELTA, DELTA as u64)
         );
         assert_eq!(
             present.0.expect("in-memory lookup during flush"),
@@ -695,7 +759,7 @@ mod tests {
         {
             let state = writer.state.lock().unwrap();
             assert!(!state.registry.flush_running());
-            assert!(state.registry.flushing.is_none());
+            assert!(state.registry.flushing.is_empty());
             assert!(state.registry.delta.is_empty());
         }
         for id in &ids {
@@ -721,9 +785,12 @@ mod tests {
         }
     }
 
+    /// Full deltas queue behind a running flush up to `PENDING` batches not
+    /// yet on disk; only then does an appender wait, before taking a chain
+    /// position. The flushing thread then writes every queued batch.
     #[cfg(feature = "fault-injection")]
     #[test]
-    fn second_full_delta_waits_for_the_running_flush() {
+    fn full_deltas_queue_behind_the_running_flush_up_to_the_bound() {
         let root = tempfile::tempdir().unwrap();
         let writer = AuditWriter::open(root.path()).unwrap();
         writer.set_relaxed(true);
@@ -744,69 +811,67 @@ mod tests {
                 }
             }
         };
+        let snapshot = |writer: &AuditWriter| {
+            let state = writer.state.lock().unwrap();
+            (
+                state.registry.flush_running(),
+                state.registry.flushing.len(),
+                state.registry.delta.len(),
+                state.sequence,
+            )
+        };
         let flusher = std::thread::spawn(append(DELTA));
         let paused = wait_for(&marker);
         // Grouped reads may still wait for group fsyncs at the backlog cap;
         // those are not paused, so completion here proves no flush wait.
         let limit = LIVENESS;
-        // A whole second delta is accepted while the first is flushed.
-        let second = within(limit, append(DELTA));
+        // PENDING - 1 more deltas are accepted while the first is flushed:
+        // all but the last queue, and the last is the full active delta.
+        let queued = within(limit, append((PENDING - 1) * DELTA));
         let observed = {
             let writer = Arc::clone(&writer);
-            within(limit, move || {
-                let state = writer.state.lock().unwrap();
-                (
-                    state.registry.must_wait_for_flush(),
-                    state.registry.delta.len(),
-                    state.registry.delta.capacity(),
-                    state.registry.flushing.as_ref().map(|batch| batch.len()),
-                    state.sequence,
-                )
-            })
+            within(limit, move || snapshot(&writer))
         };
-        // A third delta would exceed the bound: the appender waits, and its
-        // record has not taken a chain position while the flush is held.
-        let (blocked_early, blocked_late, blocked) = within(HELD, append(1));
-        let held = {
-            let state = writer.state.lock().unwrap();
-            (
-                state.registry.must_wait_for_flush(),
-                state.sequence,
-                release.exists(),
-            )
-        };
+        // One more delta reaches the bound; the record after it waits and
+        // has not taken a chain position while the flush is held.
+        let (blocked_early, blocked_late, blocked) = within(HELD, append(DELTA + 1));
+        let held = (snapshot(&writer), release.exists());
         std::fs::write(&release, b"continue").unwrap();
         flusher.join().unwrap();
-        second.2.join().unwrap();
+        queued.2.join().unwrap();
         observed.2.join().unwrap();
         blocked.join().unwrap();
         assert!(paused, "registry flush did not reach its storage boundary");
-        second
-            .0
-            .expect("the second delta must not wait for the flush");
+        queued.0.expect("queued deltas must not wait for the flush");
         assert_eq!(
             observed
                 .0
                 .expect("state lock must be free during the flush"),
-            (true, DELTA, DELTA, Some(DELTA), 2 * DELTA as u64)
+            (true, PENDING - 1, DELTA, (PENDING * DELTA) as u64)
         );
-        assert!(blocked_early.is_none(), "a third delta grew memory");
-        assert_eq!(held, (true, 2 * DELTA as u64, false));
+        assert!(blocked_early.is_none(), "the queue grew past its bound");
+        assert_eq!(
+            held,
+            (
+                (true, PENDING, DELTA, ((PENDING + 1) * DELTA) as u64),
+                false
+            )
+        );
         blocked_late.recv().unwrap();
-        {
-            // The flushing thread wrote the queued second delta as well.
-            let state = writer.state.lock().unwrap();
-            assert!(!state.registry.flush_running());
-            assert!(state.registry.flushing.is_none());
-            assert_eq!(state.registry.delta.len(), 1);
-            assert_eq!(state.sequence, 2 * DELTA as u64 + 1);
-        }
+        // The flushing thread wrote every queued batch as well.
+        assert_eq!(
+            snapshot(&writer),
+            (false, 0, 1, ((PENDING + 1) * DELTA + 1) as u64)
+        );
         drop(env);
         writer.flush_and_shutdown().unwrap();
         drop(writer);
         verify_hash_chain(root.path()).unwrap();
         let writer = AuditWriter::open(root.path()).unwrap();
-        assert_eq!(writer.state.lock().unwrap().sequence, 2 * DELTA as u64 + 1);
+        assert_eq!(
+            writer.state.lock().unwrap().sequence,
+            ((PENDING + 1) * DELTA + 1) as u64
+        );
     }
 
     #[cfg(feature = "fault-injection")]
@@ -837,8 +902,13 @@ mod tests {
             assert!(state.preappend_unavailable);
             assert!(!state.registry.flush_running());
             assert_eq!(
-                state.registry.flushing.as_ref().map(|b| b.len()),
-                Some(DELTA)
+                state
+                    .registry
+                    .flushing
+                    .iter()
+                    .map(|b| b.len())
+                    .collect::<Vec<_>>(),
+                [DELTA]
             );
             assert_eq!(state.durable_sequence, DELTA as u64);
         }
@@ -879,7 +949,7 @@ mod tests {
         assert!(writer.is_available());
         {
             let state = writer.state.lock().unwrap();
-            assert!(state.registry.flushing.is_none());
+            assert!(state.registry.flushing.is_empty());
             assert_eq!(state.registry.delta.len(), 1);
             assert_eq!(state.sequence, DELTA as u64 + 1);
         }

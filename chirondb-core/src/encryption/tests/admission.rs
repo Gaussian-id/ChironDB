@@ -172,6 +172,36 @@ fn encrypted_paged_decoded_vector_reserves_after_range_and_survives_cache_evicti
 }
 
 #[test]
+fn read_into_copies_ranges_across_chunks_without_a_retained_charge() {
+    let plaintext = (0..DEFAULT_CHUNK_SIZE * 2 + 73)
+        .map(|i| (i * 7 % 251) as u8)
+        .collect::<Vec<_>>();
+    let check = |file: &PersistentFile| {
+        for start in [0, 5, DEFAULT_CHUNK_SIZE - 6, DEFAULT_CHUNK_SIZE * 2 + 60] {
+            let mut out = [0_u8; 12];
+            file.read_into(start, &mut out).unwrap();
+            assert_eq!(out, plaintext[start..start + 12]);
+        }
+        assert!(file.read_into(plaintext.len() - 4, &mut [0; 12]).is_err());
+    };
+    encrypted_process(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("into.gdx");
+        atomic_write_persistent(&path, FileType::Segment, &plaintext).unwrap();
+        let file = PersistentFile::open(&path).unwrap();
+        with_test_storage_pool(2 * 1024 * 1024, |used| {
+            check(&file);
+            persistent_chunk_cache().write().unwrap().shrink_to(0);
+            assert_eq!(used(), 0);
+        });
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("into-plain.gdx");
+    fs::write(&path, &plaintext).unwrap();
+    check(&PersistentFile::open(&path).unwrap());
+}
+
+#[test]
 fn admitted_range_moves_hold_output_lease_after_cache_eviction() {
     encrypted_process(|| {
         let dir = tempfile::tempdir().unwrap();

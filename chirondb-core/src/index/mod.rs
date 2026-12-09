@@ -33,6 +33,12 @@ use crate::model::Point;
 pub trait FilterPredicate: Send + Sync {
     fn matches(&self, id: &str) -> bool;
 
+    /// `Some(answer)` when [`Self::matches`] ignores the id, so a graph beam
+    /// can skip loading each candidate's id to ask it.
+    fn id_independent(&self) -> Option<bool> {
+        None
+    }
+
     /// Whether an indexed row may be used as a graph-navigation bridge.
     /// Payload-rejected live rows remain navigable; segment wrappers override
     /// this to reject tombstoned or otherwise invalid rows before they consume
@@ -55,6 +61,19 @@ pub trait OrdinalFilterPredicate: Send + Sync {
     /// override this for deleted or otherwise invalid records.
     fn navigable_ordinal(&self, _segment: &str, _ordinal: u32) -> bool {
         true
+    }
+}
+
+/// A predicate that only stops a search once it is cancelled.
+pub struct CancelOnly<'a>(pub &'a (dyn Fn() -> bool + Sync));
+
+impl FilterPredicate for CancelOnly<'_> {
+    fn matches(&self, _id: &str) -> bool {
+        !(self.0)()
+    }
+
+    fn id_independent(&self) -> Option<bool> {
+        Some(!(self.0)())
     }
 }
 
@@ -350,6 +369,12 @@ pub trait IndexBackend: Send + Sync + std::fmt::Debug {
         filter: Option<&dyn FilterPredicate>,
     ) -> Result<Vec<String>> {
         Ok(self.candidate_ids_with_ef_filter(query, k, ef_search, filter))
+    }
+
+    /// True when candidate ids come back nearest-first by the collection's
+    /// exact metric, so a caller may stop rescoring after the leading ones.
+    fn exact_candidate_order(&self) -> bool {
+        false
     }
 
     /// Fallible candidate selection. Storage-backed implementations must override

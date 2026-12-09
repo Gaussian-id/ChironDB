@@ -1222,6 +1222,10 @@ struct Catalog {
     wal_watermark: u64,
 }
 
+/// Extra candidates an exact-order ANN leg scores past `k`; see
+/// `search::visit_fan_out_candidates`.
+const EXACT_CUT_MARGIN: usize = 16;
+
 impl Db {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         Self::open_with_cold_object_store(root, None)
@@ -6693,6 +6697,11 @@ impl Db {
                     .as_ref()
                     .map(|set| &set.sealed as &dyn crate::index::OrdinalFilterPredicate),
                 cancelled,
+                // Unfiltered, unexcluded default-vector search scores every
+                // visited candidate, so an exact-order leg can stop after its
+                // top candidates. The margin absorbs float ties at the edge.
+                (request.filter.is_none() && payload_candidates.is_none() && excluded.is_empty())
+                    .then(|| candidate_k.saturating_add(EXACT_CUT_MARGIN)),
                 &mut |id, source| ranker.visit(id, source),
             )?;
             if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -31120,6 +31129,73 @@ mod tests {
     }
 
     #[test]
+    fn exact_order_ann_leg_stops_scoring_after_its_top_candidates() {
+        if run_background_index_fixture_in_child(stringify!(
+            exact_order_ann_leg_stops_scoring_after_its_top_candidates
+        )) {
+            return;
+        }
+        // [1] A cosine collection past the HNSW threshold, one shared payload tag.
+        let temp = TempDir::new().unwrap();
+        let db = Db::open(temp.path()).unwrap();
+        let mut config = ls_vec_config("hot");
+        config.vector_dim = 16;
+        config.metric = DistanceMetric::Cosine;
+        db.create_collection(config).unwrap();
+        let vector = |seed: u64| {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            (0..16)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+                })
+                .collect::<Vec<f32>>()
+        };
+        let count = crate::h2qg::HNSW_THRESHOLD + 500;
+        db.upsert(
+            "hot",
+            (0..count as u64)
+                .map(|index| Point {
+                    id: format!("p{index:05}"),
+                    vector: vector(index),
+                    vectors: HashMap::new(),
+                    sparse_vector: None,
+                    payload: json!({"tag": "all"}),
+                })
+                .collect(),
+        )
+        .unwrap();
+        wait_for_h2qg(&db.get_coll("hot").unwrap(), BACKGROUND_INDEX_TEST_TIMEOUT);
+        // [2] Unfiltered (cut) and match-all filtered (every candidate scored)
+        //     searches walk the same graph, so they must return the same hits.
+        for seed in 0..20 {
+            let mut request = ls_vec_search(0.0, 10);
+            request.vector = vector(1_000_000 + seed);
+            let cut = db.search("hot", request.clone()).unwrap();
+            request.filter = Some(Filter(json!({"tag": "all"})));
+            let full = db.search("hot", request).unwrap();
+            let hits = |response: &crate::SearchResponse| {
+                response
+                    .hits
+                    .iter()
+                    .map(|hit| (hit.id.clone(), hit.score.to_bits()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(hits(&cut), hits(&full), "query {seed}");
+            assert_eq!(cut.hits.len(), 10);
+            // [3] The cut leg scored at most k + margin, the full one its ef.
+            assert!(
+                cut.searched <= 10 + super::EXACT_CUT_MARGIN,
+                "{}",
+                cut.searched
+            );
+            assert!(full.searched > cut.searched);
+        }
+    }
+
+    #[test]
     fn reopen_rebuilds_internal_streamer_hnsw_after_wal_replay() {
         if run_background_index_fixture_in_child(stringify!(
             reopen_rebuilds_internal_streamer_hnsw_after_wal_replay
@@ -31256,9 +31332,10 @@ mod tests {
         request.ef_search = Some(32);
         let response = reopened.search("tiered", request).unwrap();
         assert_eq!(response.hits[0].id, "tail-000");
+        // The exact-order tail leg stops scoring after k + EXACT_CUT_MARGIN.
         assert_eq!(
             response.searched,
-            tail_candidate_count + 1,
+            tail_candidate_count.min(1 + super::EXACT_CUT_MARGIN) + 1,
             "the sealed leg needs one candidate for k=1; unrelated mutable candidates must not widen its requested k"
         );
     }
