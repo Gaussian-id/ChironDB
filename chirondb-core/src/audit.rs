@@ -276,8 +276,6 @@ struct GroupCommitter {
 #[derive(Debug)]
 struct WriterState {
     file: File,
-    /// Length of `file`, kept here so an append does not `fstat` it twice.
-    file_len: u64,
     /// Replaced when a root replacement installs another verified chain and
     /// file. A group fsync of the previous file must not advance the new
     /// chain; the committer holds a clone only for the duration of its sync.
@@ -402,10 +400,8 @@ impl AuditWriter {
             .append(true)
             .open(&path)?;
         sync_recovered_audit(&file, &path)?;
-        let file_len = file.metadata()?.len();
         let state = Arc::new(Mutex::new(WriterState {
             file,
-            file_len,
             root_epoch: Arc::new(()),
             path,
             sequence,
@@ -630,7 +626,6 @@ impl AuditWriter {
             .append(true)
             .open(&path)?;
         sync_recovered_audit(&file, &path)?;
-        let file_len = file.metadata()?.len();
         // A running registry flush belongs to the registry replaced here.
         let mut state = self.idle_registry()?;
         if self.closed.load(Ordering::Acquire) {
@@ -640,7 +635,6 @@ impl AuditWriter {
         }
         *state = WriterState {
             file,
-            file_len,
             root_epoch: Arc::new(()),
             path,
             sequence,
@@ -1271,7 +1265,10 @@ impl AuditWriter {
         }
         let rotate = (|| -> Result<()> {
             crate::failpoint::check("audit.before_rotate")?;
-            if state.file_len >= AUDIT_SEGMENT_BYTES && state.group_pending > 0 {
+            // The length is read from the file, not tracked here: a segment
+            // grown or replaced outside the writer must still rotate (and so
+            // fail closed when its directory is gone).
+            if state.file.metadata()?.len() >= AUDIT_SEGMENT_BYTES && state.group_pending > 0 {
                 state.file.sync_all()?;
                 state.durable_sequence = state.sequence;
                 state.group_pending = 0;
@@ -1341,7 +1338,6 @@ impl AuditWriter {
             self.commit.notify_all();
             return Err(audit_unavailable(error));
         }
-        state.file_len += frame.bytes.len() as u64;
         state.sequence = next;
         state.previous_hash = record_hash;
         if let Some(entry) = entry
@@ -1587,7 +1583,7 @@ fn rotate_if_needed(state: &mut WriterState) -> Result<()> {
 }
 
 fn rotate_if_needed_at(state: &mut WriterState, threshold: u64) -> Result<()> {
-    if state.file_len < threshold {
+    if state.file.metadata()?.len() < threshold {
         return Ok(());
     }
     state.file.sync_all()?;
@@ -1609,7 +1605,6 @@ fn rotate_if_needed_at(state: &mut WriterState, threshold: u64) -> Result<()> {
         .read(true)
         .append(true)
         .open(&state.path)?;
-    state.file_len = 0;
     state.file.sync_all()?;
     sync_directory(directory)
 }
@@ -2322,6 +2317,40 @@ mod tests {
             details: Value::Null,
             durable: false,
         }
+    }
+
+    #[test]
+    fn grouped_read_after_the_audit_directory_fails_is_not_acknowledged() {
+        // The MCP interoperability gate breaks audit storage from outside: it
+        // grows the active segment to the rotation size, then replaces the
+        // audit directory with a file. The next read must rotate, fail and be
+        // refused rather than served.
+        let temp = TempDir::new().unwrap();
+        let writer = AuditWriter::open(temp.path()).unwrap();
+        let context = AuditContext::embedded();
+        writer.set_relaxed(true);
+        writer.set_read_ack(ReadAck::Grouped);
+        writer
+            .record_deferred(grouped_read_event(&context))
+            .unwrap()
+            .acknowledge_read()
+            .unwrap();
+        let audit = temp.path().join("audit");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(audit.join("audit.jsonl"))
+            .unwrap()
+            .set_len(AUDIT_SEGMENT_BYTES)
+            .unwrap();
+        std::fs::rename(&audit, temp.path().join("audit-disabled")).unwrap();
+        std::fs::write(&audit, "audit storage failed").unwrap();
+        let served = writer
+            .record_deferred(grouped_read_event(&context))
+            .and_then(|receipt| receipt.acknowledge_read());
+        assert!(
+            matches!(served, Err(GaussError::AuditUnavailable(_))),
+            "{served:?}"
+        );
     }
 
     #[test]
