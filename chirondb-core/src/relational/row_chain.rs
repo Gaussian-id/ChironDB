@@ -69,7 +69,7 @@ impl VersionChain {
     }
 
     pub(super) fn push(&mut self, version: RowVersion) -> Result<()> {
-        check_sql_cancelled()?;
+        check_sql_cancelled_hot()?;
         if self.len() == self.capacity() {
             let capacity = self
                 .capacity()

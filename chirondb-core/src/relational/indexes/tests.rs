@@ -742,3 +742,41 @@ fn disk_composite_constraints_preserve_canonical_equality_nulls_and_cascade() {
         vec![2]
     );
 }
+
+#[test]
+fn canonical_index_version_parser_accepts_exactly_serde_output() {
+    // [1] Every canonical encoding round-trips, including the u64 extremes.
+    for (row_id, begin, end) in [
+        (1, 1, None),
+        (u64::MAX, 7, Some(u64::MAX)),
+        (42, 10, Some(11)),
+        (100_000, 9_007_199_254_740_993, None),
+    ] {
+        let version = PersistedIndexVersion { row_id, begin, end };
+        let bytes = serde_json::to_vec(&version).unwrap();
+        let parsed = decode_canonical_index_version(&bytes).expect("canonical bytes parse");
+        assert_eq!(
+            (parsed.row_id, parsed.begin, parsed.end),
+            (row_id, begin, end)
+        );
+    }
+    // [2] Valid JSON that re-encodes differently is rejected, as before.
+    for rejected in [
+        &br#"{"row_id":01,"begin":1,"end":null}"#[..],
+        br#"{"row_id":1, "begin":1,"end":null}"#,
+        br#"{"begin":1,"row_id":1,"end":null}"#,
+        br#"{"row_id":1,"begin":1}"#,
+        br#"{"row_id":1,"begin":1,"end":null,"x":1}"#,
+        br#"{"row_id":18446744073709551616,"begin":1,"end":null}"#,
+        br#"{"row_id":-1,"begin":1,"end":null}"#,
+        br#"{"row_id":1,"begin":1,"end":null} "#,
+        br#"{"row_id":1.0,"begin":1,"end":null}"#,
+        b"",
+    ] {
+        assert!(
+            decode_canonical_index_version(rejected).is_none(),
+            "{}",
+            String::from_utf8_lossy(rejected)
+        );
+    }
+}

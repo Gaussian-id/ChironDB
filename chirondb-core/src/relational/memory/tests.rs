@@ -422,7 +422,7 @@ fn concurrent_reservations_never_oversubscribe_capacity() {
             std::thread::spawn(move || {
                 start.wait();
                 let lease = pool.acquire(64).ok().map(|()| Lease {
-                    pool: Arc::clone(&pool),
+                    pool: PoolRef::Shared(Arc::clone(&pool)),
                     bytes: 64,
                     root: 0,
                 });
@@ -1197,4 +1197,33 @@ fn hot_pool_gauge_is_published_from_its_counter_not_per_charge() {
             Some("chirondb_relational_storage_reserved_bytes 0")
         );
     });
+}
+
+#[test]
+fn storage_credit_serves_small_charges_and_keeps_a_bounded_remainder() {
+    std::thread::spawn(|| {
+        if !storage_credit_enabled() {
+            // A test profile's small pool keeps exact shared accounting.
+            assert!(!take_storage_credit(1));
+            return;
+        }
+        let held = || STORAGE_CREDIT.with(|credit| credit.0.get());
+        // [1] The first small charge refills one chunk and keeps the rest.
+        assert!(take_storage_credit(100));
+        assert_eq!(held(), STORAGE_CREDIT_CHUNK - 100);
+        // [2] Returning it restores the chunk; oversized charges go shared.
+        assert!(return_storage_credit(100));
+        assert_eq!(held(), STORAGE_CREDIT_CHUNK);
+        assert!(!take_storage_credit(STORAGE_CREDIT_CHUNK + 1));
+        // [3] The remainder never grows past two chunks.
+        for _ in 0..3 {
+            assert!(take_storage_credit(STORAGE_CREDIT_CHUNK));
+        }
+        for _ in 0..3 {
+            assert!(return_storage_credit(STORAGE_CREDIT_CHUNK));
+            assert!(held() <= 2 * STORAGE_CREDIT_CHUNK);
+        }
+    })
+    .join()
+    .unwrap();
 }

@@ -16,22 +16,36 @@ use super::{GaussError, RelationalValue, Result, RowVersion};
 #[cfg(test)]
 mod tests;
 
-static RETAINED_POOL: LazyLock<Arc<Pool>> =
-    LazyLock::new(|| Arc::new(Pool::new(crate::resource_profile::current().sql_pool_bytes)));
+static RETAINED_POOL: LazyLock<Pool> =
+    LazyLock::new(|| Pool::new(crate::resource_profile::current().sql_pool_bytes));
 // Keep maintenance headroom separate from admitted row/index overlays. With
 // the existing request and overlay pools this reserves at most 2.5 SQL pools;
 // the remaining profile envelope is not a claim of measured process RSS.
-static STORAGE_POOL: LazyLock<Arc<Pool>> = LazyLock::new(|| {
-    Arc::new(Pool::storage(
-        (crate::resource_profile::current().sql_pool_bytes / 2).max(1),
-    ))
+static STORAGE_POOL: LazyLock<Pool> =
+    LazyLock::new(|| Pool::storage((crate::resource_profile::current().sql_pool_bytes / 2).max(1)));
+static HISTORY_POOL: LazyLock<Pool> = LazyLock::new(|| Pool {
+    kind: PoolKind::History,
+    ..Pool::new((crate::resource_profile::current().sql_pool_bytes / 4).max(1))
 });
-static HISTORY_POOL: LazyLock<Arc<Pool>> = LazyLock::new(|| {
-    Arc::new(Pool {
-        kind: PoolKind::History,
-        ..Pool::new((crate::resource_profile::current().sql_pool_bytes / 4).max(1))
-    })
-});
+
+/// A pool handle. The process pools are statics, so their handles copy a
+/// reference instead of bumping one refcount shared by every query thread.
+#[derive(Clone, Debug)]
+pub(super) enum PoolRef {
+    Static(&'static Pool),
+    #[cfg_attr(not(test), allow(dead_code))]
+    Shared(Arc<Pool>),
+}
+
+impl std::ops::Deref for PoolRef {
+    type Target = Pool;
+    fn deref(&self) -> &Pool {
+        match self {
+            Self::Static(pool) => pool,
+            Self::Shared(pool) => pool,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 enum PoolKind {
@@ -74,6 +88,29 @@ impl Pool {
     }
 
     fn acquire(&self, bytes: u64) -> Result<()> {
+        // [1] The shared storage pool is charged per decoded frame from every
+        //     query thread; serve small charges from this thread's credit.
+        if self.is_cached_storage() && take_storage_credit(bytes) {
+            return Ok(());
+        }
+        self.acquire_shared(bytes)
+    }
+
+    fn is_cached_storage(&self) -> bool {
+        matches!(self.kind, PoolKind::Storage) && std::ptr::eq(self, &*STORAGE_POOL)
+    }
+
+    /// Reserve `bytes` if they fit, with no rejection side effects.
+    fn try_reserve(&self, bytes: u64) -> bool {
+        self.used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(bytes)
+                    .filter(|next| *next <= self.capacity)
+            })
+            .is_ok()
+    }
+
+    fn acquire_shared(&self, bytes: u64) -> Result<()> {
         let mut used = self.used.load(Ordering::Acquire);
         loop {
             let next = used.checked_add(bytes).filter(|next| *next <= self.capacity)
@@ -114,6 +151,13 @@ impl Pool {
     }
 
     fn release(&self, bytes: u64) {
+        if self.is_cached_storage() && return_storage_credit(bytes) {
+            return;
+        }
+        self.release_shared(bytes);
+    }
+
+    fn release_shared(&self, bytes: u64) {
         let previous = self.used.fetch_sub(bytes, Ordering::AcqRel);
         debug_assert!(previous >= bytes);
         if matches!(self.kind, PoolKind::History) {
@@ -134,6 +178,79 @@ impl Pool {
     }
 }
 
+/// Bytes one thread takes from the shared storage pool at a time.
+const STORAGE_CREDIT_CHUNK: u64 = 64 * 1024;
+/// Smallest storage pool that caches credit: every production profile's
+/// pool (half the 64 MiB minimum SQL pool) is at least this large, so two
+/// chunks per thread stay a small fraction of it. Smaller pools (test
+/// profiles) keep exact shared accounting.
+const STORAGE_CREDIT_MIN_POOL: u64 = 32 * 1024 * 1024;
+
+fn storage_credit_enabled() -> bool {
+    STORAGE_POOL.capacity >= STORAGE_CREDIT_MIN_POOL
+}
+
+/// Per-thread credit already counted as used in `STORAGE_POOL`. Every byte is
+/// either leased or held as credit, so the pool's limit still holds; at most
+/// two chunks per thread sit unused, and a refused chunk falls back to an
+/// exact shared charge, so a nearly full pool admits what it did before.
+/// ponytail: credit is per thread, not per pool; only `STORAGE_POOL` uses it.
+struct StorageCredit(std::cell::Cell<u64>);
+
+impl Drop for StorageCredit {
+    fn drop(&mut self) {
+        let credit = self.0.take();
+        if credit > 0 {
+            STORAGE_POOL.release_shared(credit);
+        }
+    }
+}
+
+thread_local! {
+    static STORAGE_CREDIT: StorageCredit = const { StorageCredit(std::cell::Cell::new(0)) };
+}
+
+/// Charge `bytes` to this thread's credit, refilling it with one chunk from
+/// the shared pool. False when the charge must go to the shared pool exactly.
+fn take_storage_credit(bytes: u64) -> bool {
+    if bytes > STORAGE_CREDIT_CHUNK || !storage_credit_enabled() {
+        return false;
+    }
+    STORAGE_CREDIT
+        .try_with(|credit| {
+            let held = credit.0.get();
+            if held >= bytes {
+                credit.0.set(held - bytes);
+                return true;
+            }
+            if !STORAGE_POOL.try_reserve(STORAGE_CREDIT_CHUNK) {
+                return false;
+            }
+            credit.0.set(held + STORAGE_CREDIT_CHUNK - bytes);
+            true
+        })
+        .unwrap_or(false)
+}
+
+/// Return `bytes` to this thread's credit, handing anything above two chunks
+/// back to the shared pool. False when the thread's credit is gone.
+fn return_storage_credit(bytes: u64) -> bool {
+    if !storage_credit_enabled() {
+        return false;
+    }
+    STORAGE_CREDIT
+        .try_with(|credit| {
+            let held = credit.0.get().saturating_add(bytes);
+            if held > 2 * STORAGE_CREDIT_CHUNK {
+                STORAGE_POOL.release_shared(held - STORAGE_CREDIT_CHUNK);
+                credit.0.set(STORAGE_CREDIT_CHUNK);
+            } else {
+                credit.0.set(held);
+            }
+        })
+        .is_ok()
+}
+
 /// Publish the hot pools' reservation gauges from their counters. Called when
 /// metrics or health are observed, like the other runtime gauges, so the
 /// per-charge path does no metrics-registry work.
@@ -144,7 +261,7 @@ pub(crate) fn publish_pool_gauges() {
 
 #[derive(Debug)]
 struct Lease {
-    pool: Arc<Pool>,
+    pool: PoolRef,
     bytes: u64,
     // Arc header, lease value and conservative allocator alignment.
     root: u64,
@@ -197,7 +314,7 @@ impl Drop for StorageDecodeScope {
 pub(super) struct Charge {
     lease: Option<Arc<Lease>>,
     // Empty owners only clone an existing pool handle; no fresh heap controller.
-    pool: Option<Arc<Pool>>,
+    pool: Option<PoolRef>,
 }
 
 impl Charge {
@@ -250,12 +367,12 @@ impl Charge {
             lease.bytes = bytes;
             return Ok(());
         }
-        let pool = self.pool.as_ref().map_or_else(current_pool, Arc::clone);
+        let pool = self.pool.clone().unwrap_or_else(current_pool);
         let total = bytes
             .checked_add(LEASE_ROOT_BYTES)
             .ok_or_else(super::sql_overloaded)?;
         pool.acquire(total)?;
-        self.pool = Some(Arc::clone(&pool));
+        self.pool = Some(pool.clone());
         self.lease = Some(Arc::new(Lease {
             pool,
             bytes,
@@ -271,20 +388,20 @@ impl Charge {
     }
 }
 
-fn current_pool() -> Arc<Pool> {
+fn current_pool() -> PoolRef {
     #[cfg(test)]
     if let Some(pool) = TEST_POOL.with(|pool| pool.borrow().clone()) {
-        return pool;
+        return PoolRef::Shared(pool);
     }
-    Arc::clone(&RETAINED_POOL)
+    PoolRef::Static(&RETAINED_POOL)
 }
 
-fn storage_pool() -> Arc<Pool> {
+fn storage_pool() -> PoolRef {
     #[cfg(test)]
     if let Some(pool) = TEST_STORAGE_POOL.with(|pool| pool.borrow().clone()) {
-        return pool;
+        return PoolRef::Shared(pool);
     }
-    Arc::clone(&STORAGE_POOL)
+    PoolRef::Static(&STORAGE_POOL)
 }
 
 pub(super) fn storage_available_bytes() -> u64 {
@@ -293,12 +410,12 @@ pub(super) fn storage_available_bytes() -> u64 {
         .saturating_sub(pool.used.load(Ordering::Acquire))
 }
 
-fn history_pool() -> Arc<Pool> {
+fn history_pool() -> PoolRef {
     #[cfg(test)]
     if let Some(pool) = TEST_HISTORY_POOL.with(|pool| pool.borrow().clone()) {
-        return pool;
+        return PoolRef::Shared(pool);
     }
-    Arc::clone(&HISTORY_POOL)
+    PoolRef::Static(&HISTORY_POOL)
 }
 
 pub(super) fn initialize_history_metrics() {

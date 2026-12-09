@@ -64,7 +64,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, LazyLock, Mutex, Weak,
-        atomic::{AtomicBool, Ordering as AtomicOrdering},
+        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
     },
     time::{Duration, Instant},
 };
@@ -242,6 +242,7 @@ fn enforce_serialized_limit<T: Serialize>(value: &T, limit: usize, label: &str) 
 thread_local! {
     static SQL_CANCELLATION_STACK: RefCell<Vec<Arc<AtomicBool>>> = const { RefCell::new(Vec::new()) };
     static SQL_DEADLINE_STACK: RefCell<Vec<Instant>> = const { RefCell::new(Vec::new()) };
+    static SQL_HOT_TICKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 struct SqlCancellationScope;
@@ -277,33 +278,67 @@ pub(crate) fn with_sql_deadline<T>(
         }
     }
     SQL_DEADLINE_STACK.with(|stack| stack.borrow_mut().push(deadline));
+    // A new deadline is checked on the first hot record after it.
+    SQL_HOT_TICKS.with(|ticks| ticks.set(0));
     let _scope = DeadlineScope;
     check_sql_cancelled()?;
     operation()
 }
 
 pub(crate) fn check_sql_cancelled() -> Result<()> {
-    let cancelled = SQL_CANCELLATION_STACK.with(|stack| {
-        stack
-            .borrow()
-            .iter()
-            .any(|flag| flag.load(AtomicOrdering::Acquire))
-    });
-    if SQL_DEADLINE_STACK.with(|stack| {
-        stack
-            .borrow()
-            .iter()
-            .any(|deadline| Instant::now() >= *deadline)
-    }) {
-        return Err(GaussError::ResourceExhausted(
-            messages::DEADLINE_EXCEEDED.into(),
-        ));
-    }
+    let cancelled = sql_cancel_requested();
+    check_sql_deadline()?;
     if cancelled {
         Err(invalid(messages::QUERY_CANCELED))
     } else {
         Ok(())
     }
+}
+
+/// The check for per-record CPU work (frame reads, scans, scalar evaluation,
+/// encoding). The cancel flag is read on every call; the deadline, which
+/// costs a clock read (~0.14 µs on a kvm-clock virtual machine), on the first
+/// call in a deadline scope and every 64th call on this thread after it, a
+/// delay of microseconds. Loops that wait or sleep use [`check_sql_cancelled`].
+pub(crate) fn check_sql_cancelled_hot() -> Result<()> {
+    let due = SQL_HOT_TICKS.with(|ticks| {
+        let count = ticks.get();
+        ticks.set(count.wrapping_add(1));
+        count % 64 == 0
+    });
+    if due {
+        check_sql_deadline()?;
+    }
+    if sql_cancel_requested() {
+        Err(invalid(messages::QUERY_CANCELED))
+    } else {
+        Ok(())
+    }
+}
+
+fn sql_cancel_requested() -> bool {
+    SQL_CANCELLATION_STACK.with(|stack| {
+        stack
+            .borrow()
+            .iter()
+            .any(|flag| flag.load(AtomicOrdering::Acquire))
+    })
+}
+
+fn check_sql_deadline() -> Result<()> {
+    if SQL_DEADLINE_STACK.with(|stack| {
+        let stack = stack.borrow();
+        // One clock read covers every enclosing deadline.
+        !stack.is_empty() && {
+            let now = Instant::now();
+            stack.iter().any(|deadline| now >= *deadline)
+        }
+    }) {
+        return Err(GaussError::ResourceExhausted(
+            messages::DEADLINE_EXCEEDED.into(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -859,6 +894,13 @@ pub struct RelationalEngine {
     checkpoint_lease: std::sync::Mutex<Option<Arc<dyn Send + Sync + std::fmt::Debug>>>,
     interactive: InteractiveSessions,
     snapshots: SnapshotRegistry,
+    /// `(sequence, frontier)` after the last GC pass that left nothing
+    /// reclaimable. Only a commit (new sequence) or a released snapshot
+    /// (higher frontier) can create reclaimable versions, so a read that sees
+    /// neither skips the pass and its exclusive state lock.
+    gc_clean: std::sync::Mutex<Option<(u64, u64)>>,
+    /// Full GC passes run; observable so the skip stays tested.
+    gc_passes: AtomicU64,
     intents: IntentManager,
 }
 
@@ -1317,6 +1359,8 @@ impl RelationalEngine {
             checkpoint_lease: std::sync::Mutex::new(None),
             interactive: InteractiveSessions::default(),
             snapshots: SnapshotRegistry::default(),
+            gc_clean: std::sync::Mutex::new(None),
+            gc_passes: AtomicU64::new(0),
             intents: IntentManager::default(),
         }))
     }
@@ -2791,11 +2835,33 @@ impl RelationalEngine {
     fn collect_mvcc_garbage(&self) -> Result<usize> {
         // Ordinary SQL also retires idle handles, so their snapshot pins cannot
         // retain obsolete row versions until another interactive request arrives.
+        // [1] Retire idle interactive handles so their pins stop holding versions.
         self.interactive.expire()?;
         let oldest_snapshot = self.snapshots.oldest()?;
+        // [2] Skip the pass when nothing can have become reclaimable since the
+        //     last clean one: same sequence and no higher frontier. No version
+        //     ends after `sequence`, so the frontier is capped at sequence + 1.
+        let clean_point = |sequence: u64| {
+            let frontier = oldest_snapshot
+                .unwrap_or(u64::MAX)
+                .min(sequence.saturating_add(1));
+            (sequence, frontier)
+        };
+        let observed = clean_point(self.state.read().sequence);
+        if self
+            .gc_clean
+            .lock()
+            .map_err(|_| invalid("relational GC marker lock poisoned"))?
+            .is_some_and(|(sequence, frontier)| sequence == observed.0 && observed.1 <= frontier)
+        {
+            return Ok(0);
+        }
+        // [3] Full pass under the exclusive state lock.
+        self.gc_passes.fetch_add(1, AtomicOrdering::Relaxed);
         let mut state = self.state.write();
-        let frontier = oldest_snapshot.unwrap_or_else(|| state.sequence.saturating_add(1));
+        let (sequence, frontier) = clean_point(state.sequence);
         let mut reclaimed = 0_usize;
+        let mut deferred = false;
         state.tables.try_update_all(|table| {
             let count = table.rows.reclaimable(frontier)?;
             if count == 0 {
@@ -2806,6 +2872,7 @@ impl RelationalEngine {
                 Ok(()) => {}
                 Err(GaussError::ResourceExhausted(_)) => {
                     metrics::counter!("chirondb_relational_gc_deferred_total").increment(1);
+                    deferred = true;
                     return Ok(None);
                 }
                 Err(error) => return Err(error),
@@ -2813,6 +2880,14 @@ impl RelationalEngine {
             reclaimed += count;
             Ok(Some(replacement))
         })?;
+        // [4] Record the clean point only when every table was fully reclaimed;
+        //     a deferred table must be retried by the next request.
+        *self
+            .gc_clean
+            .lock()
+            .map_err(|_| invalid("relational GC marker lock poisoned"))? =
+            (!deferred).then_some((sequence, frontier));
+        drop(state);
         if reclaimed > 0 {
             metrics::counter!("chirondb_relational_mvcc_versions_reclaimed_total")
                 .increment(reclaimed as u64);
@@ -7466,7 +7541,7 @@ fn execute_ordered_primary_range(
         let Some(entry) = entries.next() else {
             break;
         };
-        check_sql_cancelled()?;
+        check_sql_cancelled_hot()?;
         let (key, row_id) = entry?;
         if let Some(members) = &candidates {
             if walk_budget == 0 {
@@ -7474,6 +7549,7 @@ fn execute_ordered_primary_range(
             }
             walk_budget -= 1;
             let Ok(position) = members.binary_search(&row_id) else {
+                entries.recycle(key);
                 continue;
             };
             if !std::mem::replace(&mut met[position], true) {
@@ -7582,8 +7658,10 @@ fn equality_candidates(
     let capacity = MAX_ROWS_PER_RESULT.min(query_operator_budget() / (size_of::<u64>() + 1));
     let mut members = Vec::new();
     for (key, _) in &probe.keys {
-        for entry in index.entries(&table.index_segments, snapshot, Some(key))? {
-            let (_, row_id) = entry?;
+        let mut entries = index.entries(&table.index_segments, snapshot, Some(key))?;
+        while let Some(entry) = entries.next() {
+            let (key, row_id) = entry?;
+            entries.recycle(key);
             if members.len() == capacity {
                 return Ok(None);
             }
@@ -15715,6 +15793,31 @@ mod tests {
     }
 
     #[test]
+    fn index_walks_compare_keys_with_the_lower_bound_only_until_it_is_reached() {
+        // A cursor starts at the sparse entry before its bound and compares
+        // frame keys until one reaches the bound; segment keys only grow
+        // after it, so the hundreds of entries walked later are not compared
+        // (`admits` still checks each yielded key). What remains is each
+        // cursor's start: the two index walks and one locator seek per
+        // resolved row (606 here). Comparing every walked frame cost 1,715,
+        // growing with the ~1,000 primary-key entries walked.
+        memory::with_storage_pool(1024 * 1024 * 1024, |_| {
+            let (_directory, engine) = disk_bucket_table(20_000);
+            segment::BOUND_PROBES.with(|probes| probes.set(0));
+            let (rows, frames, _) = measured_rows(
+                &engine,
+                "SELECT id, amount FROM records WHERE bucket = 7 ORDER BY id LIMIT 10",
+            );
+            assert_eq!(rows.len(), 10);
+            let probes = segment::BOUND_PROBES.with(|probes| probes.get());
+            assert!(
+                probes <= 1_000,
+                "{probes} bound comparisons for {frames} frames read"
+            );
+        });
+    }
+
+    #[test]
     fn indexed_equality_primary_page_matches_the_general_plan() {
         memory::with_storage_pool(1024 * 1024 * 1024, |_| {
             let directory = tempdir().unwrap();
@@ -17115,6 +17218,103 @@ mod tests {
             SqlResult::Rows { rows, .. }
                 if rows == &vec![vec![RelationalValue::Integer(1)]]
         ));
+    }
+
+    #[test]
+    fn hot_check_reads_cancellation_every_call_and_the_deadline_every_64th() {
+        // A deadline that has already passed is reported on the scope's first record,
+        // whatever this thread's earlier hot checks left in the counter.
+        for _ in 0..5 {
+            check_sql_cancelled_hot().unwrap();
+        }
+        let expired = with_sql_deadline(Instant::now() + Duration::from_millis(5), || {
+            std::thread::sleep(Duration::from_millis(10));
+            check_sql_cancelled_hot()
+        })
+        .unwrap_err();
+        assert!(
+            matches!(expired, GaussError::ResourceExhausted(_)),
+            "{expired:?}"
+        );
+        // One passing mid-scan is seen within 64 records instead of on each one.
+        let passed = with_sql_deadline(Instant::now() + Duration::from_millis(5), || {
+            check_sql_cancelled_hot()?;
+            std::thread::sleep(Duration::from_millis(10));
+            let mut passed = 0;
+            while check_sql_cancelled_hot().is_ok() {
+                passed += 1;
+            }
+            Ok(passed)
+        });
+        assert_eq!(passed.unwrap(), 63);
+        // Cancellation is seen on the very next record.
+        let flag = Arc::new(AtomicBool::new(false));
+        let cancelled = with_sql_cancellation(Arc::clone(&flag), || {
+            check_sql_cancelled_hot()?;
+            flag.store(true, AtomicOrdering::Release);
+            check_sql_cancelled_hot()
+        });
+        assert!(cancelled.is_err());
+    }
+
+    #[test]
+    fn reads_skip_mvcc_garbage_collection_when_no_garbage_can_be_new() {
+        let directory = tempdir().unwrap();
+        let journal = TransactionJournal::open(directory.path()).unwrap();
+        let engine = RelationalEngine::open(directory.path(), journal).unwrap();
+        engine
+            .execute(request(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+            ))
+            .unwrap();
+        engine
+            .execute(request("INSERT INTO items VALUES (1, 'old')"))
+            .unwrap();
+        engine
+            .execute(request("UPDATE items SET name = 'new' WHERE id = 1"))
+            .unwrap();
+        let passes = engine.gc_passes.load(AtomicOrdering::Relaxed);
+        for _ in 0..3 {
+            engine
+                .execute(request("SELECT name FROM items WHERE id = 1"))
+                .unwrap();
+        }
+        assert_eq!(
+            engine.gc_passes.load(AtomicOrdering::Relaxed),
+            passes,
+            "reads with no new commit and no released snapshot must not take the GC write lock"
+        );
+
+        // A pinned snapshot keeps a version; releasing it lets the next pass reclaim it.
+        let context = audit("gc-skip-owner");
+        let transaction = engine.begin_interactive(&context).unwrap();
+        engine
+            .execute(request("UPDATE items SET name = 'newer' WHERE id = 1"))
+            .unwrap();
+        engine
+            .execute(request("SELECT name FROM items WHERE id = 1"))
+            .unwrap();
+        assert_eq!(
+            engine.state.read().tables["items"]
+                .rows
+                .get(&1)
+                .unwrap()
+                .unwrap()
+                .len(),
+            2
+        );
+        engine
+            .rollback_interactive(&transaction.handle, &context)
+            .unwrap();
+        assert_eq!(
+            engine.state.read().tables["items"]
+                .rows
+                .get(&1)
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

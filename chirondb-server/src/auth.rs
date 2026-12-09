@@ -68,6 +68,9 @@ impl AuthConfig {
                 static_keys: keys,
                 file: api_key_file,
                 observed: Mutex::new(session::ObservedCredentials::default()),
+                file_cache: Mutex::new(None),
+                #[cfg(test)]
+                file_reads: std::sync::atomic::AtomicUsize::new(0),
             })
         });
         Self {
@@ -209,11 +212,6 @@ impl AuthConfig {
         self.work_limiter.try_acquire(principal.rate_limit_key())
     }
 
-    /// Await the existing strict principal/global limits with bounded queuing.
-    pub(crate) async fn begin_work(&self, principal: &Permission) -> Option<WorkPermit> {
-        self.work_limiter.acquire(principal.rate_limit_key()).await
-    }
-
     /// Admission for one HTTP request envelope. It may borrow idle global
     /// slots beyond the per-principal quota, never the last free one, and a
     /// waiting principal holding fewer slots receives the next released slot.
@@ -248,6 +246,68 @@ struct Keyring {
     static_keys: Vec<Arc<str>>,
     file: Option<PathBuf>,
     observed: Mutex<session::ObservedCredentials>,
+    /// The last parsed key file, reused while its stamp proves it unchanged.
+    file_cache: Mutex<Option<KeyFileCache>>,
+    #[cfg(test)]
+    file_reads: std::sync::atomic::AtomicUsize,
+}
+
+/// A key file's identity, size and change times. Equal stamps mean an equal
+/// file, except for a same-size rewrite within one timestamp tick of the
+/// recorded modification, which [`KeyFileCache::trusted`] excludes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct KeyFileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    inode: (u64, u64, i64, i64),
+}
+
+impl KeyFileStamp {
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            inode: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct KeyFileCache {
+    stamp: KeyFileStamp,
+    read_at: std::time::SystemTime,
+    keys: Vec<Arc<str>>,
+}
+
+impl KeyFileCache {
+    /// Coarsest file timestamp tick the cache must outlast (FAT: 2 s).
+    const TICK: std::time::Duration = std::time::Duration::from_secs(2);
+    /// Bounds staleness where file and process clocks disagree (network file systems).
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// Git's racy-clean rule: a stamp is proof only for a read taken at least
+    /// one tick after the recorded modification, so any later write moves it.
+    fn trusted(&self, stamp: &KeyFileStamp) -> bool {
+        let now = std::time::SystemTime::now();
+        self.stamp == *stamp
+            && stamp.modified.is_some_and(|modified| {
+                self.read_at
+                    .duration_since(modified)
+                    .is_ok_and(|age| age >= Self::TICK)
+            })
+            && now
+                .duration_since(self.read_at)
+                .is_ok_and(|age| age < Self::MAX_AGE)
+    }
 }
 
 impl Keyring {
@@ -262,12 +322,13 @@ impl Keyring {
     fn keys(&self) -> Vec<Arc<str>> {
         // Serialize file reads/observations, but never hold this inventory lock
         // while waiting for an admitted publication or engine commit to drain.
+        let stamp = self.stamp();
         let (keys, retiring) = {
             let mut observed = self
                 .observed
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let keys = self.read_keys(&mut observed);
+            let keys = self.read_keys(&mut observed, stamp);
             let retiring = observed.observe(&keys);
             (keys, retiring)
         };
@@ -278,12 +339,13 @@ impl Keyring {
     }
 
     fn bind(&self, candidate: &str) -> Option<Arc<session::CredentialEpoch>> {
+        let stamp = self.stamp();
         let (binding, retiring) = {
             let mut observed = self
                 .observed
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let keys = self.read_keys(&mut observed);
+            let keys = self.read_keys(&mut observed, stamp);
             let retiring = observed.observe(&keys);
             (observed.binding(candidate), retiring)
         };
@@ -293,15 +355,53 @@ impl Keyring {
         binding.filter(|epoch| !epoch.is_closed())
     }
 
-    fn read_keys(&self, observed: &mut session::ObservedCredentials) -> Vec<Arc<str>> {
+    /// The key file's stamp, taken before the inventory lock so concurrent
+    /// requests do not serialize on the stat. A stamp older than the cached
+    /// one only costs a re-read; any rewrite is still seen on this call.
+    fn stamp(&self) -> Option<KeyFileStamp> {
+        let path = self.file.as_ref()?;
+        std::fs::metadata(path).ok().map(|m| KeyFileStamp::of(&m))
+    }
+
+    fn read_keys(
+        &self,
+        observed: &mut session::ObservedCredentials,
+        stamp: Option<KeyFileStamp>,
+    ) -> Vec<Arc<str>> {
         let mut keys = self.static_keys.clone();
         let Some(path) = &self.file else {
             return keys;
         };
+        // [1] One stat (taken by the caller) replaces open, read and parse
+        // while the file's stamp proves it unchanged.
+        let mut cache = self
+            .file_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let (Some(stamp), Some(cached)) = (&stamp, cache.as_ref())
+            && cached.trusted(stamp)
+        {
+            observed.file_error = None;
+            keys.extend(cached.keys.iter().cloned());
+            return keys;
+        }
+        // [2] Otherwise read the file and remember it under the stamp taken
+        // before the read: a change in between leaves the stamps unequal.
+        #[cfg(test)]
+        self.file_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let read_at = std::time::SystemTime::now();
+        *cache = None;
         match std::fs::read_to_string(path) {
             Ok(raw) => {
                 observed.file_error = None;
-                keys.extend(parse_keys(Some(&raw)));
+                let parsed = parse_keys(Some(&raw));
+                keys.extend(parsed.iter().cloned());
+                *cache = stamp.map(|stamp| KeyFileCache {
+                    stamp,
+                    read_at,
+                    keys: parsed,
+                });
             }
             Err(error) => {
                 if observed.file_error != Some(error.kind()) {
@@ -1099,6 +1199,70 @@ mod tests {
         std::fs::write(&path, "new\n").unwrap();
         assert!(!auth.accepts(Some("old")));
         assert!(auth.accepts(Some("new")));
+    }
+
+    #[test]
+    fn key_file_is_reread_only_when_its_stamp_changes_and_revocation_stays_immediate() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("keys.txt");
+        std::fs::write(&path, "old-key\n").unwrap();
+        let reads = |auth: &AuthConfig| {
+            auth.keyring
+                .as_ref()
+                .unwrap()
+                .file_reads
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+
+        // A file modified just now is re-read on every call: its stamp cannot
+        // prove that a same-length rewrite in the same timestamp tick is absent.
+        let auth = AuthConfig::from_key_sources(None, Some(path.clone()));
+        assert!(auth.accepts(Some("old-key")));
+        assert!(auth.accepts(Some("old-key")));
+        assert_eq!(reads(&auth), 2);
+
+        // An older file whose stamp is unchanged is served from the cache.
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        let auth = AuthConfig::from_key_sources(None, Some(path.clone()));
+        assert!(auth.accepts(Some("old-key")));
+        assert!(auth.accepts(Some("old-key")));
+        assert!(!auth.accepts(Some("new-key")));
+        assert_eq!(reads(&auth), 1);
+
+        // A same-length in-place rewrite revokes the old key on the next call;
+        // the rewritten file is fresh again, so both calls re-read it.
+        std::fs::write(&path, "new-key\n").unwrap();
+        assert!(!auth.accepts(Some("old-key")));
+        assert!(auth.accepts(Some("new-key")));
+        assert_eq!(reads(&auth), 3);
+    }
+
+    #[test]
+    fn unchanged_keys_are_observed_without_rehashing_and_revocation_still_closes() {
+        use std::sync::Arc;
+        let (old, new): (Arc<str>, Arc<str>) = ("old-key".into(), "new-key".into());
+        let mut observed = super::session::ObservedCredentials::default();
+        assert!(observed.observe(std::slice::from_ref(&old)).is_empty());
+        let epoch = observed.binding("old-key").unwrap();
+        assert!(observed.observe(std::slice::from_ref(&old)).is_empty());
+        assert_eq!(observed.full_observations, 1);
+
+        // A changed set closes the removed key and returns its barrier until
+        // it drains; every observer sees it, so none takes the fast path.
+        let retiring = observed.observe(std::slice::from_ref(&new));
+        assert!(epoch.is_closed() && retiring.len() == 1);
+        assert_eq!(observed.observe(std::slice::from_ref(&new)).len(), 1);
+        assert_eq!(observed.full_observations, 3);
+        epoch.drain();
+        assert!(observed.observe(std::slice::from_ref(&new)).is_empty());
+        assert_eq!(observed.full_observations, 3);
+        assert!(observed.binding("old-key").is_none());
     }
 
     #[test]

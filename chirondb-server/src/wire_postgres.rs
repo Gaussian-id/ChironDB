@@ -51,6 +51,9 @@ pub use protected::handle_protected_connection;
 
 // Native CancelRequest sets an atomic flag from a separate connection. Keep
 // queued simple queries responsive to it without taking extra CPU work slots.
+// Admission is HTTP's: a principal may borrow idle global slots beyond its
+// quota, never the last free one, so one client on a small host is not held to
+// a single query while another principal can always still be admitted.
 async fn acquire_legacy_pg_work(
     auth: &AuthConfig,
     principal: &Permission,
@@ -62,7 +65,7 @@ async fn acquire_legacy_pg_work(
         }
     };
     tokio::select! {
-        permit = auth.begin_work(principal) => {
+        permit = auth.begin_http_work(principal) => {
             permit.filter(|_| !cancelled.load(Ordering::Acquire))
         }
         () = cancellation => None,
@@ -854,18 +857,22 @@ where
                     writer.authorize()?;
                     let in_transaction = relational_transaction.is_some();
                     let response = if let Some(transaction) = relational_transaction.as_ref() {
-                        db.execute_sql_transaction_cancellable_owned(
-                            &transaction.handle,
-                            request,
-                            &audit_context,
-                            backend.state.cancelled.clone(),
-                        )
+                        crate::dispatch::dispatch_sql(|| {
+                            db.execute_sql_transaction_cancellable_owned(
+                                &transaction.handle,
+                                request,
+                                &audit_context,
+                                backend.state.cancelled.clone(),
+                            )
+                        })
                     } else {
-                        db.execute_sql_with_audit_cancellable_owned(
-                            request,
-                            &audit_context,
-                            backend.state.cancelled.clone(),
-                        )
+                        crate::dispatch::dispatch_sql(|| {
+                            db.execute_sql_with_audit_cancellable_owned(
+                                request,
+                                &audit_context,
+                                backend.state.cancelled.clone(),
+                            )
+                        })
                     };
                     match response {
                         Ok(response) => {
@@ -1029,12 +1036,14 @@ where
                             }
                         };
                         writer.authorize()?;
-                        match db.execute_sql_transaction_cancellable_owned(
-                            &transaction.handle,
-                            request,
-                            &audit_context,
-                            backend.state.cancelled.clone(),
-                        ) {
+                        match crate::dispatch::dispatch_sql(|| {
+                            db.execute_sql_transaction_cancellable_owned(
+                                &transaction.handle,
+                                request,
+                                &audit_context,
+                                backend.state.cancelled.clone(),
+                            )
+                        }) {
                             Ok(response) => {
                                 write_native_relational_results_formatted(
                                     &mut writer,
@@ -1302,19 +1311,21 @@ where
             return Ok(());
         }
         writer.authorize()?;
-        let response = db.execute_sql_transaction_cancellable_owned(
-            &active.handle,
-            crate::SqlExecutionRequest {
-                statements: vec![crate::SqlStatementRequest {
-                    sql: sql.to_string(),
-                    parameters: Vec::new(),
-                }],
-                idempotency_key: None,
-                retry_id: None,
-            },
-            &audit_context,
-            cancellation.clone(),
-        );
+        let response = crate::dispatch::dispatch_sql(|| {
+            db.execute_sql_transaction_cancellable_owned(
+                &active.handle,
+                crate::SqlExecutionRequest {
+                    statements: vec![crate::SqlStatementRequest {
+                        sql: sql.to_string(),
+                        parameters: Vec::new(),
+                    }],
+                    idempotency_key: None,
+                    retry_id: None,
+                },
+                &audit_context,
+                cancellation.clone(),
+            )
+        });
         match response {
             Ok(response) => {
                 write_native_relational_results(writer, &response.results, &analysis, true).await?;
@@ -1333,19 +1344,21 @@ where
         return Ok(());
     }
     writer.authorize()?;
-    match db.execute_sql_transaction_cancellable_owned(
-        &active.handle,
-        crate::SqlExecutionRequest {
-            statements: vec![crate::SqlStatementRequest {
-                sql: sql.to_string(),
-                parameters: Vec::new(),
-            }],
-            idempotency_key: None,
-            retry_id: None,
-        },
-        &audit_context,
-        cancellation,
-    ) {
+    match crate::dispatch::dispatch_sql(|| {
+        db.execute_sql_transaction_cancellable_owned(
+            &active.handle,
+            crate::SqlExecutionRequest {
+                statements: vec![crate::SqlStatementRequest {
+                    sql: sql.to_string(),
+                    parameters: Vec::new(),
+                }],
+                idempotency_key: None,
+                retry_id: None,
+            },
+            &audit_context,
+            cancellation,
+        )
+    }) {
         Ok(_) => {
             if rollback_to {
                 active.failed = false;
@@ -1838,7 +1851,9 @@ where
         } else {
             None
         };
-        db.execute_sql_with_audit_cancellable_owned(request, &audit_context, input.cancellation)
+        crate::dispatch::dispatch_sql(|| {
+            db.execute_sql_with_audit_cancellable_owned(request, &audit_context, input.cancellation)
+        })
     };
     let response = match executed {
         Ok(response) => response,

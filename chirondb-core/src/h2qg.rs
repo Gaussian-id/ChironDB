@@ -837,6 +837,17 @@ impl HnswGraph {
     /// doesn't expose a contiguous heap buffer (paged mmap) — bench
     /// doesn't use it, and the caller treats `None` as "no hint, fall
     /// through to the next neighbour."
+    /// Whether node `idx` passes `filter`. An id-independent predicate (the
+    /// bare cancellation check) answers without loading the node's id, which
+    /// is otherwise one random memory read per visited neighbour.
+    #[inline]
+    fn passes(&self, filter: Option<&dyn crate::index::FilterPredicate>, idx: usize) -> bool {
+        filter.is_none_or(|pred| {
+            pred.id_independent()
+                .unwrap_or_else(|| pred.matches(&self.node_ids[idx]))
+        })
+    }
+
     fn data_ptr_for_prefetch(&self, idx: usize) -> Option<*const u8> {
         if idx >= self.nodes.len() || self.paged_vecs.is_some() {
             return None;
@@ -1149,7 +1160,7 @@ impl HnswGraph {
         candidates.push(Reverse((OrdF32(ep_p), ep)));
         // found: max-heap on proxy, capped at ef_cascade (pop worst over cap).
         let mut found: BinaryHeap<(OrdF32, usize)> = BinaryHeap::new();
-        if filter.is_none_or(|pred| pred.matches(&self.node_ids[ep])) {
+        if self.passes(filter, ep) {
             found.push((OrdF32(ep_p), ep));
         }
 
@@ -1166,7 +1177,7 @@ impl HnswGraph {
                 if !visited.insert(nb) {
                     continue;
                 }
-                if filter.is_some_and(|pred| !pred.matches(&self.node_ids[nb])) {
+                if !self.passes(filter, nb) {
                     continue;
                 }
                 let p = self.asym_proxy(&rotated_query, q_sum, nb);
@@ -1538,7 +1549,7 @@ impl HnswGraph {
             // P2F: every entry point remains a navigator even when it does
             // not pass the result filter, matching the single-source path.
             candidates.push(Reverse((OrdF32(seed_dist), seed)));
-            if filter.is_none_or(|pred| pred.matches(&self.node_ids[seed])) {
+            if self.passes(filter, seed) {
                 found.push((OrdF32(seed_dist), seed));
                 #[cfg(any(test, feature = "benchmark-internals"))]
                 if let Some(gold) = diagnostic_gold
@@ -1590,7 +1601,7 @@ impl HnswGraph {
                     {
                         gold.visited = true;
                     }
-                    if filter.is_some_and(|pred| !pred.matches(&self.node_ids[nb])) {
+                    if !self.passes(filter, nb) {
                         // P2F: filtered-out nodes are not navigators —
                         // they cannot lead to other nodes through this
                         // expansion. Skip the distance compute AND the
@@ -3399,9 +3410,12 @@ impl H2qgIndex {
                 let beam_filter = |id: &str| {
                     !is_cancelled() && filter.is_none_or(|predicate| predicate.matches(id))
                 };
-                let effective_filter = cancelled
-                    .map(|_| &beam_filter as &dyn crate::index::FilterPredicate)
-                    .or(filter);
+                let cancel_only = crate::index::CancelOnly(&is_cancelled);
+                let effective_filter = match (cancelled, filter) {
+                    (None, _) => filter,
+                    (Some(_), None) => Some(&cancel_only as &dyn crate::index::FilterPredicate),
+                    (Some(_), Some(_)) => Some(&beam_filter as &dyn crate::index::FilterPredicate),
+                };
                 // W1: in-beam binary cascade when the server-wide flag is ON,
                 // the graph is on the f32 path (SQ8 is itself a proxy), and the
                 // sign codes have been built. Otherwise the exact f32 beam.
@@ -4302,6 +4316,20 @@ impl crate::index::IndexBackend for H2qgIndex {
     ) -> Result<Vec<String>> {
         self.candidate_ids_with_ef_filter_controlled(query, k, ef_search, filter, None)
     }
+    fn exact_candidate_order(&self) -> bool {
+        // The f32 graph ranks by squared L2 of (normalized, for cosine)
+        // vectors: monotonic in the L2 and cosine scores, not in dot product.
+        // SQ8 codes and the sign cascade rank by proxies.
+        self.payload.mode == H2qgMode::Hnsw
+            && matches!(
+                self.payload.metric,
+                DistanceMetric::L2 | DistanceMetric::Cosine
+            )
+            && self.payload.hnsw.as_ref().is_some_and(|hnsw| {
+                hnsw.sq8.is_none() && !hnsw.cascade.load(std::sync::atomic::Ordering::Relaxed)
+            })
+    }
+
     fn try_candidate_ids_with_recall_target_cancellable(
         &self,
         query: &[f32],

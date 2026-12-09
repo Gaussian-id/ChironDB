@@ -2,12 +2,22 @@ use super::*;
 use std::time::Duration;
 
 #[tokio::test]
-async fn queued_native_work_preserves_principal_limit_and_grants_after_release() {
-    let auth = AuthConfig::disabled().with_work_limits(2, 1);
+async fn native_work_borrows_idle_slots_but_leaves_the_last_one_for_others() {
+    let auth = AuthConfig::disabled().with_work_limits(3, 1);
     let principal = Permission::unrestricted_for("reader");
     let other = Permission::unrestricted_for("other");
-    let held = auth.try_begin_work(&principal).unwrap();
     let cancelled = AtomicBool::new(false);
+    let own = auth.try_begin_work(&principal).unwrap();
+    // An idle global slot beyond the principal's quota is borrowed at once,
+    // as HTTP requests do...
+    let borrowed = tokio::time::timeout(
+        Duration::from_secs(1),
+        acquire_legacy_pg_work(&auth, &principal, &cancelled),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // ...but never the last free one: it stays available to another principal.
     let queued = acquire_legacy_pg_work(&auth, &principal, &cancelled);
     tokio::pin!(queued);
     assert!(
@@ -15,14 +25,20 @@ async fn queued_native_work_preserves_principal_limit_and_grants_after_release()
             .await
             .is_err()
     );
-    // Strict admission must not borrow the idle second principal's capacity.
     let other_held = auth.try_begin_work(&other).unwrap();
-    drop(held);
+    // A slot released while the principal is over quota with no reserve left
+    // does not admit it; one that brings it back within quota does.
+    drop(borrowed);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(5), &mut queued)
+            .await
+            .is_err()
+    );
+    drop(own);
     let granted = tokio::time::timeout(Duration::from_secs(1), &mut queued)
         .await
         .unwrap()
         .unwrap();
-    assert!(auth.try_begin_work(&principal).is_none());
     drop(granted);
     drop(other_held);
     assert!(auth.try_begin_work(&principal).is_some());

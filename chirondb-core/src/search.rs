@@ -202,7 +202,7 @@ pub(crate) fn search_point_candidates<'a>(
     })?;
 
     {
-        let mut seen = candidates::Seen::<&str>::default();
+        let mut seen = candidates::Seen::<&str>::with_capacity(cand_ids.len())?;
         let mut ordered = AdmittedVec::default();
 
         for id in cand_ids.iter() {
@@ -297,6 +297,7 @@ pub(crate) fn fan_out_candidates<'a>(
         filter,
         ordinal_filter,
         cancelled,
+        None,
         &mut |id, source| {
             if let Some(point) = source.resolve(id)? {
                 ordered.push(point)?;
@@ -410,11 +411,23 @@ pub(crate) fn visit_fan_out_candidates<'a>(
     filter: Option<&dyn crate::index::FilterPredicate>,
     ordinal_filter: Option<&dyn crate::index::OrdinalFilterPredicate>,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
+    exact_cut: Option<usize>,
     visit: &mut dyn FnMut(&str, CandidateRead<'a>) -> Result<bool>,
 ) -> Result<()> {
     if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
         return Ok(());
     }
+    // A leg whose index returns ids nearest-first by the exact metric cannot
+    // place its (cut+1)-th candidate above its first `cut`: stop scoring it
+    // there. `exact_cut` is only set when every visited candidate is scored.
+    let leg_cut = |index: Option<&dyn crate::index::IndexBackend>, live: usize| {
+        exact_cut.filter(|_| {
+            vector_name.is_none()
+                && index.is_some_and(|index| {
+                    index.exact_candidate_order() && index.indexed_points() >= live
+                })
+        })
+    };
     if let Some(global) = global_backend {
         // Whole-collection backend: candidates resolved via the global ID
         // authority, with the same narrow-window backfill contract as the
@@ -502,8 +515,23 @@ pub(crate) fn visit_fan_out_candidates<'a>(
         cancelled,
     )?;
     let mut seen = candidates::Seen::<String>::default();
-    for point in streamer_candidates {
-        seen.insert(&point.id)?;
+    let cut = leg_cut(
+        streamer
+            .hnsw
+            .as_ref()
+            .map(|h| h as &dyn crate::index::IndexBackend),
+        streamer.points.len(),
+    );
+    // The seen-set dedups later (older) legs against this one; with none,
+    // filling it only costs an owned id per candidate.
+    let later_legs = sealing.is_some() || !searchers.is_empty();
+    for (rank, point) in streamer_candidates.into_iter().enumerate() {
+        if later_legs {
+            seen.insert(&point.id)?;
+        }
+        if cut.is_some_and(|cut| rank >= cut) {
+            continue;
+        }
         if !visit(&point.id, CandidateRead::Point(point))? {
             return Ok(());
         }
@@ -583,6 +611,8 @@ pub(crate) fn visit_fan_out_candidates<'a>(
         };
         match searcher.backend_for(vector_name) {
             Some(index) => {
+                let cut = leg_cut(Some(index), 0);
+                let mut visited = 0_usize;
                 let candidate_ids = candidates::ids(if let Some(cancelled) = cancelled {
                     index.try_candidate_ids_with_recall_target_ordinal_filter_cancellable(
                         query,
@@ -609,11 +639,14 @@ pub(crate) fn visit_fan_out_candidates<'a>(
                         break;
                     }
                     let tombstones = visibility.point_tombstones(searcher_index);
-                    if searcher.contains_visible(&id, tombstones)
-                        && seen.insert(&id)?
-                        && !visit(&id, CandidateRead::Searcher(searcher, tombstones))?
-                    {
-                        return Ok(());
+                    if searcher.contains_visible(&id, tombstones) && seen.insert(&id)? {
+                        if cut.is_some_and(|cut| visited >= cut) {
+                            continue;
+                        }
+                        visited += 1;
+                        if !visit(&id, CandidateRead::Searcher(searcher, tombstones))? {
+                            return Ok(());
+                        }
                     }
                 }
             }

@@ -222,6 +222,14 @@ pub(super) struct IndexEntries<'a> {
     finished: bool,
 }
 
+impl IndexEntries<'_> {
+    /// Returns a key this iterator yielded, so the next disk entry reuses its
+    /// allocation. A long walk then allocates no key per entry.
+    pub(super) fn recycle(&mut self, key: Vec<u8>) {
+        self.disk.recycle(key);
+    }
+}
+
 impl Iterator for IndexEntries<'_> {
     type Item = Result<(Vec<u8>, u64)>;
     fn next(&mut self) -> Option<Self::Item> {
@@ -229,7 +237,7 @@ impl Iterator for IndexEntries<'_> {
             return None;
         }
         loop {
-            if let Err(error) = check_sql_cancelled() {
+            if let Err(error) = check_sql_cancelled_hot() {
                 self.finished = true;
                 return Some(Err(error));
             }
@@ -253,8 +261,9 @@ impl Iterator for IndexEntries<'_> {
                     .disk_head
                     .as_ref()
                     .is_some_and(|(disk_key, disk_id)| disk_key == key && *disk_id == id)
+                    && let Some((shadowed, _)) = self.disk_head.take()
                 {
-                    self.disk_head = None;
+                    self.disk.recycle(shadowed);
                 }
                 present.then(|| (key.clone(), id))
             };
@@ -274,13 +283,22 @@ impl Iterator for IndexEntries<'_> {
     }
 }
 
+/// A segment's current entry: its full physical key and its decoded version,
+/// or the decoding error, reported if and when the entry is selected.
+type IndexHead = (Vec<u8>, Result<(usize, PersistedIndexVersion)>);
+
 struct DiskIndexEntries {
     cursors: Vec<segment::SegmentPrefixCursor>,
-    heads: Vec<Option<SegmentRecord>>,
+    heads: Vec<Option<IndexHead>>,
     sequences: Vec<u64>,
     snapshot: u64,
     finished: bool,
+    /// Key buffers returned by consumers or dropped heads, reused by
+    /// [`next_head`]; at most [`SPARE_KEYS`] are kept.
+    spare: Vec<Vec<u8>>,
 }
+
+const SPARE_KEYS: usize = 4;
 
 impl DiskIndexEntries {
     fn new(
@@ -297,7 +315,7 @@ impl DiskIndexEntries {
                 Some(lower) => backing.reader.prefix_cursor_from(prefix, lower)?,
                 None => backing.reader.prefix_cursor(prefix)?,
             };
-            heads.push(cursor.next().transpose()?);
+            heads.push(next_head(&mut cursor, backing.sequence, &mut Vec::new())?);
             cursors.push(cursor);
             sequences.push(backing.sequence);
         }
@@ -307,17 +325,70 @@ impl DiskIndexEntries {
             sequences,
             snapshot,
             finished: false,
+            spare: Vec::new(),
         })
+    }
+
+    fn recycle(&mut self, key: Vec<u8>) {
+        if self.spare.len() < SPARE_KEYS {
+            self.spare.push(key);
+        }
     }
 }
 
-fn decode_index_record(
-    record: &SegmentRecord,
+/// Parses exactly the bytes `serde_json::to_vec(&PersistedIndexVersion)`
+/// writes: `{"row_id":N,"begin":N,"end":N|null}` with minimal decimal u64s.
+/// Anything else, including valid but non-canonical JSON, is `None`, which
+/// is the same acceptance rule as decoding and re-encoding, without either.
+fn decode_canonical_index_version(bytes: &[u8]) -> Option<PersistedIndexVersion> {
+    // [1] A minimal decimal u64: no sign, no leading zero, no overflow.
+    fn number(bytes: &[u8]) -> Option<(u64, &[u8])> {
+        let digits = bytes
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digits == 0 || (digits > 1 && bytes[0] == b'0') {
+            return None;
+        }
+        let value = bytes[..digits].iter().try_fold(0_u64, |value, digit| {
+            value.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+        })?;
+        Some((value, &bytes[digits..]))
+    }
+    // [2] Fixed field order and punctuation, as serde writes the struct.
+    let (row_id, rest) = number(bytes.strip_prefix(br#"{"row_id":"#)?)?;
+    let (begin, rest) = number(rest.strip_prefix(br#","begin":"#)?)?;
+    let rest = rest.strip_prefix(br#","end":"#)?;
+    let (end, rest) = match rest.strip_prefix(b"null") {
+        Some(rest) => (None, rest),
+        None => number(rest).map(|(end, rest)| (Some(end), rest))?,
+    };
+    (rest == b"}").then_some(PersistedIndexVersion { row_id, begin, end })
+}
+
+fn next_head(
+    cursor: &mut segment::SegmentPrefixCursor,
     sequence: u64,
-) -> Result<(Vec<u8>, PersistedIndexVersion)> {
-    let persisted: PersistedIndexVersion = serde_json::from_slice(&record.value)?;
-    let suffix = record
-        .key
+    spare: &mut Vec<Vec<u8>>,
+) -> Result<Option<IndexHead>> {
+    cursor.visit_next(|key, value| {
+        let mut owned = spare.pop().unwrap_or_default();
+        owned.clear();
+        owned.extend_from_slice(key);
+        (owned, decode_index_record(key, value, sequence))
+    })
+}
+
+/// The length of the index key without its row-id and version suffix, and
+/// the version, checked against the key and the segment's sequence.
+fn decode_index_record(
+    key: &[u8],
+    value: &[u8],
+    sequence: u64,
+) -> Result<(usize, PersistedIndexVersion)> {
+    let persisted = decode_canonical_index_version(value)
+        .ok_or_else(|| invalid("index key/value identity or MVCC interval mismatch"))?;
+    let suffix = key
         .len()
         .checked_sub(16)
         .filter(|suffix| *suffix >= 13)
@@ -328,15 +399,14 @@ fn decode_index_record(
         || persisted
             .end
             .is_some_and(|end| end <= persisted.begin || end > sequence)
-        || record.key[suffix..suffix + 8] != persisted.row_id.to_be_bytes()
-        || record.key[suffix + 8..] != (!persisted.begin).to_be_bytes()
-        || serde_json::to_vec(&persisted)? != record.value
+        || key[suffix..suffix + 8] != persisted.row_id.to_be_bytes()
+        || key[suffix + 8..] != (!persisted.begin).to_be_bytes()
     {
         return Err(invalid(
             "index key/value identity or MVCC interval mismatch",
         ));
     }
-    Ok((record.key[..suffix].to_vec(), persisted))
+    Ok((suffix, persisted))
 }
 
 impl Iterator for DiskIndexEntries {
@@ -350,20 +420,28 @@ impl Iterator for DiskIndexEntries {
                 .heads
                 .iter()
                 .enumerate()
-                .filter_map(|(index, head)| head.as_ref().map(|record| (index, &record.key)))
+                .filter_map(|(index, head)| head.as_ref().map(|(key, _)| (index, key)))
                 .min_by(|(a, ak), (b, bk)| ak.cmp(bk).then_with(|| b.cmp(a)))
                 .map(|(index, _)| index);
             let Some(newest) = newest else {
                 self.finished = true;
                 return None;
             };
-            let record = self.heads[newest].take().expect("selected index head");
-            let decoded = decode_index_record(&record, self.sequences[newest]);
-            for (index, (head, cursor)) in self.heads.iter_mut().zip(&mut self.cursors).enumerate()
+            let (mut key, decoded) = self.heads[newest].take().expect("selected index head");
+            for (index, ((head, cursor), sequence)) in self
+                .heads
+                .iter_mut()
+                .zip(&mut self.cursors)
+                .zip(&self.sequences)
+                .enumerate()
             {
-                if index == newest || head.as_ref().is_some_and(|head| head.key == record.key) {
-                    *head = None;
-                    match cursor.next().transpose() {
+                if index == newest || head.as_ref().is_some_and(|(other, _)| *other == key) {
+                    if let Some((dropped, _)) = head.take()
+                        && self.spare.len() < SPARE_KEYS
+                    {
+                        self.spare.push(dropped);
+                    }
+                    match next_head(cursor, *sequence, &mut self.spare) {
                         Ok(next) => *head = next,
                         Err(error) => {
                             self.finished = true;
@@ -373,13 +451,14 @@ impl Iterator for DiskIndexEntries {
                 }
             }
             match decoded {
-                Ok((key, version))
+                Ok((suffix, version))
                     if version.begin <= self.snapshot
                         && version.end.is_none_or(|end| self.snapshot < end) =>
                 {
+                    key.truncate(suffix);
                     return Some(Ok((key, version.row_id)));
                 }
-                Ok(_) => {}
+                Ok(_) => self.recycle(key),
                 Err(error) => {
                     self.finished = true;
                     return Some(Err(error));
@@ -403,7 +482,7 @@ pub(super) fn validate_projection(
     for record in runs::RunMerge::open(directory, SegmentKind::Index, references)? {
         check_sql_cancelled()?;
         let record = record?;
-        let (_, persisted) = decode_index_record(&record, snapshot)?;
+        let (_, persisted) = decode_index_record(&record.key, &record.value, snapshot)?;
         if !record.key.starts_with(b"IK\x01") {
             return Err(invalid("unsupported physical index key"));
         }

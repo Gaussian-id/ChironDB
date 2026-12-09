@@ -276,6 +276,8 @@ struct GroupCommitter {
 #[derive(Debug)]
 struct WriterState {
     file: File,
+    /// Length of `file`, kept here so an append does not `fstat` it twice.
+    file_len: u64,
     /// Replaced when a root replacement installs another verified chain and
     /// file. A group fsync of the previous file must not advance the new
     /// chain; the committer holds a clone only for the duration of its sync.
@@ -329,6 +331,12 @@ impl AuditWriter {
             }
             state.sequence.saturating_sub(state.durable_sequence)
         };
+        self.finish_grouped_ack(sequence, backlog)
+    }
+
+    /// The part of a grouped acknowledgement after the writer lock: wake the
+    /// committer and apply backpressure once too many reads are unsynced.
+    fn finish_grouped_ack(&self, sequence: u64, backlog: u64) -> Result<()> {
         self.wake_group_committer();
         if backlog >= AUDIT_GROUPED_UNSYNCED_MAX {
             metrics::counter!("chirondb_audit_grouped_read_backpressure_total").increment(1);
@@ -394,8 +402,10 @@ impl AuditWriter {
             .append(true)
             .open(&path)?;
         sync_recovered_audit(&file, &path)?;
+        let file_len = file.metadata()?.len();
         let state = Arc::new(Mutex::new(WriterState {
             file,
+            file_len,
             root_epoch: Arc::new(()),
             path,
             sequence,
@@ -620,6 +630,7 @@ impl AuditWriter {
             .append(true)
             .open(&path)?;
         sync_recovered_audit(&file, &path)?;
+        let file_len = file.metadata()?.len();
         // A running registry flush belongs to the registry replaced here.
         let mut state = self.idle_registry()?;
         if self.closed.load(Ordering::Acquire) {
@@ -629,6 +640,7 @@ impl AuditWriter {
         }
         *state = WriterState {
             file,
+            file_len,
             root_epoch: Arc::new(()),
             path,
             sequence,
@@ -1090,8 +1102,37 @@ impl AuditWriter {
             && is_successful_access(category, outcome)
             && self.read_ack() == ReadAck::Grouped
         {
-            let sequence = append(false, false)?;
-            return self.acknowledge_grouped(sequence);
+            // [1] Append and observe the unsynced backlog under one lock.
+            let mut flush = None;
+            let (sequence, backlog) = self.append_locked(
+                category,
+                operation,
+                operation_id,
+                outcome,
+                collection,
+                context,
+                error_code,
+                &details,
+                false,
+                false,
+                false,
+                &mut flush,
+            )?;
+            // [2] A registry flush runs after the lock and can latch a writer
+            //     error: re-check under the lock exactly as before.
+            if let Some(flush) = flush {
+                self.run_registry_flush(flush);
+                return self.acknowledge_grouped(sequence);
+            }
+            // [3] Otherwise the append's own checks (open writer, no latched
+            //     error) are the acknowledgement's checks; only shutdown can
+            //     have changed since.
+            if self.closed.load(Ordering::Acquire) {
+                return Err(GaussError::AuditUnavailable(
+                    "audit writer is shutting down".to_string(),
+                ));
+            }
+            return self.finish_grouped_ack(sequence, backlog);
         }
         append(false, true).map(|_| ())
     }
@@ -1112,20 +1153,22 @@ impl AuditWriter {
         wait: bool,
     ) -> Result<u64> {
         let mut flush = None;
-        let appended = self.append_locked(
-            category,
-            operation,
-            operation_id,
-            outcome,
-            collection,
-            context,
-            error_code,
-            details,
-            durable,
-            once,
-            wait,
-            &mut flush,
-        );
+        let appended = self
+            .append_locked(
+                category,
+                operation,
+                operation_id,
+                outcome,
+                collection,
+                context,
+                error_code,
+                details,
+                durable,
+                once,
+                wait,
+                &mut flush,
+            )
+            .map(|(sequence, _)| sequence);
         // The writer lock is released: other appends proceed during the
         // registry's merge, segment write and fsync.
         if let Some(flush) = flush {
@@ -1149,7 +1192,7 @@ impl AuditWriter {
         once: bool,
         wait: bool,
         flush: &mut Option<registry::Flush>,
-    ) -> Result<u64> {
+    ) -> Result<(u64, u64)> {
         let mut state = self
             .state
             .lock()
@@ -1168,7 +1211,7 @@ impl AuditWriter {
                 return Err(audit_unavailable(invalid(error.to_string())));
             }
             let flushing = state.registry.flush_running();
-            if state.registry.must_wait_for_flush() {
+            if !state.registry.make_room() {
                 metrics::counter!("chirondb_audit_registry_backpressure_total").increment(1);
             } else if !once {
                 break None;
@@ -1221,11 +1264,14 @@ impl AuditWriter {
             if let Some(error) = state.writer_error.as_deref() {
                 return Err(audit_unavailable(invalid(error.to_string())));
             }
-            return Ok(frontier);
+            return Ok((
+                frontier,
+                state.sequence.saturating_sub(state.durable_sequence),
+            ));
         }
         let rotate = (|| -> Result<()> {
             crate::failpoint::check("audit.before_rotate")?;
-            if state.file.metadata()?.len() >= AUDIT_SEGMENT_BYTES && state.group_pending > 0 {
+            if state.file_len >= AUDIT_SEGMENT_BYTES && state.group_pending > 0 {
                 state.file.sync_all()?;
                 state.durable_sequence = state.sequence;
                 state.group_pending = 0;
@@ -1295,6 +1341,7 @@ impl AuditWriter {
             self.commit.notify_all();
             return Err(audit_unavailable(error));
         }
+        state.file_len += frame.bytes.len() as u64;
         state.sequence = next;
         state.previous_hash = record_hash;
         if let Some(entry) = entry
@@ -1345,7 +1392,8 @@ impl AuditWriter {
                 return Err(audit_unavailable(invalid(error.to_string())));
             }
         }
-        Ok(next)
+        // The unsynced backlog this append leaves, for a grouped acknowledgement.
+        Ok((next, state.sequence.saturating_sub(state.durable_sequence)))
     }
 
     fn recover_interrupted(&self, _root: &Path) -> Result<()> {
@@ -1539,7 +1587,7 @@ fn rotate_if_needed(state: &mut WriterState) -> Result<()> {
 }
 
 fn rotate_if_needed_at(state: &mut WriterState, threshold: u64) -> Result<()> {
-    if state.file.metadata()?.len() < threshold {
+    if state.file_len < threshold {
         return Ok(());
     }
     state.file.sync_all()?;
@@ -1561,6 +1609,7 @@ fn rotate_if_needed_at(state: &mut WriterState, threshold: u64) -> Result<()> {
         .read(true)
         .append(true)
         .open(&state.path)?;
+    state.file_len = 0;
     state.file.sync_all()?;
     sync_directory(directory)
 }

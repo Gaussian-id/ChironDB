@@ -62,7 +62,36 @@ fn tokenize(sql: &str) -> Result<Vec<TokenWithSpan>> {
         .map_err(|error| invalid(format!("SQL tokenize error: {error}")))
 }
 
+/// Longest statement text the per-thread parse memo keeps.
+const PARSE_MEMO_MAX_SQL: usize = 4 * 1024;
+
+thread_local! {
+    /// The last statement this thread parsed. One request classifies,
+    /// authorizes and executes the same text, and parsing is a pure function
+    /// of it, so those parses after the first become a clone.
+    static PARSE_MEMO: std::cell::RefCell<Option<(String, ParsedRelationalStatement)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(super) fn parse_relational_statement(sql: &str) -> Result<ParsedRelationalStatement> {
+    // [1] Reuse this thread's last successful parse of the same text.
+    if let Some(parsed) = PARSE_MEMO.with(|memo| {
+        memo.borrow()
+            .as_ref()
+            .filter(|(text, _)| text == sql)
+            .map(|(_, parsed)| parsed.clone())
+    }) {
+        return Ok(parsed);
+    }
+    // [2] Parse, and remember only successes of bounded size.
+    let parsed = parse_relational_statement_uncached(sql)?;
+    if sql.len() <= PARSE_MEMO_MAX_SQL {
+        PARSE_MEMO.with(|memo| *memo.borrow_mut() = Some((sql.to_owned(), parsed.clone())));
+    }
+    Ok(parsed)
+}
+
+fn parse_relational_statement_uncached(sql: &str) -> Result<ParsedRelationalStatement> {
     let mut tokens = tokenize(sql)?;
     // These forms are already outside the native profile. Refuse them before
     // constructing unbounded left-deep set-operation or postfix array ASTs.
@@ -183,6 +212,16 @@ fn token_word_eq(token: &Token, expected: &str) -> bool {
 }
 
 pub(super) fn parse_interactive_control(sql: &str) -> Result<Option<InteractiveControl>> {
+    // Every control form starts with one of these words, so text that
+    // contains none of them anywhere cannot be one: skip tokenizing it.
+    let lower = |word: &str| {
+        sql.as_bytes()
+            .windows(word.len())
+            .any(|window| window.eq_ignore_ascii_case(word.as_bytes()))
+    };
+    if !lower("savepoint") && !lower("rollback") && !lower("release") {
+        return Ok(None);
+    }
     let mut tokens = tokenize(sql)?;
     tokens.retain(|token| !matches!(token.token, Token::Whitespace(_)));
     if matches!(
@@ -227,6 +266,41 @@ pub(super) fn parse_interactive_control(sql: &str) -> Result<Option<InteractiveC
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_memo_returns_the_same_statement_and_never_keeps_failures() {
+        let sql = "SELECT id, amount FROM records WHERE id = 7";
+        let first = format!("{:?}", parse_relational_statement(sql).unwrap());
+        let second = format!("{:?}", parse_relational_statement(sql).unwrap());
+        assert_eq!(first, second);
+        assert!(
+            PARSE_MEMO.with(|memo| memo.borrow().as_ref().is_some_and(|(text, _)| text == sql))
+        );
+        let broken = "SELECT FROM WHERE (";
+        assert!(parse_relational_statement(broken).is_err());
+        assert!(parse_relational_statement(broken).is_err());
+        assert!(
+            PARSE_MEMO.with(|memo| memo.borrow().as_ref().is_some_and(|(text, _)| text == sql))
+        );
+        // Different text is parsed, not served from the memo.
+        assert_ne!(
+            format!("{:?}", parse_relational_statement("SELECT 2").unwrap()),
+            first
+        );
+    }
+
+    #[test]
+    fn interactive_control_prefilter_only_skips_text_without_control_words() {
+        assert!(
+            parse_interactive_control("SELECT id FROM items")
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            parse_interactive_control("/* c */ ReLeAsE SAVEPOINT a").unwrap(),
+            Some(InteractiveControl::Release(name)) if name == "a"
+        ));
+    }
 
     #[test]
     fn reused_tokens_match_upstream_ast_with_comments_literals_and_locations() {
