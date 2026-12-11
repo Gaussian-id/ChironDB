@@ -15100,6 +15100,8 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let db = Db::open(temp.path()).unwrap();
         db.create_collection(ls_vec_config("sync_failure")).unwrap();
+        // A background flush would sync the entry below before shutdown does.
+        db.wal_flusher.shutdown();
         // The injected fault hits the next fsync; settle deferred markers first.
         db.persist_deferred_projections().unwrap();
         let collection = db

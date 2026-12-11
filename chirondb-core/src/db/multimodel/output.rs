@@ -350,6 +350,9 @@ mod tests {
         let (dir, db) = fixture();
         let audit = AuditContext::embedded();
         let scope = TenantScope::system();
+        // The background flusher appends the fixture's projection receipts;
+        // write them now so only the refused transaction could add bytes.
+        db.persist_deferred_projections().unwrap();
         let count = db.transaction_journal.committed().unwrap().len();
         let before = std::fs::read(db.transaction_journal.dir().join("000000.gdwal")).unwrap();
         TEST_METADATA_CAPACITY.with(|cap| cap.set(Some(1)));
