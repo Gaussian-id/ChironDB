@@ -637,7 +637,10 @@ fn prepare_insert_points(session: &SessionState, ins: &Insert) -> Result<Vec<Poi
         }
         let id = id.unwrap_or_else(|| uuid_like_id(&payload));
         let vector = vector.ok_or_else(|| {
-            ExecError::InvalidArgument("INSERT missing vector column value".to_string())
+            ExecError::InvalidArgument(
+                "INSERT missing vector column value; write the vector as '[1,0,0]'::vector"
+                    .to_string(),
+            )
         })?;
         points.push(Point {
             id,

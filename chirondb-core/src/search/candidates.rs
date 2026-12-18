@@ -171,6 +171,23 @@ pub(super) fn ids(values: Vec<String>) -> Result<AdmittedVec<String>> {
     Ok(owner)
 }
 
+/// Admits a borrowed id list: only its own buffer, the ids stay in the index.
+pub(super) fn id_refs(values: Vec<&str>) -> Result<AdmittedVec<&str>> {
+    let mut owner = AdmittedVec {
+        values,
+        extra_bytes: 0,
+        memory: Default::default(),
+    };
+    if owner.values.capacity() != 0 {
+        owner.memory.prepare(
+            bytes(owner.values.capacity(), size_of::<&str>())?
+                .checked_add(128)
+                .ok_or_else(exhausted)?,
+        )?;
+    }
+    Ok(owner)
+}
+
 // Keep the point inline: vector capacity admits it without another boxed allocation.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum CandidatePoint<'a> {

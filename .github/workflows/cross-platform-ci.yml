@@ -89,7 +89,7 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/chirondb-smoke-python"
           "$RUNNER_TEMP/chirondb-smoke-python/bin/python" -m pip install --only-binary=:all: --upgrade pip==26.3
-          "$RUNNER_TEMP/chirondb-smoke-python/bin/python" -m pip install requests==2.34.2 protobuf==7.36.2
+          "$RUNNER_TEMP/chirondb-smoke-python/bin/python" -m pip install requests==2.34.2 protobuf==7.37.0
           echo "$RUNNER_TEMP/chirondb-smoke-python/bin" >> "$GITHUB_PATH"
 
       - name: Install protobuf compiler (Windows)

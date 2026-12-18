@@ -270,16 +270,18 @@ pub(super) fn execute_streaming_aggregate(
         return Ok(None);
     }
     let (table, columns) = query_source(state, &select.from[0].relation)?;
-    let group_columns = group_expressions
-        .iter()
-        .map(|expression| query_column_index(&columns, expression))
-        .collect::<Result<Vec<_>>>()?;
-    let (computed, virtual_columns) = aggregate_virtual_columns(&columns, select, parameters)?;
+    let groups = group_by_expressions(group_expressions, select, &columns)?;
+    let (computed, virtual_columns) =
+        aggregate_virtual_columns(&columns, select, &groups, parameters)?;
     let aggregate_columns: &[QueryColumn] = if computed.is_empty() {
         &columns
     } else {
         &virtual_columns
     };
+    let group_columns = groups
+        .iter()
+        .map(|expression| aggregate_argument_index(aggregate_columns, expression))
+        .collect::<Result<Vec<_>>>()?;
     let projection = aggregate_projection(
         aggregate_columns,
         &select.projection,

@@ -474,6 +474,119 @@ impl PagedVectors {
     }
 }
 
+/// In-heap graph vectors, row-major in one allocation: row `i` is
+/// `data[i * dim..(i + 1) * dim]`. `Vec<Vec<f32>>` cost one dependent
+/// cache miss on the row header before the row itself, on every neighbour
+/// the beam scores; here a row's address is arithmetic, so the beam can
+/// prefetch all of a neighbour batch before scoring it. Serialized exactly
+/// like `Vec<Vec<f32>>`, so persisted artifacts keep their format.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct FlatVectors {
+    dim: usize,
+    rows: usize,
+    data: Vec<f32>,
+}
+
+impl FlatVectors {
+    #[cfg_attr(not(any(test, feature = "benchmark-internals")), allow(dead_code))]
+    fn len(&self) -> usize {
+        self.rows
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.rows == 0
+    }
+
+    fn get(&self, idx: usize) -> Option<&[f32]> {
+        (idx < self.rows).then(|| &self.data[idx * self.dim..(idx + 1) * self.dim])
+    }
+
+    fn first(&self) -> Option<&[f32]> {
+        self.get(0)
+    }
+
+    /// True when `len` may be appended: any width while empty, else `dim`.
+    fn accepts(&self, len: usize) -> bool {
+        self.rows == 0 || len == self.dim
+    }
+
+    fn push(&mut self, row: &[f32]) -> Result<()> {
+        if !self.accepts(row.len()) {
+            return Err(GaussError::InvalidRequest(
+                "H2QG graph vector width differs from the graph".into(),
+            ));
+        }
+        self.dim = row.len();
+        self.data.extend_from_slice(row);
+        self.rows += 1;
+        Ok(())
+    }
+
+    fn reserve(&mut self, rows: usize, dim: usize) {
+        self.data.reserve(rows.saturating_mul(dim));
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.rows = 0;
+        self.data.clear();
+    }
+
+    #[cfg(test)]
+    fn truncate(&mut self, rows: usize) {
+        if rows < self.rows {
+            self.rows = rows;
+            self.data.truncate(rows * self.dim);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[f32]> {
+        (0..self.rows).map(|idx| &self.data[idx * self.dim..(idx + 1) * self.dim])
+    }
+
+    fn from_rows(rows: &[Vec<f32>]) -> Result<Self> {
+        let mut flat = Self::default();
+        flat.reserve(rows.len(), rows.first().map_or(0, Vec::len));
+        for row in rows {
+            flat.push(row)?;
+        }
+        Ok(flat)
+    }
+
+    #[cfg(test)]
+    fn to_nested(&self) -> Vec<Vec<f32>> {
+        self.iter().map(<[f32]>::to_vec).collect()
+    }
+}
+
+#[cfg(test)]
+impl From<Vec<Vec<f32>>> for FlatVectors {
+    fn from(rows: Vec<Vec<f32>>) -> Self {
+        Self::from_rows(&rows).expect("test rows share one width")
+    }
+}
+
+impl Serialize for FlatVectors {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for FlatVectors {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        // A ragged artifact is corrupt; refuse it at load instead of scoring
+        // rows of different widths against one query.
+        Self::from_rows(&Vec::<Vec<f32>>::deserialize(deserializer)?)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct H2qgPayload {
     vector_dim: usize,
@@ -710,7 +823,7 @@ struct HnswGraph {
     nodes: Vec<HnswNode>,
     node_ids: Vec<String>,
     /// Full-precision vectors.  Empty when `sq8` is `Some`.
-    vectors: Vec<Vec<f32>>,
+    vectors: FlatVectors,
     /// SQ8-quantised codes.  Populated when the index is built with SQ8 enabled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sq8_codes: Vec<Vec<u8>>,
@@ -786,7 +899,7 @@ impl HnswGraph {
             max_layer: 0,
             nodes: Vec::new(),
             node_ids: Vec::new(),
-            vectors: Vec::new(),
+            vectors: FlatVectors::default(),
             sq8_codes: Vec::new(),
             sq8: None,
             paged_vecs: None,
@@ -813,7 +926,7 @@ impl HnswGraph {
             max_layer: 0,
             nodes: Vec::new(),
             node_ids: Vec::new(),
-            vectors: Vec::new(),
+            vectors: FlatVectors::default(),
             sq8_codes: Vec::new(),
             sq8: Some(sq8),
             paged_vecs: None,
@@ -831,12 +944,6 @@ impl HnswGraph {
         }
     }
 
-    /// P2B v2 — return a raw pointer to the start of `idx`'s vector
-    /// data, suitable as the address argument to
-    /// [`prefetch_l1_read`]. Returns `None` when the storage layout
-    /// doesn't expose a contiguous heap buffer (paged mmap) — bench
-    /// doesn't use it, and the caller treats `None` as "no hint, fall
-    /// through to the next neighbour."
     /// Whether node `idx` passes `filter`. An id-independent predicate (the
     /// bare cancellation check) answers without loading the node's id, which
     /// is otherwise one random memory read per visited neighbour.
@@ -848,14 +955,37 @@ impl HnswGraph {
         })
     }
 
-    fn data_ptr_for_prefetch(&self, idx: usize) -> Option<*const u8> {
-        if idx >= self.nodes.len() || self.paged_vecs.is_some() {
-            return None;
+    /// Hint every cache line of node `idx`'s in-heap row (up to
+    /// [`PREFETCH_ROW_LINES`]) into L1. The beam calls this as it finds each
+    /// fresh neighbour and scores the batch afterwards, so the batch's
+    /// memory misses overlap instead of stalling one by one in the distance
+    /// kernel. Paged (mmap) rows are left to the OS read path.
+    #[inline]
+    fn prefetch_row(&self, idx: usize) {
+        if self.paged_vecs.is_some() {
+            return;
         }
-        self.sq8_codes
-            .get(idx)
-            .map(|codes| codes.as_ptr())
-            .or_else(|| self.vectors.get(idx).map(|v| v.as_ptr() as *const u8))
+        let row = match self.sq8_codes.get(idx) {
+            Some(codes) => codes.as_slice(),
+            None => match self.vectors.get(idx) {
+                // SAFETY: an initialised `[f32]` is readable as its bytes.
+                Some(v) => unsafe {
+                    std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), size_of_val(v))
+                },
+                None => return,
+            },
+        };
+        let end = row.as_ptr_range().end as usize;
+        let mut line = row.as_ptr() as usize & !63;
+        for _ in 0..PREFETCH_ROW_LINES {
+            if line >= end {
+                break;
+            }
+            // SAFETY: `line` lies within (or on the cache line holding the
+            // start of) a live allocation we borrow; the hint never faults.
+            unsafe { prefetch_l1_read(line as *const u8) };
+            line += 64;
+        }
     }
 
     /// Full-precision vector for node `idx`, transparent over storage layout:
@@ -871,12 +1001,12 @@ impl HnswGraph {
             return self
                 .vectors
                 .get(idx - paged.count)
-                .map(|v| crate::index::VectorRead::borrowed(v.as_slice()))
+                .map(crate::index::VectorRead::borrowed)
                 .ok_or_else(invalid_graph_vector);
         }
         self.vectors
             .get(idx)
-            .map(|v| crate::index::VectorRead::borrowed(v.as_slice()))
+            .map(crate::index::VectorRead::borrowed)
             .ok_or_else(invalid_graph_vector)
     }
 
@@ -1211,7 +1341,7 @@ impl HnswGraph {
         ef: usize,
         oversample: usize,
         filter: Option<&dyn crate::index::FilterPredicate>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<&str>> {
         let ep = match self.entry_point {
             None => return Ok(Vec::new()),
             Some(ep) => ep,
@@ -1224,7 +1354,7 @@ impl HnswGraph {
         Ok(self
             .search_layer0_cascade(query, &[], cur_ep, ef, oversample, filter)?
             .into_iter()
-            .map(|(_, idx)| self.node_ids[idx].clone())
+            .map(|(_, idx)| self.node_ids[idx].as_str())
             .collect())
     }
 
@@ -1294,6 +1424,12 @@ impl HnswGraph {
             connections: vec![Vec::new(); node_level + 1],
         };
         let new_codes = self.sq8.as_ref().map(|params| params.encode(&vector));
+        // The row store holds one width; refuse before any graph state changes.
+        if new_codes.is_none() && !self.vectors.accepts(vector.len()) {
+            return Err(GaussError::InvalidRequest(
+                "H2QG graph vector width differs from the graph".into(),
+            ));
+        }
         let mut rewrites = Vec::new();
         // Selection and pruning may read paged vectors. Complete those reads
         // before changing nodes, IDs, vector tails or reciprocal connections.
@@ -1348,7 +1484,7 @@ impl HnswGraph {
             // The paged prefix is already stored; only live tail rows are retained.
             let paged_count = self.paged_vecs.as_ref().map_or(0, |p| p.count);
             if node_idx >= paged_count {
-                self.vectors.push(vector.clone());
+                self.vectors.push(&vector)?;
             }
             if !self.sign_codes.is_empty() {
                 let padded_dim = crate::index::next_pow2(vector.len());
@@ -1519,6 +1655,7 @@ impl HnswGraph {
         let mut found: BinaryHeap<(OrdF32, usize)> =
             BinaryHeap::with_capacity(ef.saturating_add(1));
         let mut scored: Vec<(f32, usize)> = Vec::new();
+        let mut unvisited: Vec<usize> = Vec::new();
         #[cfg(any(test, feature = "benchmark-internals"))]
         let (mut diagnostic_distances, mut diagnostic_expanded) = (0, 0);
         #[cfg(any(test, feature = "benchmark-internals"))]
@@ -1588,13 +1725,22 @@ impl HnswGraph {
             // `visited` set stays monotonic. P2C: the parallel path scores
             // them via rayon after collection; P2F: filtered nodes never
             // enter the unvisited list (they stay in `visited` only).
+            // The likely next expansion: its node was hinted when it was
+            // pushed, so reading it is cheap; hint its per-layer list headers
+            // now so that expansion does not wait on them.
+            if let Some(&Reverse((_, next))) = candidates.peek()
+                && let Some(node) = self.nodes.get(next)
+            {
+                // SAFETY: an address inside (or one past) a live Vec buffer;
+                // the hint never dereferences it.
+                unsafe { prefetch_l1_read(node.connections.as_ptr().wrapping_add(layer).cast()) };
+            }
             let neighbors = match self.nodes.get(c_idx).and_then(|n| n.connections.get(layer)) {
                 Some(c) => c,
                 None => continue,
             };
-            let mut unvisited: smallvec::SmallVec<[usize; 32]> =
-                smallvec::SmallVec::with_capacity(neighbors.len());
-            for (i, &nb) in neighbors.iter().enumerate() {
+            unvisited.clear();
+            for &nb in neighbors {
                 if visited.insert(nb) {
                     #[cfg(any(test, feature = "benchmark-internals"))]
                     if let Some(gold) = diagnostic_gold.as_mut().and_then(|gold| gold.get_mut(&nb))
@@ -1609,37 +1755,17 @@ impl HnswGraph {
                         // so we never re-check it.
                         continue;
                     }
-                    // P2B v2: streaming L1 prefetch for the *next* neighbour's
-                    // vector data. Gated on `nb` being novel (so the hint
-                    // isn't wasted on already-visited entries) and on
-                    // `nb` being a passing neighbor (so the filter path
-                    // never triggers a prefetch that would never be
-                    // consumed). The hint is fire-and-forget; out-of-bounds
-                    // or no-mappable-target just loses a few issue cycles.
-                    // x86_64: prefetchnta (mirrors aarch64's pldl1strm).
-                    // Streaming / non-temporal: the line is read once
-                    // per beam expansion, so allocating it in L2/L3
-                    // would evict connection-list metadata.
-                    if let Some(&next_nb) = neighbors.get(i + 1)
-                        && let Some(ptr) = self.data_ptr_for_prefetch(next_nb)
-                    {
-                        // Safety: `ptr` points into a live, initialised
-                        // allocation (sq8_codes / vectors entry) and
-                        // is valid for reads. The hint itself never
-                        // dereferences the address.
-                        unsafe {
-                            prefetch_l1_read(ptr);
-                        }
-                    }
+                    // Fire-and-forget: the row arrives while the rest of
+                    // the batch is checked. Filtered nodes are never scored,
+                    // so they get no hint.
+                    self.prefetch_row(nb);
                     unvisited.push(nb);
                 }
             }
 
             // P2C parallel path: score all unvisited neighbors via
             // rayon::par_iter. Threshold check + heap fold stay serial
-            // because they mutate shared heaps. SmallVec has no
-            // FromParallelIterator impl, so we collect into Vec first
-            // and then move into the inline-32 buffer.
+            // because they mutate shared heaps.
             let use_parallel = intra_parallel && unvisited.len() >= INTRA_QUERY_PARALLEL_THRESHOLD;
             #[cfg(any(test, feature = "benchmark-internals"))]
             {
@@ -1675,6 +1801,11 @@ impl HnswGraph {
                 let worst = found.peek().map_or(f32::MAX, |&(OrdF32(d), _)| d);
                 if found.len() < ef || d < worst {
                     candidates.push(Reverse((OrdF32(d), nb)));
+                    // An admitted candidate is likely to be expanded later.
+                    if let Some(node) = self.nodes.get(nb) {
+                        // SAFETY: `node` is a live element; hints never fault.
+                        unsafe { prefetch_l1_read((node as *const HnswNode).cast()) };
+                    }
                     found.push((OrdF32(d), nb));
                     #[cfg(any(test, feature = "benchmark-internals"))]
                     if let Some(gold) = diagnostic_gold.as_mut().and_then(|gold| gold.get_mut(&nb))
@@ -1896,7 +2027,7 @@ impl HnswGraph {
     /// Search the graph using the given raw query vector, returning up to `ef` node IDs
     /// sorted nearest-first.
     #[allow(dead_code)] // Convenience wrapper kept for the un-filtered contract; callers use the `_with_filter` variant.
-    fn search_query(&self, query: &[f32], ef: usize) -> Result<Vec<String>> {
+    fn search_query(&self, query: &[f32], ef: usize) -> Result<Vec<&str>> {
         self.search_query_with_filter(query, ef, None)
     }
 
@@ -1910,11 +2041,11 @@ impl HnswGraph {
         query: &[f32],
         ef: usize,
         filter: Option<&dyn crate::index::FilterPredicate>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<&str>> {
         Ok(self
             .search_query_multi_entry(query, ef, filter)?
             .into_iter()
-            .map(|(_, idx)| self.node_ids[idx].clone())
+            .map(|(_, idx)| self.node_ids[idx].as_str())
             .collect())
     }
 
@@ -3113,32 +3244,18 @@ impl H2qgIndex {
             }
         }
 
-        // W2 — bulk build parallelism, deterministic variant. An earlier
-        // version of this loop batched points and ran `plan_insert` (the
-        // read-only neighbor search) for a whole batch in parallel against
-        // a single pre-batch graph snapshot before applying all of them --
-        // real parallel-HNSW-construction implementations accept that
-        // staleness, but it broke this codebase's stricter guarantees: a
-        // graph built that way could fail to recall a point's own *exact*
-        // self-match (`hnsw_filter_aware_beam_returns_passing_candidates`,
-        // not just the statistical `recall_golden` floor). Inserts stay
-        // fully serial and see every prior point -- identical topology to
-        // the unparallelized build -- but each insert's own layer-0 beam
-        // expansion is allowed to score its unvisited neighbors via
-        // `rayon::par_iter` (the existing P2C `intra_query_parallel` path
-        // in `search_layer_with_codes`, normally a query-time-only
-        // feature). That parallelizes independent distance computations,
-        // not control flow, so it cannot change which neighbors are found --
-        // zero recall risk, real wall-clock win once layer-0 connection
-        // counts (`M0`) clear `INTRA_QUERY_PARALLEL_THRESHOLD`. The flag is
-        // local to this fresh graph and is turned back off before the graph
-        // is returned, so it never leaks into serving behavior for the
-        // collection afterward (production query-time parallel dispatch
-        // stays governed by the server-wide `intra_query_parallel` setting,
-        // wired in separately).
-        graph
-            .intra_query_parallel
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if graph.sq8.is_none() {
+            graph.vectors.reserve(prepared.len(), vector_dim);
+        }
+
+        // Inserts stay serial and see every prior point. Batching
+        // `plan_insert` in parallel against a pre-batch snapshot was rejected
+        // earlier: such a graph could miss a point's own exact self-match
+        // (`hnsw_filter_aware_beam_returns_passing_candidates`). Inserts also
+        // do not use the P2C `intra_query_parallel` beam: each expansion would hop to
+        // SEARCH_POOL to score a few dozen distances, and that hop costs more
+        // than the work. Measured 2026-12-18 (release, 20k points, cosine):
+        // 3.6x slower at dim 100, 2.1x at 768, 1.4x at 1536 with it on.
         for (rng, id, vector) in &prepared {
             if cancelled
                 .is_some_and(|cancelled| cancelled.load(std::sync::atomic::Ordering::Acquire))
@@ -3149,9 +3266,6 @@ impl H2qgIndex {
                 .insert(id.to_string(), vector.clone(), *rng)
                 .expect("in-memory graph vectors are available");
         }
-        graph
-            .intra_query_parallel
-            .store(false, std::sync::atomic::Ordering::Relaxed);
         // A3 — farthest-point-sample the extra entry points once the full
         // graph exists (needs the complete node set to sample against),
         // then repair any representative left under-connected by
@@ -3208,9 +3322,7 @@ impl H2qgIndex {
         let seed = 0x9e37_79b9_7f4a_7c15_u64 ^ vector_dim as u64;
         let mut graph = HnswGraph::new(m, ef_construction);
         graph.paged_vecs = Some(paged);
-        graph
-            .intra_query_parallel
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        // Serial inserts without the P2C beam, as in `build_hnsw_index_inner`.
         for (i, id) in ids.iter().enumerate() {
             let rng = splitmix64(seed ^ (i as u64).wrapping_mul(0x6c62_272e_07bb_0142));
             // One-vector transient: the normalized vector is read back from
@@ -3224,9 +3336,6 @@ impl H2qgIndex {
                 .to_vec();
             graph.insert(id.clone(), vector, rng)?;
         }
-        graph
-            .intra_query_parallel
-            .store(false, std::sync::atomic::Ordering::Relaxed);
         graph.assign_entry_candidates()?;
         graph.repair_entry_candidate_connectivity()?;
         Ok(Self::from_payload(H2qgPayload {
@@ -3305,6 +3414,21 @@ impl H2qgIndex {
         filter: Option<&dyn crate::index::FilterPredicate>,
         cancelled: Option<&AtomicBool>,
     ) -> Result<Vec<String>> {
+        self.candidate_refs_controlled(query, k, ef_search, filter, cancelled)
+            .map(|ids| ids.into_iter().map(str::to_owned).collect())
+    }
+
+    /// Candidate ids nearest-first, borrowed from the index: a GloVe-sized
+    /// beam returns ~1,300 ids, and an owned copy of each cost an allocation
+    /// that the exact-order caller then mostly dropped unread.
+    fn candidate_refs_controlled(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef_search: Option<usize>,
+        filter: Option<&dyn crate::index::FilterPredicate>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Vec<&str>> {
         if query.len() != self.payload.vector_dim {
             return Err(GaussError::DimensionMismatch {
                 expected: self.payload.vector_dim,
@@ -3333,7 +3457,7 @@ impl H2qgIndex {
                         if is_cancelled() {
                             return Ok(candidates);
                         }
-                        candidates.push(posting.id.clone());
+                        candidates.push(posting.id.as_str());
                     }
                 }
                 Ok(candidates)
@@ -3376,13 +3500,13 @@ impl H2qgIndex {
                             return Ok(candidates.into_iter().map(|(id, _)| id).collect());
                         }
                         candidates.push((
-                            posting.id.clone(),
+                            posting.id.as_str(),
                             hamming_distance(&query_signature, &posting.signature),
                         ));
                     }
                 }
                 candidates
-                    .sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+                    .sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(right.0)));
                 candidates.truncate(keep);
                 Ok(candidates.into_iter().map(|(id, _)| id).collect())
             }
@@ -3515,7 +3639,12 @@ impl H2qgIndex {
         oversample: usize,
     ) -> Vec<String> {
         match self.payload.hnsw.as_ref() {
-            Some(h) => h.search_query_cascade(query, ef, oversample, None).unwrap(),
+            Some(h) => h
+                .search_query_cascade(query, ef, oversample, None)
+                .unwrap()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             None => Vec::new(),
         }
     }
@@ -3710,7 +3839,7 @@ pub(crate) fn write_test_paged_graph(
     let mut index =
         H2qgIndex::build_mutable_hnsw_with_params(points, dim, Some(4), Some(16), metric, false);
     let graph = index.payload.hnsw.as_mut().expect("forced HNSW fixture");
-    write_hnsw_vecs(&dir.join(HNSW_VECS_FILE), &graph.vectors)?;
+    write_hnsw_vecs(&dir.join(HNSW_VECS_FILE), &graph.vectors.to_nested())?;
     graph.vectors.clear();
     write_payload(&dir.join(INDEX_FILE), &index)?;
     Ok(())
@@ -4119,6 +4248,10 @@ fn binary_signature(vector: &[f32], centroid: &[f32], quantization: &Quantizatio
     signature
 }
 
+/// Cache lines hinted per beam neighbour row (1 KiB: a 256-dim f32 row).
+/// Longer rows stream in through the hardware prefetcher once started.
+const PREFETCH_ROW_LINES: usize = 16;
+
 /// Graphs up to this many nodes track beam membership in a dense bitmap
 /// (at most 1 MiB per query). It replaces SipHash insertion and repeated
 /// rehash growth, which profiled at ~18% of a GloVe-163K query. Larger graphs
@@ -4316,6 +4449,16 @@ impl crate::index::IndexBackend for H2qgIndex {
     ) -> Result<Vec<String>> {
         self.candidate_ids_with_ef_filter_controlled(query, k, ef_search, filter, None)
     }
+    fn try_candidate_id_refs(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef_search: Option<usize>,
+        filter: Option<&dyn crate::index::FilterPredicate>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Option<Result<Vec<&str>>> {
+        Some(self.candidate_refs_controlled(query, k, ef_search, filter, cancelled))
+    }
     fn exact_candidate_order(&self) -> bool {
         // The f32 graph ranks by squared L2 of (normalized, for cosine)
         // vectors: monotonic in the L2 and cosine scores, not in dot product.
@@ -4436,6 +4579,41 @@ mod tests {
         assert_eq!(bitmap.len(), 9);
         let mut empty = VisitedSet::new(0, 0);
         assert!(empty.insert(0));
+    }
+
+    #[test]
+    fn flat_vectors_keep_the_nested_wire_format_and_refuse_ragged_rows() {
+        use super::FlatVectors;
+        let rows = vec![
+            vec![1.5_f32, -2.0],
+            vec![0.0, 3.25],
+            vec![f32::MIN_POSITIVE, 7.0],
+        ];
+        let flat = FlatVectors::from(rows.clone());
+        // Persisted payloads are JSON: the flat store must write what
+        // `Vec<Vec<f32>>` wrote, and read it back unchanged.
+        let wire = serde_json::to_value(&rows).unwrap();
+        assert_eq!(serde_json::to_value(&flat).unwrap(), wire);
+        let back: FlatVectors = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, flat);
+        assert_eq!(back.get(1), Some(&[0.0, 3.25][..]));
+        assert_eq!(back.get(3), None);
+        assert!(
+            serde_json::from_value::<FlatVectors>(json!([]))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(serde_json::from_value::<FlatVectors>(json!([[1.0, 2.0], [3.0]])).is_err());
+    }
+
+    #[test]
+    fn wrong_width_insert_leaves_the_graph_unchanged() {
+        let mut graph = h2qg::HnswGraph::new(16, 100);
+        graph.insert("a".into(), vec![1.0, 0.0], 1).unwrap();
+        graph.insert("b".into(), vec![0.0, 1.0], 2).unwrap();
+        let before = serde_json::to_value(&graph).unwrap();
+        assert!(graph.insert("c".into(), vec![1.0, 1.0, 1.0], 3).is_err());
+        assert_eq!(serde_json::to_value(&graph).unwrap(), before);
     }
 
     use crate::{h2qg, model::Point};
@@ -4658,7 +4836,7 @@ mod tests {
             },
         ];
         graph.node_ids = (0..4).map(|i| i.to_string()).collect();
-        graph.vectors = vec![vec![10.0], vec![5.0], vec![1.0], vec![0.0]];
+        graph.vectors = vec![vec![10.0], vec![5.0], vec![1.0], vec![0.0]].into();
         graph.entry_point = Some(0);
         let index = h2qg::H2qgIndex::from_payload(h2qg::H2qgPayload {
             vector_dim: 1,
@@ -4991,7 +5169,7 @@ mod tests {
         ] {
             let mut graph = h2qg::HnswGraph::new(2, 8);
             graph.diagnostic_pruning = policy;
-            graph.vectors = vec![vec![0.0], vec![1.0], vec![2.0]];
+            graph.vectors = vec![vec![0.0], vec![1.0], vec![2.0]].into();
             graph.node_ids = vec!["0".into(), "1".into(), "2".into()];
             graph.nodes = [vec![], vec![0], vec![]]
                 .into_iter()
@@ -5084,7 +5262,8 @@ mod tests {
         base.vectors = [0.0, 1.0, 1.1, 1.2, 1.3, -2.0]
             .into_iter()
             .map(|x| vec![x])
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         base.node_ids = (0..6).map(|i| i.to_string()).collect();
         base.nodes = (0..6)
             .map(|i| h2qg::HnswNode {
@@ -5251,7 +5430,7 @@ mod tests {
             .collect();
         graph.node_ids = (0..65).map(|i| format!("p{i}")).collect();
         let vectors = (0..65).map(|i| vec![i as f32, 1.0]).collect::<Vec<_>>();
-        graph.vectors = vectors.clone();
+        graph.vectors = vectors.clone().into();
         graph.ensure_sign_codes().unwrap();
         graph.vectors.truncate(1);
         let query = [0.0, 1.0];
@@ -5265,7 +5444,7 @@ mod tests {
         assert!(
             matches!(graph.search_layer0_cascade(&query,&[],0,64,2,None),Err(crate::GaussError::InvalidRequest(message)) if message.contains("ordinal"))
         );
-        graph.vectors = vectors;
+        graph.vectors = vectors.into();
         let serial = graph
             .search_layer_with_codes(&query, None, 0, 64, 0, None, false, None)
             .unwrap();
@@ -5348,9 +5527,10 @@ mod tests {
         }
         let dir = TempDir::new().unwrap();
         let path = dir.path().join(h2qg::HNSW_VECS_FILE);
-        h2qg::write_hnsw_vecs(&path, &graph.vectors[..4]).unwrap();
+        let rows = graph.vectors.to_nested();
+        h2qg::write_hnsw_vecs(&path, &rows[..4]).unwrap();
         graph.paged_vecs = Some(h2qg::read_hnsw_vecs(&path).unwrap());
-        graph.vectors = graph.vectors[4..].to_vec();
+        graph.vectors = rows[4..].to_vec().into();
         graph.ensure_sign_codes().unwrap();
         graph.nodes[0].connections[0] = vec![1, 4, 5, 6];
         // The candidate/center lie in the valid mmap prefix. A reciprocal
@@ -5405,7 +5585,7 @@ mod tests {
             let dir = TempDir::new().unwrap();
             if mode == 2 {
                 let path = dir.path().join(h2qg::HNSW_VECS_FILE);
-                h2qg::write_hnsw_vecs(&path, &graph.vectors).unwrap();
+                h2qg::write_hnsw_vecs(&path, &graph.vectors.to_nested()).unwrap();
                 graph.paged_vecs = Some(h2qg::read_hnsw_vecs(&path).unwrap());
                 graph.vectors.clear();
             }
@@ -5461,7 +5641,7 @@ mod tests {
             // and shift the tail offset. Only post-build live inserts append.
             let paged_count = graph.paged_vecs.as_ref().map_or(0, |p| p.count);
             if node_idx >= paged_count {
-                graph.vectors.push(vector.clone());
+                graph.vectors.push(&vector).unwrap();
             }
             // W1 Phase 3: keep sign codes + norm scales in sync once they're
             // being maintained (i.e. the cascade was enabled and

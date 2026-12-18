@@ -65,3 +65,15 @@ fn unsupported_format_refuses_before_cleaning_orphaned_wal_pins() {
     assert!(!pin.exists());
     drop(db);
 }
+
+#[test]
+fn restore_from_a_missing_path_is_a_request_error() {
+    let temp = TempDir::new().unwrap();
+    let db = Db::open(temp.path()).unwrap();
+    let missing = temp.path().with_extension("missing-snapshot");
+    let error = db.restore(&missing).unwrap_err();
+    assert!(
+        matches!(&error, GaussError::InvalidRequest(message) if message.contains("does not exist")),
+        "{error:?}"
+    );
+}

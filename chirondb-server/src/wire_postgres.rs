@@ -134,6 +134,8 @@ pub const CANCEL_REQUEST_MAGIC: u32 = 80_877_102;
 
 /// Max length of any single message we accept. Mirrors the GaussWire path.
 const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
+/// Outgoing bytes held until the next flush; charged to the session memory.
+const RESPONSE_BUFFER_BYTES: usize = 8 * 1024;
 
 #[derive(Debug)]
 struct BackendCancellation {
@@ -296,7 +298,8 @@ pub const SERVER_VERSION_STRING: &str = "16.0 (gaussdb-pgvector-shim)";
 
 /// Hint URL fragment for the unsupported-feature `Hint` field. Matches the
 /// taxonomy laid out in `.SPEC/gaussdb-vector_cleaned.md` §3.0.1.
-pub const COMPAT_HINT_BASE: &str = "https://docs.gaussdb/pgvector-compat";
+pub const COMPAT_HINT_BASE: &str =
+    "https://github.com/Gaussian-id/ChironDB/blob/main/docs/PGVECTOR_COMPAT.md";
 
 /// Detect whether a buffered 8-byte prefix is a Postgres v3 client. Caller
 /// keeps the bytes — the sniff is non-destructive.
@@ -455,8 +458,15 @@ where
     // Every response byte passes the gate that settles the current frame's
     // request envelope (grouped only for a successful pure read).
     let gate = request_audit::ResponseGate::default();
+    // The buffer sits below the gate and the credential check: a message
+    // enters it only after both pass, and leaves on a flush, which rechecks
+    // the credential. A one-row answer is one send instead of eight (each
+    // message used to write its header and body separately).
     let mut writer = SessionWriter::new(
-        request_audit::GatedWriter::new(writer, gate.clone()),
+        request_audit::GatedWriter::new(
+            tokio::io::BufWriter::with_capacity(RESPONSE_BUFFER_BYTES, writer),
+            gate.clone(),
+        ),
         &credential_session,
     );
     let _session_memory = match frontend::session(&memory) {
@@ -485,6 +495,11 @@ where
 
     // Main loop.
     loop {
+        // Each frame's answer leaves before the next frame is awaited, as when
+        // every message was its own write; only messages of one frame share a send.
+        if !writer.get_ref().get_ref().buffer().is_empty() {
+            writer.flush().await?;
+        }
         let mut hdr = [0_u8; 5];
         match reader.read_exact(&mut hdr).await {
             Ok(_) => {}
@@ -1413,10 +1428,13 @@ where
     }
 
     let relational_analysis = crate::RelationalEngine::analyze_statement(trimmed).ok();
-    let pgvector_shape = pgvector_parser::parse(trimmed).ok();
-    let explicit_pgvector = pgvector_shape
-        .as_ref()
-        .is_some_and(|statements| statements.iter().any(pgvector_statement_is_explicit));
+    // Parsed only when the cheaper catalog terms below leave the choice open:
+    // a statement on a known native table never needs the pgvector parse.
+    let explicit_pgvector = || {
+        pgvector_parser::parse(trimmed)
+            .ok()
+            .is_some_and(|statements| statements.iter().any(pgvector_statement_is_explicit))
+    };
     let prefer_native = relational_analysis.as_ref().is_some_and(|analysis| {
         let (has_table, has_index, names_known_only_to_vector) =
             db.sql_catalog_membership(analysis);
@@ -1426,8 +1444,8 @@ where
             || has_table
             || (!analysis.declares_vector
                 && !analysis.tables.is_empty()
-                && !explicit_pgvector
-                && !names_known_only_to_vector)
+                && !names_known_only_to_vector
+                && !explicit_pgvector())
     });
     if prefer_native {
         handle_native_relational_query(
@@ -2002,8 +2020,8 @@ fn relational_text_value(value: &crate::RelationalValue) -> Option<String> {
         crate::RelationalValue::Float(value) => Some(value.to_string()),
         crate::RelationalValue::Decimal(value)
         | crate::RelationalValue::Text(value)
-        | crate::RelationalValue::Date(value)
-        | crate::RelationalValue::TimestampUtc(value) => Some(value.clone()),
+        | crate::RelationalValue::Date(value) => Some(value.clone()),
+        crate::RelationalValue::TimestampUtc(value) => Some(pg_timestamptz_text(value)),
         crate::RelationalValue::Bytes(value) => Some(format!("\\x{}", encode_hex(value))),
         crate::RelationalValue::Uuid(value) => Some(value.to_string()),
         crate::RelationalValue::Json(value) => Some(value.to_string()),
@@ -2276,6 +2294,23 @@ fn encode_pg_date(value: &str) -> io::Result<Vec<u8>> {
     Ok(days.to_be_bytes().to_vec())
 }
 
+/// PostgreSQL's text output for `timestamptz` in a UTC session
+/// (`2016-01-01 14:02:00.5+00`). Drivers such as pgx parse only this form;
+/// the stored RFC 3339 text is kept if it cannot be parsed.
+fn pg_timestamptz_text(value: &str) -> String {
+    let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(value) else {
+        return value.to_string();
+    };
+    let timestamp = timestamp.with_timezone(&chrono::Utc);
+    let micros = timestamp.timestamp_subsec_micros();
+    let fraction = if micros == 0 {
+        String::new()
+    } else {
+        format!(".{micros:06}").trim_end_matches('0').to_string()
+    };
+    format!("{}{fraction}+00", timestamp.format("%Y-%m-%d %H:%M:%S"))
+}
+
 fn encode_pg_timestamptz(value: &str) -> io::Result<Vec<u8>> {
     let timestamp = chrono::DateTime::parse_from_rfc3339(value)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid TIMESTAMPTZ result"))?
@@ -2519,9 +2554,12 @@ fn parse_native_parse_message_admitted(
             (sqlstate, error.to_string())
         })?
     };
-    let explicit_pgvector = pgvector_parser::parse(&sql)
-        .ok()
-        .is_some_and(|statements| statements.iter().any(pgvector_statement_is_explicit));
+    // Parsed only when every cheaper term below leaves the choice open.
+    let explicit_pgvector = || {
+        pgvector_parser::parse(&sql)
+            .ok()
+            .is_some_and(|statements| statements.iter().any(pgvector_statement_is_explicit))
+    };
     let (has_table, has_index, names_known_only_to_vector) = db.sql_catalog_membership(&analysis);
     let native = catalog
         || session_compat.is_some()
@@ -2530,7 +2568,7 @@ fn parse_native_parse_message_admitted(
         || analysis.kind == crate::SqlStatementKind::AlterTable
         || (analysis.kind == crate::SqlStatementKind::DropIndex && has_index)
         || has_table
-        || (!analysis.declares_vector && !explicit_pgvector && !names_known_only_to_vector);
+        || (!analysis.declares_vector && !names_known_only_to_vector && !explicit_pgvector());
     if !native {
         return Err((
             "0A000",
@@ -3419,6 +3457,111 @@ mod tests {
         );
     }
 
+    /// Server side of an in-memory connection that counts transport writes.
+    struct CountingStream {
+        inner: tokio::io::DuplexStream,
+        writes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl AsyncRead for CountingStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        }
+    }
+    impl AsyncWrite for CountingStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            let written = std::pin::Pin::new(&mut this.inner).poll_write(cx, bytes);
+            if matches!(written, std::task::Poll::Ready(Ok(_))) {
+                this.writes.fetch_add(1, Ordering::Relaxed);
+            }
+            written
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_native_read_answer_leaves_in_one_transport_write() {
+        // RowDescription, DataRow, CommandComplete and ReadyForQuery used to
+        // be one socket write each; the response buffer sends them together.
+        let directory = tempfile::tempdir().unwrap();
+        let db = Db::open(directory.path()).unwrap();
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (server, client) = tokio::io::duplex(1 << 20);
+        let body = b"user\0reader\0database\0db\0\0";
+        let mut prefix = [0; 8];
+        prefix[..4].copy_from_slice(&((body.len() + 8) as u32).to_be_bytes());
+        prefix[4..].copy_from_slice(&PROTOCOL_V3.to_be_bytes());
+        let server = CountingStream {
+            inner: server,
+            writes: writes.clone(),
+        };
+        let handler = tokio::spawn(handle_connection(
+            db.clone(),
+            AuthConfig::disabled(),
+            server,
+            prefix,
+        ));
+        let (mut reader, mut writer) = tokio::io::split(client);
+        writer.write_all(body).await.unwrap();
+        async fn until_ready(reader: &mut tokio::io::ReadHalf<tokio::io::DuplexStream>) -> Vec<u8> {
+            let mut kinds = Vec::new();
+            loop {
+                let mut header = [0; 5];
+                reader.read_exact(&mut header).await.unwrap();
+                let length = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize - 4;
+                reader.read_exact(&mut vec![0; length]).await.unwrap();
+                kinds.push(header[0]);
+                if header[0] == b'Z' {
+                    return kinds;
+                }
+            }
+        }
+        until_ready(&mut reader).await;
+        for sql in [
+            "CREATE TABLE items (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)",
+            "INSERT INTO items VALUES (1, 10), (2, 20)",
+            "SELECT id, v FROM items WHERE id = 1",
+        ] {
+            let before = writes.load(Ordering::Relaxed);
+            let mut frame = vec![b'Q'];
+            frame.extend(((sql.len() + 5) as u32).to_be_bytes());
+            frame.extend(sql.as_bytes());
+            frame.push(0);
+            writer.write_all(&frame).await.unwrap();
+            let kinds = until_ready(&mut reader).await;
+            assert_ne!(kinds[0], b'E', "{sql}");
+            assert_eq!(
+                writes.load(Ordering::Relaxed) - before,
+                1,
+                "{sql}: {kinds:?}"
+            );
+            if sql.starts_with("SELECT") {
+                assert_eq!(kinds, [b'T', b'D', b'C', b'Z']);
+            }
+        }
+        writer.write_all(&[b'X', 0, 0, 0, 4]).await.unwrap();
+        handler.await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn write_message_framing_is_length_prefixed() {
         let mut buf = Vec::new();
@@ -3695,6 +3838,29 @@ mod tests {
             decode_pg_parameter(3802, 1, &jsonb).unwrap(),
             crate::RelationalValue::Json(serde_json::json!({"ready": true}))
         );
+    }
+
+    #[test]
+    fn text_timestamptz_results_use_postgresql_output_form() {
+        for (stored, expected) in [
+            ("2016-01-01T14:02:00Z", "2016-01-01 14:02:00+00"),
+            ("2016-01-01T14:02:00.500Z", "2016-01-01 14:02:00.5+00"),
+            (
+                "2016-01-01T14:02:00.000123Z",
+                "2016-01-01 14:02:00.000123+00",
+            ),
+        ] {
+            assert_eq!(
+                relational_text_value(&crate::RelationalValue::TimestampUtc(stored.into()))
+                    .as_deref(),
+                Some(expected)
+            );
+            // What PostgreSQL drivers send back decodes to the same instant.
+            assert_eq!(
+                decode_pg_timestamptz(expected).unwrap(),
+                decode_pg_timestamptz(stored).unwrap()
+            );
+        }
     }
 
     #[test]

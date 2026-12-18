@@ -322,6 +322,7 @@ async fn json_error_bodies(response: Response) -> Response {
 /// Baseline response hardening for every HTTP response, including errors
 /// produced by the auth and shutdown layers.
 pub(crate) async fn security_headers(mut response: Response) -> Response {
+    let overloaded = response.status() == StatusCode::TOO_MANY_REQUESTS;
     let headers = response.headers_mut();
     headers.insert(
         axum::http::header::X_CONTENT_TYPE_OPTIONS,
@@ -331,6 +332,14 @@ pub(crate) async fn security_headers(mut response: Response) -> Response {
         axum::http::HeaderName::from_static("cross-origin-resource-policy"),
         HeaderValue::from_static("same-origin"),
     );
+    // Every 429 tells clients when to retry, so they back off instead of
+    // re-sending at once and keeping the server overloaded.
+    if overloaded && !headers.contains_key(axum::http::header::RETRY_AFTER) {
+        headers.insert(
+            axum::http::header::RETRY_AFTER,
+            HeaderValue::from_static("1"),
+        );
+    }
     response
 }
 
@@ -2446,6 +2455,26 @@ mod tests {
 
     use super::{ApiError, AppState};
     use crate::{GaussError, GraphError, GraphErrorCode};
+
+    #[tokio::test]
+    async fn every_429_says_when_to_retry() {
+        use axum::http::{StatusCode, header::RETRY_AFTER};
+        let overloaded = super::security_headers(super::coded_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "server overloaded",
+            "request.overloaded",
+            true,
+        ))
+        .await;
+        assert_eq!(overloaded.headers()[RETRY_AFTER], "1");
+        let own = super::security_headers(
+            (StatusCode::TOO_MANY_REQUESTS, [(RETRY_AFTER, "7")]).into_response(),
+        )
+        .await;
+        assert_eq!(own.headers()[RETRY_AFTER], "7");
+        let ok = super::security_headers(StatusCode::OK.into_response()).await;
+        assert!(!ok.headers().contains_key(RETRY_AFTER));
+    }
 
     #[cfg(feature = "fault-injection")]
     #[test]

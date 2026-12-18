@@ -3,6 +3,8 @@ use super::*;
 use crate::relational::wal_decode::MetadataCharge;
 use std::mem::size_of;
 
+type Descriptor = crate::relational::wal_decode::Owned<Option<recovery::RecoveryDescriptor>>;
+
 struct Snapshot {
     cold: crate::relational::disk_map::Cursor,
     cold_head: Option<decisions::CommittedRef>,
@@ -63,7 +65,9 @@ impl Snapshot {
         })
     }
 
-    fn next_reference(&mut self) -> Result<Option<decisions::CommittedRef>> {
+    /// The next committed reference in sequence order, and whether it came
+    /// from the evicted (cold) index, which holds only completed decisions.
+    fn next_reference(&mut self) -> Result<Option<(decisions::CommittedRef, bool)>> {
         if self.cold_head.is_none()
             && let Some(record) = self.cold.next().transpose()?
         {
@@ -78,16 +82,16 @@ impl Snapshot {
                 std::cmp::Ordering::Equal => {
                     Err(corrupt("duplicate committed sequence in decision snapshot"))
                 }
-                std::cmp::Ordering::Less => Ok(self.cold_head.take()),
+                std::cmp::Ordering::Less => Ok(self.cold_head.take().map(|cold| (cold, true))),
                 std::cmp::Ordering::Greater => {
                     self.hot_head = self.hot.next();
-                    Ok(Some(hot))
+                    Ok(Some((hot, false)))
                 }
             },
-            (Some(_), None) => Ok(self.cold_head.take()),
+            (Some(_), None) => Ok(self.cold_head.take().map(|cold| (cold, true))),
             (None, Some(hot)) => {
                 self.hot_head = self.hot.next();
-                Ok(Some(hot))
+                Ok(Some((hot, false)))
             }
             (None, None) => Ok(None),
         }
@@ -117,14 +121,23 @@ impl Snapshot {
     }
 }
 
+/// `skip_cold_through`: evicted decisions at or below this sequence are
+/// counted and ordered but neither looked up nor visited. Eviction already
+/// required their COMMIT and both projections, so their status is known.
 fn for_each_decision(
     journal: &TransactionJournal,
-    mut visitor: impl FnMut(&mut Snapshot, decisions::CommittedRef, TransactionStatus) -> Result<()>,
+    skip_cold_through: u64,
+    mut visitor: impl FnMut(
+        &mut Snapshot,
+        decisions::CommittedRef,
+        TransactionStatus,
+        Descriptor,
+    ) -> Result<()>,
 ) -> Result<()> {
     let mut snapshot = Snapshot::capture(journal)?;
     let mut seen = 0_usize;
     let mut previous_sequence = 0;
-    while let Some(candidate) = snapshot.next_reference()? {
+    while let Some((candidate, cold)) = snapshot.next_reference()? {
         crate::relational::check_sql_cancelled()?;
         if candidate.commit_sequence <= previous_sequence
             || candidate.commit_sequence > snapshot.max_sequence
@@ -132,28 +145,43 @@ fn for_each_decision(
             return Err(corrupt("committed snapshot sequence is invalid"));
         }
         previous_sequence = candidate.commit_sequence;
-        let status = {
+        if cold && candidate.commit_sequence <= skip_cold_through {
+            seen = seen.checked_add(1).ok_or_else(exhausted)?;
+            if seen > snapshot.expected {
+                return Err(corrupt("duplicate committed PREPARE in snapshot"));
+            }
+            continue;
+        }
+        let (status, descriptor) = {
             let inner = journal.inner.lock().map_err(|_| {
                 GaussError::WalUnavailable("transaction journal lock poisoned".into())
             })?;
-            let status = inner.state.checked_status(candidate.transaction_id)?;
-            let reference = inner
+            let (status, reference) = inner
                 .state
-                .prepare(candidate.transaction_id)?
-                .ok_or_else(|| corrupt("committed transaction lost its PREPARE"))?;
+                .checked_status_and_prepare(candidate.transaction_id)?;
+            let reference =
+                reference.ok_or_else(|| corrupt("committed transaction lost its PREPARE"))?;
             if status.state != TransactionState::Committed
                 || reference.lsn != candidate.lsn
                 || reference.commit_sequence != candidate.commit_sequence
             {
                 return Err(corrupt("committed decision binding changed during scan"));
             }
-            status
+            let descriptor = match reference {
+                decisions::Reference::Hot(reference) => {
+                    crate::relational::wal_decode::copy(&reference.recovery)?
+                }
+                decisions::Reference::Disk(reference) => {
+                    reference.try_map(|reference| Ok(reference.recovery))?
+                }
+            };
+            (status, descriptor)
         };
         seen = seen.checked_add(1).ok_or_else(exhausted)?;
         if seen > snapshot.expected {
             return Err(corrupt("duplicate committed PREPARE in snapshot"));
         }
-        visitor(&mut snapshot, candidate, status)?;
+        visitor(&mut snapshot, candidate, status, descriptor)?;
     }
     if seen != snapshot.expected {
         return Err(corrupt(
@@ -167,7 +195,7 @@ pub(super) fn for_each_committed(
     journal: &TransactionJournal,
     mut visitor: impl FnMut(CommittedTransaction) -> Result<()>,
 ) -> Result<()> {
-    for_each_decision(journal, |snapshot, candidate, status| {
+    for_each_decision(journal, 0, |snapshot, candidate, status, _| {
         visitor(CommittedTransaction {
             prepare: PreparedTransaction::new(snapshot.read_prepare(candidate)?),
             storage_projected: status.storage_projected,
@@ -176,21 +204,17 @@ pub(super) fn for_each_committed(
     })
 }
 
-pub(super) fn for_each_recovery(
-    journal: &TransactionJournal,
-    select: impl FnMut(&RecoveryDecision<'_>) -> Result<bool>,
-    visitor: impl FnMut(CommittedTransaction) -> Result<()>,
-) -> Result<()> {
-    for_each_recovery_after(journal, 0, select, visitor)
-}
-
 pub(super) fn for_each_recovery_after(
     journal: &TransactionJournal,
     frontier: u64,
+    skip_completed_through: u64,
     mut select: impl FnMut(&RecoveryDecision<'_>) -> Result<bool>,
     mut visitor: impl FnMut(CommittedTransaction) -> Result<()>,
 ) -> Result<()> {
-    for_each_decision(journal, |snapshot, candidate, status| {
+    // A cold decision at or below the materialized frontier passes the
+    // check below without a lookup: eviction required both projections.
+    let skip = frontier.max(skip_completed_through);
+    for_each_decision(journal, skip, |snapshot, candidate, status, descriptor| {
         // A materialized common frontier already binds this prefix. Do not
         // decode its descriptors or historical PREPAREs again.
         if candidate.commit_sequence <= frontier {
@@ -199,23 +223,6 @@ pub(super) fn for_each_recovery_after(
             }
             return Ok(());
         }
-        let descriptor = {
-            let inner = journal.inner.lock().map_err(|_| {
-                GaussError::WalUnavailable("transaction journal lock poisoned".into())
-            })?;
-            let reference = inner
-                .state
-                .prepare(candidate.transaction_id)?
-                .ok_or_else(|| corrupt("committed recovery lost its decision"))?;
-            match reference {
-                decisions::Reference::Hot(reference) => {
-                    crate::relational::wal_decode::copy(&reference.recovery)?
-                }
-                decisions::Reference::Disk(reference) => {
-                    reference.try_map(|reference| Ok(reference.recovery))?
-                }
-            }
-        };
         let mut legacy_prepare = None;
         let legacy_descriptor;
         let descriptor = if let Some(descriptor) = descriptor.as_ref() {

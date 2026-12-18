@@ -159,6 +159,7 @@ pub(crate) fn search_point_candidates<'a>(
     recall_target: f32,
     filter: Option<&dyn crate::index::FilterPredicate>,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
+    resolve_limit: Option<usize>,
 ) -> Result<AdmittedVec<&'a Point>> {
     let _span = tracing::info_span!(
         "gaussdb.search.h2qg_candidates",
@@ -188,29 +189,49 @@ pub(crate) fn search_point_candidates<'a>(
     };
 
     // Candidate IDs and dedup/output containers retain admission while used.
-    let cand_ids = candidates::ids(if let Some(cancelled) = cancelled {
-        index.try_candidate_ids_with_recall_target_cancellable(
-            query,
-            k,
-            ef_search,
-            recall_target,
-            filter,
-            cancelled,
-        )?
-    } else {
-        index.try_candidate_ids_with_recall_target(query, k, ef_search, recall_target, filter)?
-    })?;
+    // A backend that keeps its ids resident lends them; others hand over copies.
+    let owned;
+    let cand_ids = match index.try_candidate_id_refs(query, k, ef_search, filter, cancelled) {
+        Some(ids) => candidates::id_refs(ids?)?,
+        None => {
+            owned = candidates::ids(if let Some(cancelled) = cancelled {
+                index.try_candidate_ids_with_recall_target_cancellable(
+                    query,
+                    k,
+                    ef_search,
+                    recall_target,
+                    filter,
+                    cancelled,
+                )?
+            } else {
+                index.try_candidate_ids_with_recall_target(
+                    query,
+                    k,
+                    ef_search,
+                    recall_target,
+                    filter,
+                )?
+            })?;
+            candidates::id_refs(owned.iter().map(String::as_str).collect())?
+        }
+    };
 
     {
         let mut seen = candidates::Seen::<&str>::with_capacity(cand_ids.len())?;
         let mut ordered = AdmittedVec::default();
 
-        for id in cand_ids.iter() {
+        for &id in cand_ids.iter() {
             if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
                 break;
             }
-            if seen.insert(id.as_str())?
-                && let Some(point) = points.get(id.as_str())
+            // The caller reads only the first `resolve_limit` points (an
+            // exact-order cut): resolving the rest of the beam is wasted
+            // hashing. A limit is only passed when no backfill is pending.
+            if resolve_limit.is_some_and(|limit| ordered.len() >= limit) {
+                return Ok(ordered);
+            }
+            if seen.insert(id)?
+                && let Some(point) = points.get(id)
             {
                 ordered.push(point)?;
             }
@@ -499,6 +520,16 @@ pub(crate) fn visit_fan_out_candidates<'a>(
     // Streamer leg: existing single-map candidate selection, including the
     // narrow-window backfill scan (which now only ever scans the streamer —
     // sealed segments are complete by construction).
+    let cut = leg_cut(
+        streamer
+            .hnsw
+            .as_ref()
+            .map(|h| h as &dyn crate::index::IndexBackend),
+        streamer.points.len(),
+    );
+    // The seen-set dedups later (older) legs against this one; with none,
+    // filling it only costs an owned id per candidate.
+    let later_legs = sealing.is_some() || !searchers.is_empty();
     let streamer_candidates = search_point_candidates(
         streamer
             .hnsw
@@ -513,18 +544,10 @@ pub(crate) fn visit_fan_out_candidates<'a>(
         recall_target,
         filter,
         cancelled,
+        // Later legs dedup against every streamer id, so they need them all.
+        cut.filter(|_| !later_legs),
     )?;
     let mut seen = candidates::Seen::<String>::default();
-    let cut = leg_cut(
-        streamer
-            .hnsw
-            .as_ref()
-            .map(|h| h as &dyn crate::index::IndexBackend),
-        streamer.points.len(),
-    );
-    // The seen-set dedups later (older) legs against this one; with none,
-    // filling it only costs an owned id per candidate.
-    let later_legs = sealing.is_some() || !searchers.is_empty();
     for (rank, point) in streamer_candidates.into_iter().enumerate() {
         if later_legs {
             seen.insert(&point.id)?;
@@ -561,6 +584,7 @@ pub(crate) fn visit_fan_out_candidates<'a>(
             recall_target,
             filter,
             cancelled,
+            None,
         )? {
             if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
                 break;
@@ -1354,6 +1378,7 @@ mod tests {
                 0.95,
                 None,
                 None,
+                None,
             );
             assert!(matches!(result, Err(GaussError::ResourceExhausted(_))));
             assert_eq!(used(), 0);
@@ -1368,6 +1393,7 @@ mod tests {
                 None,
                 None,
                 0.95,
+                None,
                 None,
                 None,
             )
@@ -1402,6 +1428,7 @@ mod tests {
                 0.95,
                 None,
                 flag,
+                None,
             );
             assert!(
                 matches!(result,Err(crate::GaussError::ResourceExhausted(message)) if message=="candidate refusal")
@@ -1474,6 +1501,70 @@ mod tests {
         }
     }
 
+    /// Returns a fixed nearest-first id list, which may name unknown ids.
+    #[derive(Debug)]
+    struct ListBackend(Vec<&'static str>);
+
+    impl IndexBackend for ListBackend {
+        fn candidate_ids_with_ef(&self, _: &[f32], _: usize, _: Option<usize>) -> Vec<String> {
+            self.0.iter().map(|id| id.to_string()).collect()
+        }
+        fn insert_point(&mut self, _point: &Point, _vector_dim: usize) -> crate::Result<()> {
+            Ok(())
+        }
+        fn kind(&self) -> IndexKind {
+            IndexKind::Flat
+        }
+        fn indexed_points(&self) -> usize {
+            self.0.len()
+        }
+        fn vector_dim(&self) -> usize {
+            1
+        }
+        fn contains(&self, id: &str) -> bool {
+            self.0.contains(&id)
+        }
+        fn cells(&self) -> usize {
+            1
+        }
+        fn is_paged(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn resolve_limit_counts_only_resolved_points_in_index_order() {
+        let backend = ListBackend(vec!["a", "ghost", "b", "a", "c", "d"]);
+        let points: HashMap<String, Point> = ["d", "c", "b", "a"]
+            .into_iter()
+            .map(|id| (id.to_string(), make_point(id, sv(&[], &[]))))
+            .collect();
+        let ids = |limit| {
+            search_point_candidates(
+                Some(&backend),
+                &HashMap::new(),
+                &points,
+                &[1.0],
+                1,
+                None,
+                None,
+                0.95,
+                None,
+                None,
+                limit,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|point| point.id.as_str())
+            .collect::<Vec<_>>()
+        };
+        // An unknown id and a duplicate never use up the limit.
+        assert_eq!(ids(Some(2)), ["a", "b"]);
+        assert_eq!(ids(Some(3)), ["a", "b", "c"]);
+        assert_eq!(ids(Some(9)), ["a", "b", "c", "d"]);
+        assert_eq!(ids(None), ["a", "b", "c", "d"]);
+    }
+
     fn make_point(id: &str, sparse: SparseVector) -> Point {
         Point {
             id: id.to_string(),
@@ -1537,6 +1628,7 @@ mod tests {
             None,
             Some(32),
             0.99,
+            None,
             None,
             None,
         )

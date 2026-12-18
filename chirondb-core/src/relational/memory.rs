@@ -351,6 +351,18 @@ impl Charge {
         self.lease.as_ref().map_or(0, |lease| lease.bytes)
     }
 
+    /// Optionally enlarge this lease to `bytes`, but only while its pool stays
+    /// at most a quarter full afterwards, so an enlargement that merely speeds
+    /// work up never takes memory a concurrent reader or writer needs.
+    pub(super) fn grow_while_idle(&mut self, bytes: u64) -> bool {
+        let pool = self.pool.clone().unwrap_or_else(current_pool);
+        let extra = bytes.saturating_sub(self.bytes());
+        if pool.used.load(Ordering::Acquire).saturating_add(extra) > pool.capacity / 4 {
+            return false;
+        }
+        self.prepare(bytes).is_ok()
+    }
+
     /// Admit payload and the shared controller before allocating it. A clone
     /// shares both; same-size forks require a new independently admitted lease.
     pub(super) fn prepare(&mut self, bytes: u64) -> Result<()> {

@@ -391,6 +391,7 @@ pub(super) fn scalar_type(
                     Some(RelationalType::BigInt)
                 }
                 "abs" => common_type(arguments.iter().copied().take(1), row, parameters)?,
+                "time_bucket" => Some(RelationalType::TimestampUtc),
                 "coalesce" | "nullif" | "greatest" | "least" => {
                     common_type(arguments.iter().copied(), row, parameters)?
                 }
@@ -969,6 +970,23 @@ fn function_value(
                 _ => Err(invalid("abs requires a number")),
             }
         }
+        "time_bucket" => {
+            require_arity(&name, &arguments, 2, 2)?;
+            let width = text_argument(0)?;
+            let timestamp = value(
+                arguments[1],
+                Some(&RelationalType::TimestampUtc),
+                row,
+                parameters,
+            )?;
+            match (width, timestamp) {
+                (None, _) | (_, RelationalValue::Null) => Ok(RelationalValue::Null),
+                (Some(width), RelationalValue::TimestampUtc(timestamp)) => {
+                    time_bucket(&width, &timestamp).map(RelationalValue::TimestampUtc)
+                }
+                _ => Err(invalid("time_bucket requires a timestamp")),
+            }
+        }
         "coalesce" | "greatest" | "least" | "nullif" => {
             if name == "nullif" {
                 require_arity(&name, &arguments, 2, 2)?;
@@ -1045,6 +1063,50 @@ fn function_value(
             "function {name} is outside relational v1"
         ))),
     }
+}
+
+/// TimescaleDB's `time_bucket(width, ts)`: the start of the `width`-wide
+/// bucket containing `ts`, with buckets aligned to TimescaleDB's default
+/// origin, Monday 2000-01-03 00:00 UTC.
+// ponytail: fixed-width units only; month/year widths need calendar math.
+pub(super) fn time_bucket(width: &str, timestamp: &str) -> Result<String> {
+    const ORIGIN_NANOS: i128 = 946_857_600 * 1_000_000_000;
+    let mut tokens = width.split_whitespace();
+    let mut width_nanos = 0_i128;
+    while let Some(amount) = tokens.next() {
+        let amount = amount
+            .parse::<i64>()
+            .map_err(|_| invalid(format!("time_bucket width {width:?} is invalid")))?;
+        let unit = match tokens.next().map(str::to_ascii_lowercase).as_deref() {
+            Some("microsecond" | "microseconds" | "us") => 1_000,
+            Some("millisecond" | "milliseconds" | "ms") => 1_000_000,
+            Some("second" | "seconds" | "sec" | "secs" | "s") => 1_000_000_000,
+            Some("minute" | "minutes" | "min" | "mins") => 60_000_000_000,
+            Some("hour" | "hours" | "h") => 3_600_000_000_000,
+            Some("day" | "days" | "d") => 86_400_000_000_000,
+            Some("week" | "weeks" | "w") => 604_800_000_000_000,
+            _ => {
+                return Err(unsupported(format!(
+                    "time_bucket width {width:?} must use fixed units (microseconds through weeks)"
+                )));
+            }
+        };
+        width_nanos += i128::from(amount) * unit;
+    }
+    if width_nanos <= 0 {
+        return Err(invalid("time_bucket width must be positive"));
+    }
+    let parsed = chrono::DateTime::parse_from_rfc3339(timestamp)
+        .map_err(|_| invalid("timestamp must be valid RFC 3339"))?;
+    let nanos = i128::from(parsed.timestamp()) * 1_000_000_000
+        + i128::from(parsed.timestamp_subsec_nanos());
+    let bucket = ORIGIN_NANOS + (nanos - ORIGIN_NANOS).div_euclid(width_nanos) * width_nanos;
+    let seconds = i64::try_from(bucket.div_euclid(1_000_000_000))
+        .map_err(|_| invalid("time_bucket result is out of range"))?;
+    let subsecond = bucket.rem_euclid(1_000_000_000) as u32;
+    chrono::DateTime::from_timestamp(seconds, subsecond)
+        .map(|bucket| bucket.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+        .ok_or_else(|| invalid("time_bucket result is out of range"))
 }
 
 /// The direct operands of an expression the scalar evaluator understands.

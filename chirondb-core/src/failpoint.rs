@@ -14,6 +14,20 @@ const TEST_ENV_NAMES: [&str; 3] = [
 #[cfg(all(test, feature = "fault-injection"))]
 pub(crate) static TEST_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Serialize a test whose storage writes would otherwise hit another
+/// in-process test's process-wide failpoint (and pause or fail with it).
+#[cfg(test)]
+pub(crate) fn isolate_from_env_failpoints() -> Option<std::sync::MutexGuard<'static, ()>> {
+    #[cfg(feature = "fault-injection")]
+    return Some(
+        TEST_ENV
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    #[cfg(not(feature = "fault-injection"))]
+    None
+}
+
 #[cfg(all(test, feature = "fault-injection"))]
 pub(crate) struct TestEnvGuard {
     previous: [Option<std::ffi::OsString>; 3],

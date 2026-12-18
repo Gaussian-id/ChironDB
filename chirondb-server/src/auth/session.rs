@@ -192,6 +192,9 @@ impl<'a, W> SessionWriter<'a, W> {
     pub(crate) fn lease(&self) -> io::Result<CredentialLease<'_>> {
         self.session.authorize()
     }
+    pub(crate) fn get_ref(&self) -> &W {
+        &self.inner
+    }
 }
 impl<W: AsyncWrite + Unpin> AsyncWrite for SessionWriter<'_, W> {
     fn poll_write(

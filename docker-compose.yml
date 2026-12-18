@@ -2,8 +2,10 @@ name: chirondb
 
 services:
   chirondb:
-    image: ghcr.io/gaussian-id/chirondb:0.7.5
-    pull_policy: always
+    image: ghcr.io/gaussian-id/chirondb:0.7.16
+    # Builds this checkout when the image is not available locally, so
+    # `docker compose up` works before an image is published.
+    build: .
     restart: unless-stopped
     stop_grace_period: 15s
     ports:

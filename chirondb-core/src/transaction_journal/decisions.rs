@@ -130,6 +130,35 @@ impl JournalState {
         Ok(Some(record.transaction_id))
     }
 
+    /// [`Self::checked_status`] and [`Self::prepare`] with one index lookup.
+    pub(super) fn checked_status_and_prepare(
+        &self,
+        id: TransactionId,
+    ) -> Result<(TransactionStatus, Option<Reference<'_>>)> {
+        if self.prepares.contains_key(&id) || self.unknown.contains(&id) {
+            return Ok((hot_status(self, id), self.prepare(id)?));
+        }
+        let Some(decision) = self.disk_decision(id)? else {
+            return Ok((hot_status(self, id), None));
+        };
+        let committed = decision.committed;
+        let reference = decision.try_map(|decision| Ok(decision.prepare))?;
+        Ok((
+            TransactionStatus {
+                transaction_id: id,
+                state: if committed {
+                    TransactionState::Committed
+                } else {
+                    TransactionState::Rejected
+                },
+                commit_sequence: Some(reference.commit_sequence),
+                storage_projected: committed,
+                audit_projected: committed,
+            },
+            Some(Reference::Disk(reference)),
+        ))
+    }
+
     pub(super) fn checked_status(&self, id: TransactionId) -> Result<TransactionStatus> {
         if self.prepares.contains_key(&id) || self.unknown.contains(&id) {
             return Ok(hot_status(self, id));

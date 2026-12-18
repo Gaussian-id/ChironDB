@@ -307,9 +307,11 @@ fn sql_cell<'a>(value: &'a V, pg_type: PgType, format: i16) -> io::Result<Cell<'
     }
     match format {
         0 => match value {
-            V::Decimal(s) | V::Text(s) | V::Date(s) | V::TimestampUtc(s) => {
-                Ok(Cell::Borrowed(s.as_bytes()))
-            }
+            V::Decimal(s) | V::Text(s) | V::Date(s) => Ok(Cell::Borrowed(s.as_bytes())),
+            // PostgreSQL's text form, not the stored RFC 3339 text.
+            V::TimestampUtc(s) => legacy_cell(s.len().saturating_add(8), || {
+                Ok(super::pg_timestamptz_text(s).into_bytes())
+            }),
             V::Json(value) => json_cell(value, false),
             V::Vector(value) => json_cell(value, false),
             V::RecordRef(value) => json_cell(value, false),

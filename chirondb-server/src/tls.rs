@@ -82,8 +82,8 @@ impl ReloadingTlsConfig {
     }
 
     pub async fn reload_if_changed(&self) -> std::io::Result<bool> {
-        let cert = tokio::fs::read(&self.cert_path).await?;
-        let key = tokio::fs::read(&self.key_path).await?;
+        let cert = read_tls_file(&self.cert_path, "certificate").await?;
+        let key = read_tls_file(&self.key_path, "private key").await?;
         let digest = certificate_digest(&cert, &key);
         if digest == *self.observed_digest.read() {
             return Ok(false);
@@ -186,8 +186,8 @@ async fn load_certified_key(
     cert_path: &Path,
     key_path: &Path,
 ) -> std::io::Result<(CertifiedKey, [u8; 32])> {
-    let cert = tokio::fs::read(cert_path).await?;
-    let key = tokio::fs::read(key_path).await?;
+    let cert = read_tls_file(cert_path, "certificate").await?;
+    let key = read_tls_file(key_path, "private key").await?;
     let digest = certificate_digest(&cert, &key);
     Ok((certified_key_from_pem(&cert, &key)?, digest))
 }
@@ -241,13 +241,37 @@ pub async fn client_root_store(ca_cert: PathBuf) -> std::io::Result<RootCertStor
 }
 
 pub async fn load_certs(path: impl AsRef<Path>) -> std::io::Result<Vec<CertificateDer<'static>>> {
-    let bytes = tokio::fs::read(path).await?;
+    let bytes = read_tls_file(path.as_ref(), "certificate").await?;
     CertificateDer::pem_slice_iter(bytes.as_slice())
         .collect::<Result<Vec<_>, _>>()
         .map_err(std::io::Error::other)
 }
 
 pub async fn load_private_key(path: impl AsRef<Path>) -> std::io::Result<PrivateKeyDer<'static>> {
-    let bytes = tokio::fs::read(path).await?;
+    let bytes = read_tls_file(path.as_ref(), "private key").await?;
     PrivateKeyDer::from_pem_slice(bytes.as_slice()).map_err(std::io::Error::other)
+}
+
+/// Reads a TLS file and names it in the error, so a wrong path is obvious.
+async fn read_tls_file(path: &Path, what: &str) -> std::io::Result<Vec<u8>> {
+    tokio::fs::read(path).await.map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("cannot read TLS {what} {}: {error}", path.display()),
+        )
+    })
+}
+
+#[cfg(test)]
+mod read_tls_file_tests {
+    #[tokio::test]
+    async fn a_missing_certificate_names_its_path() {
+        let missing = std::env::temp_dir().join("chirondb-no-such-cert.pem");
+        let error = super::load_certs(&missing).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            error.to_string().contains(&missing.display().to_string()),
+            "{error}"
+        );
+    }
 }

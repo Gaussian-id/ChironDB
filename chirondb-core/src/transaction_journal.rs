@@ -23,6 +23,7 @@ mod admission;
 mod audit;
 mod authority;
 mod checkpoint;
+pub(crate) use checkpoint::CatalogIncarnations;
 mod decisions;
 mod deferred;
 pub(crate) use deferred::MarkerTarget;
@@ -342,6 +343,14 @@ struct JournalState {
     active_publications: usize,
     visibility_revision: u64,
     checkpointed_sequence: u64,
+    /// Highest commit sequence a published or loaded legacy checkpoint
+    /// proved complete: every decision through it was evicted with both
+    /// projections done. 0 when unknown.
+    completed_checkpoint_frontier: u64,
+    /// Catalog incarnations through a prefix, carried by legacy checkpoints.
+    catalog_incarnations: Option<checkpoint::CatalogIncarnations>,
+    /// The incarnations changed since the last published checkpoint.
+    incarnations_unpublished: bool,
     #[cfg(test)]
     recovery_decoded_records: u64,
     // Last: maps and copied metadata drop before their unique reservation.
@@ -909,12 +918,13 @@ impl TransactionJournal {
     /// Inspect compact committed decisions, reading original bodies only for
     /// selected repairs. Legacy decisions without a descriptor retain their
     /// original PREPARE validation. Callbacks run outside the journal lock.
+    #[cfg(test)]
     pub(crate) fn for_each_recovery(
         &self,
         select: impl FnMut(&RecoveryDecision<'_>) -> Result<bool>,
         visitor: impl FnMut(CommittedTransaction) -> Result<()>,
     ) -> Result<()> {
-        scan::for_each_recovery(self, select, visitor)
+        self.for_each_recovery_after(0, select, visitor)
     }
 
     pub(crate) fn for_each_recovery_after(
@@ -923,8 +933,22 @@ impl TransactionJournal {
         select: impl FnMut(&RecoveryDecision<'_>) -> Result<bool>,
         visitor: impl FnMut(CommittedTransaction) -> Result<()>,
     ) -> Result<()> {
+        self.for_each_recovery_skipping(frontier, 0, select, visitor)
+    }
+
+    /// As [`Self::for_each_recovery_after`], and also passes over evicted
+    /// (completed) decisions through `skip_completed_through` without
+    /// reading them. Unlike `frontier`, it asserts nothing about live
+    /// decisions at or below it: those are still offered to `select`.
+    pub(crate) fn for_each_recovery_skipping(
+        &self,
+        frontier: u64,
+        skip_completed_through: u64,
+        select: impl FnMut(&RecoveryDecision<'_>) -> Result<bool>,
+        visitor: impl FnMut(CommittedTransaction) -> Result<()>,
+    ) -> Result<()> {
         if frontier == 0 {
-            return self.for_each_recovery(select, visitor);
+            return scan::for_each_recovery_after(self, 0, skip_completed_through, select, visitor);
         }
         let inner = self
             .inner
@@ -936,7 +960,82 @@ impl TransactionJournal {
             ));
         }
         drop(inner);
-        scan::for_each_recovery_after(self, frontier, select, visitor)
+        scan::for_each_recovery_after(self, frontier, skip_completed_through, select, visitor)
+    }
+
+    /// The committed decision with this commit sequence, if retained.
+    pub(crate) fn committed_decision_at(&self, sequence: u64) -> Result<Option<TransactionId>> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| GaussError::WalUnavailable("transaction journal lock poisoned".into()))?;
+        let state = &inner.state;
+        if let Some(id) = state.commits.iter().find(|id| {
+            state
+                .prepares
+                .get(id)
+                .is_some_and(|prepare| prepare.commit_sequence == sequence)
+        }) {
+            return Ok(Some(*id));
+        }
+        let Some(disk) = &state.decisions else {
+            return Ok(None);
+        };
+        Ok(disk
+            .get_owned::<decisions::CommittedRef>(&decisions::ordered_key(sequence))?
+            .filter(|reference| reference.commit_sequence == sequence)
+            .map(|reference| reference.transaction_id))
+    }
+
+    pub(crate) fn max_committed_sequence(&self) -> Result<u64> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| GaussError::WalUnavailable("transaction journal lock poisoned".into()))?
+            .state
+            .max_committed_sequence)
+    }
+
+    /// See [`JournalState::catalog_incarnations`].
+    pub(crate) fn catalog_incarnations(&self) -> Result<Option<checkpoint::CatalogIncarnations>> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| GaussError::WalUnavailable("transaction journal lock poisoned".into()))?
+            .state
+            .catalog_incarnations
+            .clone())
+    }
+
+    /// Record the incarnations startup recovery computed, for the next
+    /// checkpoint. Too large a set is not cached.
+    pub(crate) fn set_catalog_incarnations(
+        &self,
+        incarnations: checkpoint::CatalogIncarnations,
+    ) -> Result<()> {
+        let bytes: usize = incarnations
+            .newest
+            .iter()
+            .map(|(name, ..)| name.len() + 16)
+            .sum();
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| GaussError::WalUnavailable("transaction journal lock poisoned".into()))?;
+        inner.state.catalog_incarnations =
+            (bytes <= checkpoint::INCARNATION_CACHE_BYTES).then_some(incarnations);
+        inner.state.incarnations_unpublished = true;
+        Ok(())
+    }
+
+    /// See [`JournalState::completed_checkpoint_frontier`].
+    pub(crate) fn completed_checkpoint_frontier(&self) -> Result<u64> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| GaussError::WalUnavailable("transaction journal lock poisoned".into()))?
+            .state
+            .completed_checkpoint_frontier)
     }
 
     /// Returns a visibility frontier only when every durable commit has
@@ -1098,14 +1197,24 @@ impl TransactionJournal {
         &self.dir
     }
 
-    pub(crate) fn audit_checkpoint_binding(&self) -> Result<Option<(uuid::Uuid, bool)>> {
+    /// Identity an audit recovery checkpoint is bound to. A legacy journal
+    /// without an installation identity claims a fresh random ID on every
+    /// open, so it binds to the nil ID instead: such a journal has no
+    /// projection authority, and full audit recovery performs no
+    /// installation-bound check that the checkpoint could skip. Gaining an
+    /// identity later changes the binding and forces one full verification.
+    pub(crate) fn audit_checkpoint_binding(&self) -> Result<(uuid::Uuid, bool)> {
         let inner = self
             .inner
             .lock()
             .map_err(|_| GaussError::WalUnavailable("transaction journal lock poisoned".into()))?;
         let stable = inner.state.installation_id.is_some()
             || crate::security::onboarding::installation_id_for_journal(&self.data_dir)?.is_some();
-        Ok(stable.then_some((inner.claim_installation_id, inner.state.authoritative)))
+        Ok(if stable {
+            (inner.claim_installation_id, inner.state.authoritative)
+        } else {
+            (uuid::Uuid::nil(), false)
+        })
     }
 
     pub(crate) fn migrate_authority_offline(&self) -> Result<bool> {

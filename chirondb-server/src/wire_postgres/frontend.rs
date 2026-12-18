@@ -28,10 +28,11 @@ pub(super) fn session(
     memory: &memory::SessionMemory,
 ) -> Result<memory::Charge, (&'static str, String)> {
     // Bucket capacity stays allocated after clear; reserve the two maximum maps
-    // up front. Per-entry strings and decoded parameters have their own charges.
+    // and the response buffer up front. Per-entry strings and decoded
+    // parameters have their own charges.
     memory.reserve(
-        8192 + 64
-            * (size_of::<(String, NativePortal)>()
+        8192 + super::RESPONSE_BUFFER_BYTES
+            + 64 * (size_of::<(String, NativePortal)>()
                 + size_of::<(String, Arc<NativePreparedStatement>)>()
                 + 16),
     )

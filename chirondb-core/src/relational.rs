@@ -105,9 +105,9 @@ use checkpoint::materialize as materialize_checkpoint_segments;
 use indexes::Catalog as IndexCatalog;
 use intents::{IntentKey, IntentManager, IntentMode, IntentRequest};
 use key_encoding::encode_equality_value;
-use key_encoding::{
-    RowIdentityKey, encode_index_key_v1, encode_index_prefix_v1, encode_row_key_v1,
-};
+#[cfg(test)]
+use key_encoding::encode_index_key_v1;
+use key_encoding::{RowIdentityKey, encode_index_prefix_v1, encode_row_key_v1};
 pub use output::SqlResponse;
 use parsing::{parse_interactive_control, parse_relational_statement};
 use row_chain::{ChainRead, VersionChain};
@@ -7021,9 +7021,11 @@ fn execute_query(
     let distinct = match select.distinct.as_ref() {
         None | Some(Distinct::All) => false,
         Some(Distinct::Distinct) => true,
-        Some(Distinct::On(_)) => {
-            return Err(unsupported("DISTINCT ON is outside relational v1"));
-        }
+        Some(Distinct::On(_)) => false,
+    };
+    let distinct_on = match select.distinct.as_ref() {
+        Some(Distinct::On(expressions)) => Some(expressions),
+        _ => None,
     };
     let indexed_probe = if select.from[0].joins.is_empty() {
         indexed_selection_probe(
@@ -7039,6 +7041,7 @@ fn execute_query(
     if query.with.is_none()
         && select.from[0].joins.is_empty()
         && !distinct
+        && distinct_on.is_none()
         && !aggregate
         && let Some(result) =
             execute_ordered_primary_range(state, snapshot, query, select, parameters)?
@@ -7048,6 +7051,7 @@ fn execute_query(
     if query.with.is_none()
         && select.from[0].joins.is_empty()
         && !distinct
+        && distinct_on.is_none()
         && !aggregate
         && let Some(result) = execute_topk_query(
             state,
@@ -7064,6 +7068,7 @@ fn execute_query(
         && select.from[0].joins.is_empty()
         && query.order_by.is_none()
         && !distinct
+        && distinct_on.is_none()
     {
         if aggregate
             && let Some(result) = execute_streaming_count(
@@ -7100,12 +7105,27 @@ fn execute_query(
     {
         return Ok(result);
     }
-    let mut relation = query_relation_with_row_ids(
-        state,
-        snapshot,
-        &select.from[0].relation,
-        indexed_probe.as_ref(),
-    )?;
+    let streamed_distinct_on = match distinct_on {
+        Some(expressions) if select.from[0].joins.is_empty() => distinct_on_source_rows(
+            state,
+            snapshot,
+            select,
+            query,
+            expressions,
+            indexed_probe.as_ref(),
+            parameters,
+        )?,
+        _ => None,
+    };
+    let mut relation = match streamed_distinct_on {
+        Some(relation) => relation,
+        None => query_relation_with_row_ids(
+            state,
+            snapshot,
+            &select.from[0].relation,
+            indexed_probe.as_ref(),
+        )?,
+    };
     for join in &select.from[0].joins {
         relation = apply_join(state, snapshot, relation, join)?;
     }
@@ -7161,6 +7181,9 @@ fn execute_query(
         selected.sort_by(|left, right| {
             compare_query_order(&left.1, left.0, &right.1, right.0, &ordering)
         });
+    }
+    if let Some(expressions) = distinct_on {
+        keep_first_distinct_on(&mut selected, expressions, query, &relation.columns)?;
     }
     let (limit, offset) = match &query.limit_clause {
         None => (None, 0),
@@ -7241,6 +7264,129 @@ fn execute_query(
         column_types,
         rows,
     })
+}
+
+/// Single-table `DISTINCT ON` without holding the table: while scanning,
+/// keep only the first row of each key in ORDER BY order, so memory follows
+/// the number of keys rather than rows (TSBS `lastpoint`). The caller still
+/// filters, sorts and applies [`keep_first_distinct_on`] to the survivors.
+/// `None` when an ORDER BY item is not a plain column.
+// ponytail: a replaced row is not re-charged; charge by key count suffices
+// while rows of one table have similar widths.
+fn distinct_on_source_rows(
+    state: &RelationalState,
+    snapshot: u64,
+    select: &sqlparser::ast::Select,
+    query: &Query,
+    expressions: &[Expr],
+    probe: Option<&IndexedSelectionProbe>,
+    parameters: &[RelationalValue],
+) -> Result<Option<QueryRelation>> {
+    let (table, columns) = query_source(state, &select.from[0].relation)?;
+    let keys = expressions
+        .iter()
+        .map(|expression| query_column_index(&columns, expression))
+        .collect::<Result<Vec<_>>>()?;
+    let mut ordering = Vec::new();
+    match query.order_by.as_ref().map(|order| &order.kind) {
+        None => {}
+        Some(OrderByKind::Expressions(items)) => {
+            for item in items {
+                let Ok(index) = query_column_index(&columns, &item.expr) else {
+                    return Ok(None);
+                };
+                ordering.push(QueryOrderSpec {
+                    index: Some(index),
+                    ascending: order_ascending(&item.options)?,
+                    nulls_first: item.options.nulls_first,
+                });
+            }
+        }
+        Some(_) => return Ok(None),
+    }
+    let mut best = HashMap::<Vec<String>, (usize, RowValues)>::new();
+    let mut charged = 0;
+    let rows = query_source_rows(table, snapshot, probe, state.request_identity.as_deref())?;
+    for (position, row) in rows.enumerate() {
+        check_sql_cancelled()?;
+        let row = row?;
+        if !query_selection_matches(
+            state,
+            snapshot,
+            select.selection.as_ref(),
+            probe,
+            &columns,
+            &row,
+            parameters,
+        )? {
+            continue;
+        }
+        let key = keys
+            .iter()
+            .map(|&index| value_key(&row[index]))
+            .collect::<Vec<_>>();
+        match best.entry(key) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                charge_query_operator_row(&mut charged, &row)?;
+                entry.insert((position, row));
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let (kept_position, kept) = entry.get();
+                if compare_query_order(&row, position, kept, *kept_position, &ordering)
+                    == Ordering::Less
+                {
+                    entry.insert((position, row));
+                }
+            }
+        }
+    }
+    let mut rows = best.into_values().collect::<Vec<_>>();
+    rows.sort_unstable_by_key(|(position, _)| *position);
+    Ok(Some(QueryRelation {
+        columns,
+        rows: rows.into_iter().map(|(_, row)| row).collect(),
+    }))
+}
+
+/// `DISTINCT ON (a, b)`: the first row of each `(a, b)` in ORDER BY order.
+/// As in PostgreSQL, the ON expressions must lead the ORDER BY.
+fn keep_first_distinct_on(
+    selected: &mut Vec<(usize, RowValues)>,
+    expressions: &[Expr],
+    query: &Query,
+    columns: &[QueryColumn],
+) -> Result<()> {
+    let keys = expressions
+        .iter()
+        .map(|expression| query_column_index(columns, expression))
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(OrderByKind::Expressions(order)) = query.order_by.as_ref().map(|order| &order.kind)
+    {
+        let mut leading = order
+            .iter()
+            .take(keys.len())
+            .map(|item| query_column_index(columns, &item.expr))
+            .collect::<Result<Vec<_>>>()?;
+        let mut expected = keys.clone();
+        leading.sort_unstable();
+        expected.sort_unstable();
+        expected.dedup();
+        leading.dedup();
+        if leading != expected {
+            return Err(invalid(
+                "SELECT DISTINCT ON expressions must match initial ORDER BY expressions",
+            ));
+        }
+    }
+    let mut seen = HashSet::new();
+    selected.retain(|(_, row)| {
+        seen.insert(
+            keys.iter()
+                .map(|&index| value_key(&row[index]))
+                .collect::<Vec<_>>(),
+        )
+    });
+    Ok(())
 }
 
 /// Rows of `table` at `snapshot`. With a probe, only the rows of its keys
@@ -7720,6 +7866,12 @@ impl PrimaryKeyRange {
                     }
                     BinaryOperator::Lt => tighten(&mut self.upper, bound, true, Ordering::Less),
                     BinaryOperator::LtEq => tighten(&mut self.upper, bound, false, Ordering::Less),
+                    // A point lookup is the closed range [k, k]: one ordered
+                    // key seek instead of the general plan's probe.
+                    BinaryOperator::Eq => {
+                        tighten(&mut self.lower, bound.clone(), false, Ordering::Greater);
+                        tighten(&mut self.upper, bound, false, Ordering::Less);
+                    }
                     _ => return Ok(false),
                 }
                 Ok(true)
@@ -8357,6 +8509,57 @@ fn query_uses_aggregation(select: &sqlparser::ast::Select) -> Result<bool> {
         }))
 }
 
+/// GROUP BY items as the expressions they group by. As in PostgreSQL, an
+/// output ordinal (`GROUP BY 1`) and an output alias that names no input
+/// column (`GROUP BY minute`) stand for their select-list expression.
+fn group_by_expressions<'a>(
+    groups: &'a [Expr],
+    select: &'a sqlparser::ast::Select,
+    columns: &[QueryColumn],
+) -> Result<Vec<&'a Expr>> {
+    let output = |index: usize| match select.projection.get(index) {
+        Some(SelectItem::UnnamedExpr(expression))
+        | Some(SelectItem::ExprWithAlias {
+            expr: expression, ..
+        }) => Ok(expression),
+        _ => Err(invalid(format!(
+            "GROUP BY position {} is not in the select list",
+            index + 1
+        ))),
+    };
+    groups
+        .iter()
+        .map(|group| match group {
+            Expr::Value(value) if matches!(value.value, Value::Number(..)) => {
+                let index = integer_literal(group)
+                    .ok()
+                    .and_then(|position| usize::try_from(position).ok()?.checked_sub(1))
+                    .ok_or_else(|| invalid("GROUP BY position must be a positive integer"))?;
+                output(index)
+            }
+            Expr::Identifier(name) => match query_column_index(columns, group) {
+                Ok(_) => Ok(group),
+                Err(unknown) => {
+                    let name = normalize_ident(&name.value);
+                    select
+                        .projection
+                        .iter()
+                        .find_map(|item| match item {
+                            SelectItem::ExprWithAlias { expr, alias }
+                                if normalize_ident(&alias.value) == name =>
+                            {
+                                Some(expr)
+                            }
+                            _ => None,
+                        })
+                        .ok_or(unknown)
+                }
+            },
+            _ => Ok(group),
+        })
+        .collect()
+}
+
 /// True when an aggregate call appears anywhere in `expression`
 /// (`COALESCE(SUM(n), 0)` aggregates as much as `SUM(n)` does).
 fn contains_aggregate(expression: &Expr) -> bool {
@@ -8515,11 +8718,9 @@ fn execute_aggregate_query(
             return Err(unsupported("GROUP BY ALL is outside the current profile"));
         }
     };
-    let group_columns = group_expressions
-        .iter()
-        .map(|expression| query_column_index(columns, expression))
-        .collect::<Result<Vec<_>>>()?;
-    let (computed, virtual_columns) = aggregate_virtual_columns(columns, select, parameters)?;
+    let groups = group_by_expressions(group_expressions, select, columns)?;
+    let (computed, virtual_columns) =
+        aggregate_virtual_columns(columns, select, &groups, parameters)?;
     let extended_rows;
     let (columns, source_rows): (&[QueryColumn], Vec<&Vec<RelationalValue>>) =
         if computed.is_empty() {
@@ -8539,6 +8740,10 @@ fn execute_aggregate_query(
             extended_rows = rows;
             (&virtual_columns, extended_rows.iter().collect())
         };
+    let group_columns = groups
+        .iter()
+        .map(|expression| aggregate_argument_index(columns, expression))
+        .collect::<Result<Vec<_>>>()?;
     let projection = aggregate_projection(columns, &select.projection, &group_columns, parameters)?;
 
     let mut groups = BTreeMap::<String, Vec<&Vec<RelationalValue>>>::new();
@@ -8577,9 +8782,15 @@ fn execute_aggregate_query(
 fn aggregate_virtual_columns<'a>(
     columns: &[QueryColumn],
     select: &'a sqlparser::ast::Select,
+    groups: &[&'a Expr],
     parameters: &[RelationalValue],
 ) -> Result<(Vec<&'a Expr>, Vec<QueryColumn>)> {
-    let mut computed = Vec::<&Expr>::new();
+    let mut computed = groups
+        .iter()
+        .copied()
+        .filter(|group| !matches!(group, Expr::Identifier(_) | Expr::CompoundIdentifier(_)))
+        .collect::<Vec<&Expr>>();
+    computed.dedup_by(|left, right| canonical_expression(left) == canonical_expression(right));
     for item in &select.projection {
         if let SelectItem::UnnamedExpr(expression)
         | SelectItem::ExprWithAlias {
@@ -8760,6 +8971,19 @@ fn aggregate_projection(
         };
         if is_aggregate_expression(expression) {
             projection.push(parse_aggregate_projection(columns, expression, alias)?);
+            continue;
+        }
+        let key = canonical_expression(expression);
+        if let Some(&index) = group_columns.iter().find(|&&index| {
+            columns[index].qualifier == AGGREGATE_ARGUMENT_QUALIFIER && columns[index].name == key
+        }) {
+            projection.push(AggregateProjection {
+                source: AggregateSource::GroupColumn(index),
+                distinct: false,
+                name: alias.unwrap_or_else(|| projection_default_name(expression)),
+                expression_key: key,
+                data_type: columns[index].data_type.clone(),
+            });
             continue;
         }
         if !matches!(
@@ -10869,7 +11093,7 @@ fn coerce_parameter(value: RelationalValue, expected: &RelationalType) -> Result
         RelationalType::Text | RelationalType::Varchar { .. } => RelationalValue::Text(text),
         RelationalType::Bytea => RelationalValue::Bytes(parse_bytea(&text)?),
         RelationalType::Date => RelationalValue::Date(text),
-        RelationalType::TimestampUtc => RelationalValue::TimestampUtc(text),
+        RelationalType::TimestampUtc => RelationalValue::TimestampUtc(timestamp_text(&text)),
         RelationalType::Uuid => uuid::Uuid::parse_str(&text)
             .map(RelationalValue::Uuid)
             .map_err(|_| invalid("UUID parameter is invalid"))?,
@@ -10906,6 +11130,23 @@ fn numeric_value(value: &str, expected: &RelationalType) -> Result<RelationalVal
     }
 }
 
+/// Timestamp text as RFC 3339. PostgreSQL's own text form
+/// (`2016-01-01 08:00:00.5 +0000`, `2016-01-01 08:00:00+00`) is rewritten
+/// to UTC, as the PostgreSQL wire decoder does for parameters; anything else
+/// is kept for `validate_value` to judge.
+fn timestamp_text(value: &str) -> String {
+    if chrono::DateTime::parse_from_rfc3339(value).is_err() {
+        for format in ["%Y-%m-%d %H:%M:%S%.f %#z", "%Y-%m-%d %H:%M:%S%.f%#z"] {
+            if let Ok(parsed) = chrono::DateTime::parse_from_str(value, format) {
+                return parsed
+                    .with_timezone(&chrono::Utc)
+                    .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+            }
+        }
+    }
+    value.to_string()
+}
+
 fn string_value(value: &str, expected: &RelationalType) -> Result<RelationalValue> {
     match expected {
         RelationalType::Text | RelationalType::Varchar { .. } => {
@@ -10914,7 +11155,7 @@ fn string_value(value: &str, expected: &RelationalType) -> Result<RelationalValu
         RelationalType::Bytea => Ok(RelationalValue::Bytes(parse_bytea(value)?)),
         RelationalType::Date => Ok(RelationalValue::Date(value.to_string())),
         RelationalType::Decimal { .. } => Ok(RelationalValue::Decimal(value.to_string())),
-        RelationalType::TimestampUtc => Ok(RelationalValue::TimestampUtc(value.to_string())),
+        RelationalType::TimestampUtc => Ok(RelationalValue::TimestampUtc(timestamp_text(value))),
         RelationalType::Uuid => uuid::Uuid::parse_str(value)
             .map(RelationalValue::Uuid)
             .map_err(|_| invalid(format!("{value} is not a valid UUID"))),
@@ -15340,47 +15581,50 @@ mod tests {
 
     #[test]
     fn late_primary_key_page_does_not_retain_skipped_wide_rows() {
-        // This wide fixture must not consume the shared storage pool of other
-        // concurrently running SQL tests. Keep the normal production capacity.
-        memory::with_storage_pool(128 * 1024 * 1024, |_| {
-            let directory = tempdir().unwrap();
-            let open = || {
-                let journal = TransactionJournal::open(directory.path()).unwrap();
-                RelationalEngine::open(directory.path(), journal).unwrap()
-            };
-            let engine = open();
-            engine
-                .execute(request(
-                    "CREATE TABLE wide_pages (id BIGINT PRIMARY KEY, body TEXT)",
-                ))
-                .unwrap();
-            // The skipped payload alone exceeds the 8 MiB operator limit. Reverse
-            // insertion order also prevents relying on physical row-id ordering.
-            for start in (0..2048).step_by(32) {
-                let tuples = (start..start + 32)
-                    .map(|id| format!("({}, $1)", 2048 - id))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let mut insert = request(&format!("INSERT INTO wide_pages VALUES {tuples}"));
-                insert.statements[0].parameters = vec![RelationalValue::Text("x".repeat(8192))];
-                engine.execute(insert).unwrap();
-            }
-            engine.checkpoint().unwrap();
-            drop(engine);
-            let reopened = open();
-            let result = reopened
-                .execute(request(
-                    "SELECT * FROM wide_pages ORDER BY id LIMIT 5 OFFSET 2000",
-                ))
-                .unwrap();
-            let SqlResult::Rows { rows, .. } = &result.response.results[0] else {
-                panic!("expected rows")
-            };
-            assert_eq!(rows.len(), 5);
-            for (row, id) in rows.iter().zip(2001..=2005) {
-                assert_eq!(row[0], RelationalValue::Integer(id));
-                assert_eq!(row[1], RelationalValue::Text("x".repeat(8192)));
-            }
+        // This wide fixture must not consume the shared storage or retained
+        // pools of other concurrently running SQL tests, nor fail when they
+        // fill them. Keep the normal production capacity.
+        memory::with_pool(128 * 1024 * 1024, |_| {
+            memory::with_storage_pool(128 * 1024 * 1024, |_| {
+                let directory = tempdir().unwrap();
+                let open = || {
+                    let journal = TransactionJournal::open(directory.path()).unwrap();
+                    RelationalEngine::open(directory.path(), journal).unwrap()
+                };
+                let engine = open();
+                engine
+                    .execute(request(
+                        "CREATE TABLE wide_pages (id BIGINT PRIMARY KEY, body TEXT)",
+                    ))
+                    .unwrap();
+                // The skipped payload alone exceeds the 8 MiB operator limit. Reverse
+                // insertion order also prevents relying on physical row-id ordering.
+                for start in (0..2048).step_by(32) {
+                    let tuples = (start..start + 32)
+                        .map(|id| format!("({}, $1)", 2048 - id))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let mut insert = request(&format!("INSERT INTO wide_pages VALUES {tuples}"));
+                    insert.statements[0].parameters = vec![RelationalValue::Text("x".repeat(8192))];
+                    engine.execute(insert).unwrap();
+                }
+                engine.checkpoint().unwrap();
+                drop(engine);
+                let reopened = open();
+                let result = reopened
+                    .execute(request(
+                        "SELECT * FROM wide_pages ORDER BY id LIMIT 5 OFFSET 2000",
+                    ))
+                    .unwrap();
+                let SqlResult::Rows { rows, .. } = &result.response.results[0] else {
+                    panic!("expected rows")
+                };
+                assert_eq!(rows.len(), 5);
+                for (row, id) in rows.iter().zip(2001..=2005) {
+                    assert_eq!(row[0], RelationalValue::Integer(id));
+                    assert_eq!(row[1], RelationalValue::Text("x".repeat(8192)));
+                }
+            })
         });
     }
 
@@ -15614,7 +15858,7 @@ mod tests {
                     format!("${}", parameters.len())
                 }
             };
-            let (mut has_lower, mut has_upper) = (false, false);
+            let (mut has_lower, mut has_upper, mut point) = (false, false, false);
             if next(4) == 0 {
                 let low = next(640) as i64 - 20;
                 let high = low + next(120) as i64 - 10;
@@ -15622,6 +15866,12 @@ mod tests {
                 let high = bound(&mut parameters, high, next(2) == 0);
                 predicates.push(format!("id BETWEEN {low} AND {high}"));
                 (has_lower, has_upper) = (true, true);
+            } else if next(4) == 0 {
+                // Point lookups, present and absent keys (odd ids never exist).
+                let value = next(640) as i64 - 20;
+                let value = bound(&mut parameters, value, next(2) == 0);
+                predicates.push(format!("id = {value}"));
+                (has_lower, has_upper, point) = (true, true, true);
             } else {
                 for _ in 0..1 + next(2) {
                     let lower = lower_ops[next(3) as usize];
@@ -15687,7 +15937,11 @@ mod tests {
             let (expected, reference_scans) = run(&reference);
             let (actual, fast_scans) = run(&fast);
             assert_eq!(actual, expected, "{fast} {parameters:?}");
-            assert!(reference_scans > 0, "{reference} must use the old plan");
+            // A point reference takes the old plan's key probe, also scan-free.
+            assert!(
+                point || reference_scans > 0,
+                "{reference} must use the old plan"
+            );
             let walked = if ordered {
                 limit.is_some() || has_lower || has_upper
             } else {
@@ -15788,6 +16042,46 @@ mod tests {
                     frames <= candidates + BOUND,
                     "{rows} rows: {frames} frames exceeds {candidates} + {BOUND}"
                 );
+            }
+        });
+    }
+
+    #[test]
+    fn primary_key_equality_is_one_key_seek_without_a_scan() {
+        // `id = k` walks the closed key range [k, k]: one ordered row seek,
+        // no visible-row scan, and a contradictory pair reads no row at all.
+        // Before, it took the general plan's key probe and predicate filter.
+        memory::with_storage_pool(1024 * 1024 * 1024, |_| {
+            let (_directory, engine) = disk_bucket_table(20_000);
+            for (sql, expected) in [
+                (
+                    "SELECT id, amount FROM records WHERE id = 12345",
+                    vec![vec![
+                        RelationalValue::Integer(12_345),
+                        RelationalValue::Integer(12_345 * 37),
+                    ]],
+                ),
+                ("SELECT id, amount FROM records WHERE id = 20000", vec![]),
+                (
+                    "SELECT id, amount FROM records WHERE id = 5 AND id = 7",
+                    vec![],
+                ),
+            ] {
+                rows::VISIBLE_ROW_SCANS.with(|scans| scans.set(0));
+                rows::ORDERED_SEEKS.with(|seeks| seeks.set(0));
+                let (actual, _, resolutions) = measured_rows(&engine, sql);
+                assert_eq!(actual, expected, "{sql}");
+                assert_eq!(
+                    rows::VISIBLE_ROW_SCANS.with(|scans| scans.get()),
+                    0,
+                    "{sql}"
+                );
+                assert_eq!(
+                    rows::ORDERED_SEEKS.with(|seeks| seeks.get()),
+                    expected.len(),
+                    "{sql}: ordered key seeks"
+                );
+                assert_eq!(resolutions, expected.len(), "{sql}: row resolutions");
             }
         });
     }
@@ -18255,6 +18549,181 @@ mod tests {
     }
 
     #[test]
+    fn tsbs_devops_query_shapes_follow_postgresql() {
+        // Private pools keep this fixture off the process pools that the
+        // wide-row tests running in parallel depend on.
+        memory::with_pool(64 * 1024 * 1024, |_| {
+            memory::with_storage_pool(64 * 1024 * 1024, |_| {
+                memory::with_history_pool(64 * 1024 * 1024, |_| tsbs_devops_query_shapes())
+            })
+        });
+    }
+
+    fn tsbs_devops_query_shapes() {
+        let directory = tempdir().unwrap();
+        let journal = TransactionJournal::open(directory.path()).unwrap();
+        let engine = RelationalEngine::open(directory.path(), Arc::clone(&journal)).unwrap();
+        engine
+            .execute(request(
+                "CREATE TABLE cpu (time TIMESTAMPTZ NOT NULL, hostname TEXT, usage_user DOUBLE PRECISION)",
+            ))
+            .unwrap();
+        // PostgreSQL's timestamp text form is accepted and stored as UTC.
+        engine
+            .execute(request(
+                "INSERT INTO cpu VALUES ('2016-01-01 00:00:10 +0000', 'host_0', 10.0), \
+                 ('2016-01-01T00:00:50Z', 'host_0', 30.0), ('2016-01-01 07:01:20+07', 'host_0', 50.0), \
+                 ('2016-01-01 00:00:20.5 +0000', 'host_1', 95.0), ('2016-01-01T01:02:00Z', 'host_1', 5.0)",
+            ))
+            .unwrap();
+        let rows = |sql: &str| -> Vec<Vec<RelationalValue>> {
+            let response = engine
+                .execute(request(sql))
+                .unwrap_or_else(|error| panic!("{sql}: {error}"))
+                .response;
+            let SqlResult::Rows { rows, .. } = &response.results[0] else {
+                panic!("{sql} must return rows");
+            };
+            rows.clone()
+        };
+        let time = |value: &str| RelationalValue::TimestampUtc(value.to_string());
+        let text = |value: &str| RelationalValue::Text(value.to_string());
+        let float = RelationalValue::Float;
+
+        // single-groupby: GROUP BY an output alias of a computed bucket.
+        assert_eq!(
+            rows(
+                "SELECT time_bucket('60 seconds', time) AS minute, max(usage_user) AS max_usage_user \
+                 FROM cpu WHERE hostname IN ('host_0') AND time >= '2016-01-01 00:00:00 +0000' \
+                 AND time < '2016-01-01 01:00:00 +0000' GROUP BY minute ORDER BY minute ASC"
+            ),
+            [
+                vec![time("2016-01-01T00:00:00Z"), float(30.0)],
+                vec![time("2016-01-01T00:01:00Z"), float(50.0)],
+            ]
+        );
+        // groupby-orderby-limit.
+        assert_eq!(
+            rows(
+                "SELECT time_bucket('60 seconds', time) AS minute, max(usage_user) FROM cpu \
+                 WHERE time < '2016-01-01 02:00:00 +0000' GROUP BY minute ORDER BY minute DESC LIMIT 2"
+            ),
+            [
+                vec![time("2016-01-01T01:02:00Z"), float(5.0)],
+                vec![time("2016-01-01T00:01:00Z"), float(50.0)],
+            ]
+        );
+        // double-groupby: ordinals inside a CTE, then the general path.
+        assert_eq!(
+            rows(
+                "WITH cpu_avg AS (SELECT time_bucket('3600 seconds', time) as hour, hostname, \
+                 avg(usage_user) as mean_usage_user FROM cpu WHERE time >= '2016-01-01 00:00:00 +0000' \
+                 AND time < '2016-01-01 02:00:00 +0000' GROUP BY 1, 2) \
+                 SELECT hour, hostname, mean_usage_user FROM cpu_avg ORDER BY hour, hostname"
+            ),
+            [
+                vec![time("2016-01-01T00:00:00Z"), text("host_0"), float(30.0)],
+                vec![time("2016-01-01T00:00:00Z"), text("host_1"), float(95.0)],
+                vec![time("2016-01-01T01:00:00Z"), text("host_1"), float(5.0)],
+            ]
+        );
+        // lastpoint: DISTINCT ON keeps the first row of each host.
+        assert_eq!(
+            rows("SELECT DISTINCT ON (hostname) * FROM cpu ORDER BY hostname, time DESC"),
+            [
+                vec![time("2016-01-01T00:01:20Z"), text("host_0"), float(50.0)],
+                vec![time("2016-01-01T01:02:00Z"), text("host_1"), float(5.0)],
+            ]
+        );
+        // lastpoint keeps one row per host, not the table, so it stays
+        // under the operator budget that the general path charges per row.
+        engine
+            .execute(request(
+                "CREATE TABLE wide_cpu (time TIMESTAMPTZ NOT NULL, hostname TEXT, body TEXT)",
+            ))
+            .unwrap();
+        let body = "x".repeat(4096);
+        let total = query_operator_budget() / 4096 + 64;
+        for start in (0..total).step_by(64) {
+            let values = (start..start + 64)
+                .map(|n| {
+                    format!(
+                        "('2017-01-01T{:02}:{:02}:{:02}Z', 'host_{}', '{body}')",
+                        n / 3600,
+                        n / 60 % 60,
+                        n % 60,
+                        n % 2
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            engine
+                .execute(request(&format!("INSERT INTO wide_cpu VALUES {values}")))
+                .unwrap();
+        }
+        let last = total.div_ceil(64) * 64 - 1;
+        let at = |n: usize| {
+            time(&format!(
+                "2017-01-01T{:02}:{:02}:{:02}Z",
+                n / 3600,
+                n / 60 % 60,
+                n % 60
+            ))
+        };
+        assert_eq!(
+            rows(
+                "SELECT DISTINCT ON (hostname) hostname, time FROM wide_cpu \
+                 ORDER BY hostname, time DESC"
+            ),
+            [
+                vec![text("host_0"), at(last - 1)],
+                vec![text("host_1"), at(last)],
+            ]
+        );
+        // high-cpu.
+        assert_eq!(
+            rows(
+                "SELECT * FROM cpu WHERE usage_user > 90.0 and time >= '2016-01-01 00:00:00 +0000' \
+                 AND time < '2016-01-01 12:00:00 +0000'"
+            ),
+            [vec![
+                time("2016-01-01T00:00:20.500Z"),
+                text("host_1"),
+                float(95.0)
+            ]]
+        );
+        // A name that is an input column groups by the column, as in PostgreSQL.
+        assert_eq!(
+            rows(
+                "SELECT upper(hostname) AS hostname, count(*) FROM cpu GROUP BY hostname ORDER BY 1"
+            ),
+            [
+                vec![text("HOST_0"), RelationalValue::Integer(3)],
+                vec![text("HOST_1"), RelationalValue::Integer(2)],
+            ]
+        );
+        // Buckets align to TimescaleDB's origin, Monday 2000-01-03.
+        assert_eq!(
+            scalar::time_bucket("7 days", "2000-01-02T23:59:59Z").unwrap(),
+            "1999-12-27T00:00:00Z"
+        );
+        assert_eq!(
+            scalar::time_bucket("1 hour 30 minutes", "2016-01-01T01:40:00Z").unwrap(),
+            "2016-01-01T01:30:00Z"
+        );
+        for sql in [
+            "SELECT time_bucket('1 month', time) AS m, count(*) FROM cpu GROUP BY m",
+            "SELECT time_bucket('0 seconds', time) AS m, count(*) FROM cpu GROUP BY m",
+            "SELECT hostname, count(*) FROM cpu GROUP BY 3",
+            "SELECT hostname, count(*) FROM cpu GROUP BY missing",
+            "SELECT DISTINCT ON (hostname) * FROM cpu ORDER BY time DESC",
+            "INSERT INTO cpu VALUES ('2016-01-01 25:00:00 +0000', 'host_2', 1.0)",
+        ] {
+            assert!(engine.execute(request(sql)).is_err(), "{sql} must fail");
+        }
+    }
+
+    #[test]
     fn parser_upgrade_preserves_native_sql_semantics() {
         let directory = tempdir().unwrap();
         let journal = TransactionJournal::open(directory.path()).unwrap();
@@ -18921,13 +19390,22 @@ mod tests {
                 .to_string()
                 .contains("ORDER BY expressions must appear in select list")
         );
-        let distinct_on = match engine.execute(request(
-            "SELECT DISTINCT ON (category) category FROM distinct_items ORDER BY category",
-        )) {
-            Ok(_) => panic!("DISTINCT ON must remain outside the v1 contract"),
-            Err(error) => error,
+        let rows_of = |sql: &str| match engine.execute(request(sql)).unwrap().response.results[0] {
+            SqlResult::Rows { ref rows, .. } => rows.clone(),
+            ref other => panic!("{sql} returned {other:?}"),
         };
-        assert!(distinct_on.to_string().contains("DISTINCT ON"));
+        assert_eq!(
+            rows_of("SELECT DISTINCT ON (category) category FROM distinct_items ORDER BY category"),
+            rows_of("SELECT DISTINCT category FROM distinct_items ORDER BY category"),
+        );
+        // DISTINCT ON keys are columns; expressions stay outside the profile.
+        assert!(
+            engine
+                .execute(request(
+                    "SELECT DISTINCT ON (lower(category)) category FROM distinct_items"
+                ))
+                .is_err()
+        );
     }
 
     #[test]

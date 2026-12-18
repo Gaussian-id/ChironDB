@@ -188,6 +188,13 @@ impl IvfVectorStore {
             Self::Named(store) => store.vector_cow(ordinal),
         }
     }
+
+    fn with_vector<R>(&self, ordinal: usize, score: impl FnOnce(&[f32]) -> Result<R>) -> Result<R> {
+        match self {
+            Self::Primary(store) => store.with_vector(ordinal, score),
+            Self::Named(store) => store.with_vector(ordinal, score),
+        }
+    }
 }
 
 impl VectorSource for IvfVectorStore {
@@ -888,8 +895,8 @@ impl IvfSegmentIndex {
             let vectors = diskann.try_vectors_admitted(&[ordinal])?;
             return self.distance_to_vector(query, &vectors[0]);
         }
-        let vector = self.store.vector_cow(ordinal)?;
-        self.distance_to_vector(query, &vector)
+        self.store
+            .with_vector(ordinal, |vector| self.distance_to_vector(query, vector))
     }
 
     fn distance_to_vector(&self, query: &[f32], vector: &[f32]) -> Result<f32> {

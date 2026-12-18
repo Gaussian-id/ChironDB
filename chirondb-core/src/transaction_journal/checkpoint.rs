@@ -4,6 +4,19 @@ use super::*;
 use crate::relational::disk_map::DiskMap;
 
 const CHECKPOINT_INTERVAL: u64 = 8192;
+/// Name bytes a cached incarnation set may hold; it lives in the manifest.
+pub(crate) const INCARNATION_CACHE_BYTES: usize = 32 * 1024;
+
+/// The newest committed catalog change of every collection name among
+/// decisions through `through`: all that catalog-incarnation recovery needs
+/// from that prefix. Startup recomputes it from the newer decisions only.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CatalogIncarnations {
+    pub(crate) through: u64,
+    /// `(name, commit_sequence, created)`.
+    pub(crate) newest: Vec<(String, u64, bool)>,
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -14,6 +27,8 @@ struct Checkpoint {
     next_sequence: u64,
     max_committed_sequence: u64,
     committed_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    incarnations: Option<CatalogIncarnations>,
 }
 
 pub(super) fn recover(
@@ -60,6 +75,11 @@ pub(super) fn recover(
         state.max_committed_sequence = cache.max_committed_sequence;
         state.committed_count = cache.committed_count;
         state.checkpointed_sequence = cache.next_sequence;
+        state.completed_checkpoint_frontier = cache.max_committed_sequence;
+        state.catalog_incarnations = cache
+            .incarnations
+            .clone()
+            .filter(|cached| cached.through <= cache.max_committed_sequence);
     }
     let mut visit = |record: crate::relational::wal_decode::Owned<crate::wal::WalRecord>| {
         let lsn = record.lsn;
@@ -96,7 +116,7 @@ pub(super) fn publish(dir: &Path, state: &mut JournalState, end_lsn: u64) -> Res
     if state.authoritative {
         return authority::publish(dir, state, end_lsn);
     }
-    if state.next_sequence == state.checkpointed_sequence
+    if state.next_sequence == state.checkpointed_sequence && !state.incarnations_unpublished
         || state.next_sequence < 512
         || state.active_publications != 0
         || !state.unknown.is_empty()
@@ -116,6 +136,7 @@ pub(super) fn publish(dir: &Path, state: &mut JournalState, end_lsn: u64) -> Res
         next_sequence: state.next_sequence,
         max_committed_sequence: state.max_committed_sequence,
         committed_count: state.committed_count,
+        incarnations: state.catalog_incarnations.clone(),
     };
     state
         .decisions
@@ -123,6 +144,9 @@ pub(super) fn publish(dir: &Path, state: &mut JournalState, end_lsn: u64) -> Res
         .expect("decision map")
         .publish_checkpoint(&cache)?;
     state.checkpointed_sequence = state.next_sequence;
+    state.incarnations_unpublished = false;
+    // Publication required every decision evicted with both projections.
+    state.completed_checkpoint_frontier = state.max_committed_sequence;
     Ok(())
 }
 

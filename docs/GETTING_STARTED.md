@@ -1,7 +1,7 @@
 # Getting started with ChironDB
 
 Run ChironDB locally, write your first points, and try dense and hybrid search.
-This guide follows the `0.7.5` source tree and uses a small collection of
+This guide follows the `0.7.16` source tree and uses a small collection of
 demonstration vectors. Generate real embeddings in your application before
 sending them to ChironDB.
 
@@ -64,7 +64,7 @@ curl --fail --retry 15 --retry-connrefused --retry-delay 1 --retry-max-time 30 \
 Expected response:
 
 ```json
-{"status":"ok","version":"0.7.5"}
+{"status":"ok","version":"0.7.16"}
 ```
 
 By default, HTTP uses port `7401`, gRPC uses `7402`, and ChironWire plus the
@@ -133,9 +133,10 @@ internal network interface. Host ports are bound to loopback. Do not use this
 profile for an externally reachable service. Wait for the health request above
 to succeed; inspect startup with `docker logs chirondb` if needed.
 
-The repository's [Compose file](../docker-compose.yml) instead pulls
-`ghcr.io/gaussian-id/chirondb:0.7.5`. Use it only when that image is
-published and accessible to you. Available signed binaries will be listed on
+The repository's [Compose file](../docker-compose.yml) does the same in one
+command: `docker compose up -d` builds this checkout (the first build takes a
+while) and tags it `ghcr.io/gaussian-id/chirondb:0.7.16`. Once that image is
+published, `docker compose pull` fetches it instead. Available signed binaries will be listed on
 the [Releases page](https://github.com/Gaussian-id/ChironDB/releases); a source
 version number alone does not mean release artifacts have been published.
 
@@ -389,7 +390,8 @@ Port `7403` accepts a deliberately small PostgreSQL wire compatibility surface:
 | `DROP TABLE` | Deletes the collection |
 
 These six shapes remain the pgvector compatibility profile for vector
-collections. Native relational tables on the same port are routed to the
+collections. Connection strings, the `::vector` cast and every rejected shape
+are in [PostgreSQL wire and pgvector compatibility](PGVECTOR_COMPAT.md). Native relational tables on the same port are routed to the
 ChironDB relational executor, which supports the documented joins,
 transactions, bounded `ALTER TABLE ... ADD/DROP/RENAME COLUMN`, table rename,
 compatible integer/float/text `ALTER COLUMN ... TYPE`, versioned
@@ -568,6 +570,27 @@ encrypted database unreadable. Once migrated, pass the same file on every start:
 
 Keyring setup alone does not configure a public listener. TLS certificates,
 API credentials, and RBAC with stable principal IDs are also required.
+
+## Logs and configuration
+
+**Process log.** Plain-text log lines at level `info` by default. Set
+`RUST_LOG` to change it; `RUST_LOG=debug` also logs each HTTP request's method,
+path, status and latency.
+
+**Tracing.** OpenTelemetry export is on when `CHIRONDB_OTEL=1` or an
+`OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` variable is
+set.
+
+**Audit log.** Every mutation and admin operation is appended to
+`<data-dir>/audit/audit.jsonl` as hash-chained JSON. Send an `x-request-id`
+header and it is recorded as `request_id`, which lets you follow one request.
+`chironctl security verify-audit` checks the chain while the server is stopped.
+
+**Config file.** `--config <file>` reads a TOML file (unknown keys are
+rejected). A command-line flag wins over the file, and the file wins over
+environment variables such as `CHIRONDB_DATA_DIR`. In Docker, arguments after
+the image name replace its default command, so a config file used there must
+set the listeners to `0.0.0.0` itself.
 
 ## Troubleshooting
 

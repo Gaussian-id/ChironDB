@@ -1,5 +1,6 @@
 use super::*;
 use crate::transaction_journal::{TransactionAudit, TransactionId, TransactionJournal};
+use serde_json::json;
 
 fn projection() -> TransactionAudit {
     TransactionAudit::mutation(
@@ -152,22 +153,31 @@ fn missing_or_corrupt_cache_keeps_acknowledged_audit_and_full_recovery() {
 
 #[test]
 fn cached_prefix_never_hides_changed_audit_history() {
-    let root = tempfile::tempdir().unwrap();
-    let journal = open_journal(root.path());
-    let writer = AuditWriter::open_with_journal(root.path(), Arc::clone(&journal)).unwrap();
-    append(&writer, 1, 4);
-    writer.checkpoint_recovery().unwrap();
-    drop(writer);
-    let path = audit_log_path(root.path());
-    let mut bytes = fs::read(&path).unwrap();
-    let offset = bytes
-        .windows(b"embedded-system".len())
-        .position(|value| value == b"embedded-system")
-        .unwrap();
-    bytes[offset] = b'X';
-    fs::write(&path, &bytes).unwrap();
-    assert!(AuditWriter::open_with_journal(root.path(), journal).is_err());
-    assert_eq!(fs::read(path).unwrap(), bytes);
+    let _isolated = crate::failpoint::isolate_from_env_failpoints();
+    // Legacy (nil-bound) and installation-bound caches alike.
+    for legacy in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let journal = if legacy {
+            TransactionJournal::open(root.path()).unwrap()
+        } else {
+            open_journal(root.path())
+        };
+        let writer = AuditWriter::open_with_journal(root.path(), Arc::clone(&journal)).unwrap();
+        append(&writer, 1, 4);
+        writer.checkpoint_recovery().unwrap();
+        drop(writer);
+        assert!(current(root.path()).exists());
+        let path = audit_log_path(root.path());
+        let mut bytes = fs::read(&path).unwrap();
+        let offset = bytes
+            .windows(b"embedded-system".len())
+            .position(|value| value == b"embedded-system")
+            .unwrap();
+        bytes[offset] = b'X';
+        fs::write(&path, &bytes).unwrap();
+        assert!(AuditWriter::open_with_journal(root.path(), journal).is_err());
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
 }
 
 #[test]
@@ -292,7 +302,8 @@ fn empty_frontier_can_reopen_then_publish_its_first_record() {
 }
 
 #[test]
-fn legacy_identity_never_changes_format_to_enable_optional_audit_cache() {
+fn legacy_identity_reuses_audit_checkpoint_without_changing_format() {
+    let _isolated = crate::failpoint::isolate_from_env_failpoints();
     let root = tempfile::tempdir().unwrap();
     let journal = TransactionJournal::open(root.path()).unwrap();
     let marker = root
@@ -304,12 +315,62 @@ fn legacy_identity_never_changes_format_to_enable_optional_audit_cache() {
     writer.flush_and_shutdown().unwrap();
     drop(writer);
     assert_eq!(fs::read(&marker).unwrap(), before);
-    assert!(!current(root.path()).exists());
+    assert!(current(root.path()).exists());
     let journal = TransactionJournal::open(root.path()).unwrap();
     let writer = AuditWriter::open_with_journal(root.path(), journal).unwrap();
-    assert_eq!(suffix(&writer), 2);
+    assert_eq!(suffix(&writer), 0);
     append(&writer, 1, 3);
     assert_eq!(records_for_test(root.path()).unwrap().len(), 2);
+    verify_hash_chain(root.path()).unwrap();
+}
+
+#[test]
+fn legacy_checkpoint_is_discarded_once_journal_gains_an_identity() {
+    let _isolated = crate::failpoint::isolate_from_env_failpoints();
+    let root = tempfile::tempdir().unwrap();
+    let journal = TransactionJournal::open(root.path()).unwrap();
+    let writer = AuditWriter::open_with_journal(root.path(), journal).unwrap();
+    append(&writer, 1, 4);
+    writer.flush_and_shutdown().unwrap();
+    drop(writer);
+    assert!(current(root.path()).exists());
+    // An installation identity is a new binding: the nil-bound cache must
+    // not be trusted, and the full log is verified again.
+    let marker = root
+        .path()
+        .join(crate::transaction_journal::TRANSACTION_FORMAT_MARKER);
+    fs::write(&marker, format!("CHIRONTXN2\n{}\n", uuid::Uuid::new_v4())).unwrap();
+    let journal = TransactionJournal::open(root.path()).unwrap();
+    let writer = AuditWriter::open_with_journal(root.path(), journal).unwrap();
+    assert_eq!(suffix(&writer), 3);
+    append(&writer, 1, 4);
+    assert_eq!(records_for_test(root.path()).unwrap().len(), 3);
+}
+
+#[test]
+fn legacy_crash_after_checkpoint_verifies_only_unacknowledged_suffix() {
+    let _isolated = crate::failpoint::isolate_from_env_failpoints();
+    let root = tempfile::tempdir().unwrap();
+    let journal = TransactionJournal::open(root.path()).unwrap();
+    let writer = AuditWriter::open_with_journal(root.path(), journal).unwrap();
+    append(&writer, 1, 6);
+    writer.checkpoint_recovery().unwrap();
+    append(&writer, 6, 9);
+    // Crash: no shutdown, no second checkpoint, torn partial tail record.
+    drop(writer);
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(audit_log_path(root.path()))
+        .unwrap();
+    file.write_all(b"{\"sequence\":9,\"torn").unwrap();
+    drop(file);
+    let journal = TransactionJournal::open(root.path()).unwrap();
+    let writer = AuditWriter::open_with_journal(root.path(), journal).unwrap();
+    assert_eq!(suffix(&writer), 3);
+    assert_eq!(writer.state.lock().unwrap().sequence, 8);
+    append(&writer, 1, 10);
+    assert_eq!(records_for_test(root.path()).unwrap().len(), 9);
+    verify_hash_chain(root.path()).unwrap();
 }
 
 #[test]
@@ -380,4 +441,182 @@ fn rehashed_foreign_principal_in_cached_prefix_refuses_before_audit_append() {
     let before = fs::read(&path).unwrap();
     assert!(AuditWriter::open_with_journal(root.path(), journal).is_err());
     assert_eq!(fs::read(path).unwrap(), before);
+}
+
+fn intent(writer: &AuditWriter, id: &str, outcome: &str) {
+    writer
+        .append(
+            "mutation",
+            "delete",
+            id,
+            outcome,
+            Some("docs"),
+            &AuditContext::embedded(),
+            None,
+            Value::Null,
+            true,
+            false,
+        )
+        .unwrap();
+}
+
+fn published(writer: &AuditWriter) -> (bool, u64) {
+    let mut state = writer.state.lock().unwrap();
+    let checkpoint = state
+        .registry
+        .disk_mut()
+        .unwrap()
+        .load_checkpoint::<Checkpoint>()
+        .unwrap()
+        .unwrap();
+    (checkpoint.intents_closed, checkpoint.projected_through)
+}
+
+#[test]
+fn closed_intents_checkpoint_limits_orphan_recovery_to_suffix_after_crash() {
+    let _isolated = crate::failpoint::isolate_from_env_failpoints();
+    for legacy in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let journal = if legacy {
+            TransactionJournal::open(root.path()).unwrap()
+        } else {
+            open_journal(root.path())
+        };
+        let writer = AuditWriter::open_with_journal(root.path(), Arc::clone(&journal)).unwrap();
+        intent(&writer, "finished", "intent");
+        intent(&writer, "finished", "success");
+        writer.checkpoint_recovery().unwrap();
+        assert!(published(&writer).0);
+        // Crash with an intent in the unverified suffix.
+        intent(&writer, "inflight", "intent");
+        drop(writer);
+        let writer = AuditWriter::open_with_journal(root.path(), Arc::clone(&journal)).unwrap();
+        assert_eq!(suffix(&writer), 1);
+        let rows = records_for_test(root.path()).unwrap();
+        let outcomes: Vec<_> = rows
+            .iter()
+            .map(|row| (row["operation_id"].clone(), row["outcome"].clone()))
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                (json!("finished"), json!("intent")),
+                (json!("finished"), json!("success")),
+                (json!("inflight"), json!("intent")),
+                (json!("inflight"), json!("interrupted")),
+            ]
+        );
+        assert!(writer.state.lock().unwrap().registry.intents_closed());
+        drop(writer);
+        // Closing the orphan is idempotent across another crash.
+        let writer = AuditWriter::open_with_journal(root.path(), journal).unwrap();
+        assert_eq!(records_for_test(root.path()).unwrap().len(), 4);
+        verify_hash_chain(root.path()).unwrap();
+        drop(writer);
+    }
+}
+
+#[test]
+fn open_intent_at_publication_keeps_full_orphan_scan() {
+    let _isolated = crate::failpoint::isolate_from_env_failpoints();
+    let root = tempfile::tempdir().unwrap();
+    let journal = TransactionJournal::open(root.path()).unwrap();
+    let writer = AuditWriter::open_with_journal(root.path(), Arc::clone(&journal)).unwrap();
+    intent(&writer, "open", "intent");
+    writer.checkpoint_recovery().unwrap();
+    assert!(!published(&writer).0);
+    drop(writer);
+    let writer = AuditWriter::open_with_journal(root.path(), journal).unwrap();
+    // The prefix is cached, yet its open intent is still found and closed.
+    assert_eq!(suffix(&writer), 0);
+    let rows = records_for_test(root.path()).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["outcome"], "interrupted");
+    writer.checkpoint_recovery().unwrap();
+    assert!(published(&writer).0);
+}
+
+#[test]
+fn corrupt_cached_registry_run_falls_back_to_full_verification() {
+    let _isolated = crate::failpoint::isolate_from_env_failpoints();
+    let root = tempfile::tempdir().unwrap();
+    let journal = TransactionJournal::open(root.path()).unwrap();
+    let writer = AuditWriter::open_with_journal(root.path(), Arc::clone(&journal)).unwrap();
+    append(&writer, 1, 6);
+    writer.flush_and_shutdown().unwrap();
+    drop(writer);
+    let runs: Vec<_> = walk(&root.path().join("audit/.chiron-decision-checkpoint"))
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rseg"))
+        .collect();
+    assert!(!runs.is_empty());
+    for run in runs {
+        let mut bytes = fs::read(&run).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(&run, bytes).unwrap();
+    }
+    let writer = AuditWriter::open_with_journal(root.path(), journal).unwrap();
+    assert_eq!(suffix(&writer), 5);
+    append(&writer, 1, 6);
+    assert_eq!(records_for_test(root.path()).unwrap().len(), 5);
+}
+
+fn walk(path: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(path).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(walk(&path));
+        } else {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[test]
+fn projected_frontier_is_bound_to_the_decision_committed_there() {
+    let _isolated = crate::failpoint::isolate_from_env_failpoints();
+    use crate::transaction_journal::{ProjectionKind, TransactionTarget};
+    let root = tempfile::tempdir().unwrap();
+    let journal = TransactionJournal::open(root.path()).unwrap();
+    let writer = AuditWriter::open_with_journal(root.path(), Arc::clone(&journal)).unwrap();
+    let mut last = None;
+    for index in 0..3 {
+        let committed = journal
+            .commit(
+                TransactionTarget::Collection {
+                    name: "docs".into(),
+                },
+                crate::wal::WalEntry::Delete {
+                    id: format!("row-{index}"),
+                },
+                projection(),
+            )
+            .unwrap();
+        let id = committed.prepare.transaction_id;
+        writer
+            .project_committed_transaction(id, &projection())
+            .unwrap();
+        for kind in [ProjectionKind::Storage, ProjectionKind::Audit] {
+            journal.mark_projected(id, kind).unwrap();
+        }
+        last = Some((committed.prepare.commit_sequence, id));
+    }
+    let (sequence, id) = last.unwrap();
+    writer.checkpoint_recovery().unwrap();
+    drop(writer);
+    let writer = AuditWriter::open_with_journal(root.path(), Arc::clone(&journal)).unwrap();
+    assert_eq!(writer.recovered_projected_through().unwrap(), sequence);
+    assert_eq!(journal.committed_decision_at(sequence).unwrap(), Some(id));
+    // Another history's decision at that sequence: the frontier is ignored
+    // and every terminal is looked up again.
+    change_checkpoint(&writer, |checkpoint| {
+        checkpoint.projected_id = Some(TransactionId::new());
+    });
+    drop(writer);
+    let writer = AuditWriter::open_with_journal(root.path(), journal).unwrap();
+    assert_eq!(suffix(&writer), 0);
+    assert_eq!(writer.recovered_projected_through().unwrap(), 0);
 }

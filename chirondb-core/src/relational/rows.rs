@@ -16,6 +16,7 @@ thread_local! {
     pub(super) static VISIBLE_ROW_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Point resolutions of one row identity to its visible version.
     pub(super) static ROW_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static ROW_POINT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone, Debug, Default)]
@@ -252,6 +253,8 @@ impl RowStore {
     }
 
     pub(super) fn get(&self, id: &u64) -> Result<Option<ChainRead<'_>>> {
+        #[cfg(test)]
+        ROW_POINT_READS.with(|reads| reads.set(reads.get() + 1));
         if let Some(versions) = self.delta.get(id) {
             return Ok((!versions.is_empty()).then_some(ChainRead::Borrowed(&versions[..])));
         }

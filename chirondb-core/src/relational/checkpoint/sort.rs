@@ -8,6 +8,11 @@ use super::*;
 mod tests;
 
 const BATCH_ROWS: usize = 1_024;
+// A full slot array doubles up to this while the storage pool is mostly idle; the
+// byte limit (a sixteenth of the SQL working set) still bounds every batch. At
+// a fixed 1,024 rows a 100k-row index produced ~200 runs and every record was
+// rewritten through about eight two-way merge passes.
+const MAX_BATCH_ROWS: usize = 16_384;
 const SCRATCH_PREFIX: &str = ".chiron-relational-sort-";
 const LOCATOR_PREFIX: &str = ".chiron-relational-locator-";
 
@@ -125,6 +130,7 @@ impl Sorter {
         )
     }
 
+    #[cfg(test)]
     pub(in crate::relational) fn new(
         directory: &Path,
         kind: SegmentKind,
@@ -194,7 +200,7 @@ impl Sorter {
         // One record can exceed the batch target, up to the existing segment
         // record limit. It is written alone, never alongside a full batch.
         if !self.buffer.is_empty()
-            && (self.buffer.len() == BATCH_ROWS
+            && ((self.buffer.len() == self.buffer.capacity() && !self.grow())
                 || bytes > self.byte_limit.saturating_sub(self.bytes))
         {
             self.flush()?;
@@ -213,6 +219,31 @@ impl Sorter {
             self.flush()?;
         }
         Ok(())
+    }
+
+    /// Double the slot array while the storage pool is mostly idle. Refusal is
+    /// not an error: the caller flushes the full batch instead.
+    fn grow(&mut self) -> bool {
+        let rows = (self.buffer.capacity() * 2).min(MAX_BATCH_ROWS);
+        if rows <= self.buffer.capacity()
+            || !self
+                .memory
+                .grow_while_idle((rows * std::mem::size_of::<SegmentRecord>()) as u64)
+        {
+            return false;
+        }
+        if self
+            .buffer
+            .try_reserve_exact(rows - self.buffer.len())
+            .is_err()
+        {
+            // Shrinking a lease releases pool bytes and cannot fail.
+            let _ = self
+                .memory
+                .prepare((self.buffer.capacity() * std::mem::size_of::<SegmentRecord>()) as u64);
+            return false;
+        }
+        true
     }
 
     fn path(&mut self) -> Result<PathBuf> {
@@ -404,14 +435,23 @@ impl Iterator for Merge {
     }
 }
 
-pub(super) fn project(
+/// Every caller consumes the projection as an intermediate: checkpoints copy
+/// it into durable runs, and a rebuilt index backing stays process-private
+/// until the next checkpoint (startup deletes the sort directory and WAL replay
+/// rebuilds it). The runs and merges are therefore never fsynced.
+pub(in crate::relational) fn project(
     table: &TableState,
     directory: &Path,
     kind: SegmentKind,
     sequence: u64,
     delta: bool,
 ) -> Result<SortedRun> {
-    let mut sorter = Sorter::new(directory, kind, sequence)?;
+    let mut sorter = Sorter::with_durability(
+        directory,
+        kind,
+        sequence,
+        crate::fs_util::Durability::Scratch,
+    )?;
     let mut physical = BTreeMap::new();
     if kind == SegmentKind::Index {
         for (id, columns) in catalog_index_owners(&table.definition) {
