@@ -1,6 +1,11 @@
 //! Rebuildable audit frontier. Raw prefix bytes and the decryption context must
 //! still match, and cached terminals are checked against current decisions.
 //! This never authorizes removal of either audit history or the original WAL.
+//!
+//! Version 2 also records two facts established under the writer lock at
+//! publication, so an open with a verified prefix need not rediscover them:
+//! the journal commit frontier whose audit terminals precede the boundary,
+//! and whether every intent before the boundary was already closed.
 use super::*;
 use crate::relational::wal_decode::{MetadataCharge, Owned};
 use serde::Deserialize;
@@ -18,7 +23,20 @@ pub(super) struct Checkpoint {
     history_digest: [u8; 32],
     pub(super) active_bytes: u64,
     active_digest: [u8; 32],
+    /// Every journal decision up to this commit sequence had its audit
+    /// terminal at or before `sequence` (version 2; 0 for version 1).
+    #[serde(default)]
+    pub(super) projected_through: u64,
+    /// The decision committed at `projected_through`. Binds the frontier to
+    /// this journal's history, which a legacy installation ID cannot.
+    #[serde(default)]
+    pub(super) projected_id: Option<crate::transaction_journal::TransactionId>,
+    /// Every intent at or before `sequence` had a terminal (version 2).
+    #[serde(default)]
+    pub(super) intents_closed: bool,
 }
+
+const VERSION: u16 = 2;
 
 fn memory(root: &Path) -> Result<MetadataCharge> {
     let mut memory = MetadataCharge::default();
@@ -69,6 +87,7 @@ pub(super) fn publish(
     binding: (uuid::Uuid, bool),
     sequence: u64,
     previous_hash: &str,
+    (projected_through, projected_id): (u64, Option<crate::transaction_journal::TransactionId>),
 ) -> Result<()> {
     let _memory = memory(root)?;
     registry.flush()?;
@@ -88,7 +107,7 @@ pub(super) fn publish(
     suffix.update(active_bytes.to_le_bytes());
     hash_bytes(&active, active_bytes, &mut suffix)?;
     let checkpoint = Checkpoint {
-        version: 1,
+        version: VERSION,
         installation: binding.0,
         authoritative: binding.1,
         key_context: encryption::recovery_context_fingerprint()?,
@@ -98,6 +117,9 @@ pub(super) fn publish(
         history_digest: history.finalize().into(),
         active_bytes,
         active_digest: suffix.finalize().into(),
+        projected_through,
+        projected_id,
+        intents_closed: registry.intents_closed(),
     };
     crate::failpoint::check("audit_checkpoint.before_publish")?;
     registry.disk_mut()?.publish_checkpoint(&checkpoint)?;
@@ -206,14 +228,12 @@ pub(super) fn recover(
     let Some(journal) = journal else {
         return Ok(None);
     };
-    let Some(binding) = journal.audit_checkpoint_binding()? else {
-        return Ok(None);
-    };
+    let binding = journal.audit_checkpoint_binding()?;
     let load = (|| {
         let Some(c): Option<Owned<Checkpoint>> = registry.disk_mut()?.load_checkpoint()? else {
             return Ok(None);
         };
-        if c.version != 1
+        if !(1..=VERSION).contains(&c.version)
             || (c.installation, c.authoritative) != binding
             || c.key_context != encryption::recovery_context_fingerprint()?
             || c.previous_hash.len() != 64
@@ -225,7 +245,16 @@ pub(super) fn recover(
         if !matches(root, &c)? {
             return Err(invalid("audit recovery checkpoint prefix changed"));
         }
-        let authority = journal.storage_projection_authority()?;
+        // Projection authority is consulted only when cached terminals must
+        // be rechecked against current decisions. Without it, full recovery
+        // performs no per-entry check that depends on anything but the
+        // registry bytes themselves, which load_checkpoint already bound to
+        // their published digests.
+        let Some(authority) = journal.storage_projection_authority()? else {
+            metrics::counter!("chirondb_audit_recovery_checkpoint_hits_total").increment(1);
+            return Ok(Some(c));
+        };
+        let authority = Some(authority);
         for record in registry.disk()?.cursor()? {
             let record = record?;
             let entry = record.decode::<registry::Entry>()?;

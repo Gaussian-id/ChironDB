@@ -1508,6 +1508,134 @@ fn ml_fenced_publication_recovers_result_revision_receipt_and_claim_atomically()
     }
 }
 
+/// Restart checkpoints (audit v2, legacy journal frontier and catalog
+/// incarnations) keep every acknowledged write, the audit chain and catalog
+/// retirement across clean restarts, SIGKILL after acknowledgement, SIGKILL
+/// during checkpoint publication, and refuse a changed audit prefix.
+#[cfg(unix)]
+#[test]
+fn restart_checkpoints_survive_clean_and_sigkill_restarts_and_refuse_changed_audit() {
+    const TEST: &str =
+        "restart_checkpoints_survive_clean_and_sigkill_restarts_and_refuse_changed_audit";
+    let deadline = || Instant::now() + Duration::from_secs(30);
+    if child_mode("restart-acked") {
+        let db = Db::open(required_path("CHIRONDB_DATA_DIR")).unwrap();
+        let _ = db.upsert("docs", vec![point("acked-after-checkpoint")]);
+        return;
+    }
+    if child_mode("restart-shutdown") {
+        let db = Db::open(required_path("CHIRONDB_DATA_DIR")).unwrap();
+        db.upsert("docs", vec![point("before-interrupted-shutdown")])
+            .unwrap();
+        let _ = db.shutdown(deadline());
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    storage_layout::initialize_empty(&data).unwrap();
+    {
+        let db = Db::open(&data).unwrap();
+        db.create_collection(collection_config()).unwrap();
+        let mut gone = collection_config();
+        gone.name = "gone".into();
+        db.create_collection(gone.clone()).unwrap();
+        db.upsert("gone", vec![point("retired")]).unwrap();
+        // Past the 512-decision floor for a legacy journal checkpoint.
+        for index in 0..520 {
+            db.upsert("docs", vec![point(&format!("p{index}"))])
+                .unwrap();
+        }
+        db.delete_collection("gone").unwrap();
+        let report = db.shutdown(deadline());
+        assert!(
+            report.audit_flushed && !report.fallback_required,
+            "{report:?}"
+        );
+    }
+    for cache in [
+        "audit/.chiron-decision-checkpoint/CURRENT",
+        "transactions/journal/.chiron-decision-checkpoint/CURRENT",
+    ] {
+        assert!(data.join(cache).exists(), "missing {cache}");
+    }
+
+    // Clean restart from the checkpoints, then recreate the retired name
+    // after the cached incarnation frontier.
+    {
+        let db = Db::open(&data).unwrap();
+        assert_eq!(db.count("docs", None).unwrap().count, 520);
+        assert!(db.count("gone", None).is_err());
+        let mut gone = collection_config();
+        gone.name = "gone".into();
+        db.create_collection(gone).unwrap();
+        db.upsert("gone", vec![point("reborn")]).unwrap();
+        assert!(db.shutdown(deadline()).audit_flushed);
+    }
+    audit::verify_hash_chain(&data).unwrap();
+
+    // Acknowledged write, then SIGKILL with no shutdown checkpoint.
+    let marker = temp.path().join("acked.marker");
+    assert_sigkilled(run_sigkill_child(
+        TEST,
+        "restart-acked",
+        "db.after_upsert_durable",
+        &marker,
+        &[("CHIRONDB_DATA_DIR", &data)],
+        &[],
+    ));
+    // SIGKILL inside each checkpoint publication.
+    for boundary in [
+        "transaction_checkpoint.before_link",
+        "audit_checkpoint.before_publish",
+        "audit_checkpoint.after_publish",
+    ] {
+        let marker = temp.path().join(format!("{boundary}.marker"));
+        assert_sigkilled(run_sigkill_child(
+            TEST,
+            "restart-shutdown",
+            boundary,
+            &marker,
+            &[("CHIRONDB_DATA_DIR", &data)],
+            &[],
+        ));
+        audit::verify_hash_chain(&data).unwrap();
+        let db = Db::open(&data).unwrap();
+        let ids = [
+            "p0".to_string(),
+            "p519".to_string(),
+            "acked-after-checkpoint".to_string(),
+        ];
+        assert_eq!(db.get_points("docs", &ids).unwrap().len(), 3, "{boundary}");
+        assert_eq!(
+            db.get_points("gone", &["reborn".to_string()])
+                .unwrap()
+                .len(),
+            1,
+            "{boundary}"
+        );
+        drop(db);
+    }
+    {
+        let db = Db::open(&data).unwrap();
+        db.upsert("docs", vec![point("after-crashes")]).unwrap();
+        assert!(db.shutdown(deadline()).audit_flushed);
+    }
+    audit::verify_hash_chain(&data).unwrap();
+
+    // A changed byte before the cached boundary is never trusted: the open
+    // falls back to full verification, which refuses the broken chain.
+    let log = data.join("audit/audit.jsonl");
+    let mut bytes = fs::read(&log).unwrap();
+    let offset = bytes
+        .windows(b"embedded-system".len())
+        .position(|value| value == b"embedded-system")
+        .unwrap();
+    bytes[offset] = b'X';
+    fs::write(&log, &bytes).unwrap();
+    assert!(Db::open(&data).is_err());
+}
+
 fn child_mode(expected: &str) -> bool {
     std::env::var(CHILD_MODE).is_ok_and(|mode| mode == expected)
 }

@@ -10,6 +10,27 @@ impl MutableGraphState {
         self.sealed_ledger.contains(id)
     }
 
+    /// After a compacted ledger is attached: retire live retry records whose
+    /// EdgeIds compaction physically removed, exactly as
+    /// `GraphRecoveryControl::capture_compacted` did for the published
+    /// catalog. Otherwise the next seal copies them into its catalog and
+    /// recovery validation rejects that generation as corrupt.
+    pub(crate) fn retire_compacted_idempotency(&mut self) -> Result<()> {
+        let mut retired = Vec::new();
+        for (key, result) in &self.idempotency {
+            for id in &result.edge_ids {
+                if !self.contains_edge_id(*id)? {
+                    retired.push(key.clone());
+                    break;
+                }
+            }
+        }
+        for key in retired {
+            self.idempotency.remove(&key);
+        }
+        Ok(())
+    }
+
     pub(super) fn attach_sealed_ledger(
         &mut self,
         pin: crate::graph_generation::ledger::SealedLedger,

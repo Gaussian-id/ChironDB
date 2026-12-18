@@ -1224,7 +1224,7 @@ impl Parser {
             "hnsw" => IndexMethod::Hnsw,
             "ivfflat" => {
                 return Err(unsupported(
-                    "ivfflat backend not supported v1; use `USING hnsw` or wait for RaBitQ (PC-1)",
+                    "CREATE INDEX USING ivfflat is unsupported; vector tables are indexed automatically",
                     "#index-am",
                 ));
             }
@@ -1329,7 +1329,12 @@ impl Parser {
             }
         }
         // FROM is required for our shapes (no SELECT without FROM).
-        self.expect_keyword("from")?;
+        if !self.consume_keyword("from") {
+            return Err(unsupported(
+                "SELECT without FROM (such as `SELECT 1`) is not supported; query a table",
+                "#select-shapes",
+            ));
+        }
         let table = self.parse_identifier()?;
         // Optional table alias: `FROM items a` or `FROM items AS a`. Aliases
         // are recorded only positionally — qualified column refs use the
@@ -1361,13 +1366,13 @@ impl Parser {
         if matches!(self.peek_ident(), Some(kw) if matches!(kw, "join" | "left" | "right" | "cross" | "inner" | "outer" | "full"))
         {
             return Err(unsupported(
-                "JOIN not supported in pgvector-compat mode; route relational queries to pgvector",
+                "JOIN is not supported on a pgvector-compatible vector table; native relational tables (no vector column) support joins",
                 "#joins",
             ));
         }
         if self.consume(&Token::Comma) {
             return Err(unsupported(
-                "JOIN not supported in pgvector-compat mode; route relational queries to pgvector",
+                "JOIN is not supported on a pgvector-compatible vector table; native relational tables (no vector column) support joins",
                 "#joins",
             ));
         }
@@ -1854,6 +1859,14 @@ mod tests {
         let e = err("SELECT * FROM a JOIN b ON a.id = b.id;");
         assert_eq!(e.sqlstate(), "0A000");
         assert_eq!(e.hint(), Some("#joins"));
+    }
+
+    #[test]
+    fn reject_select_without_from_names_the_shape() {
+        let e = err("SELECT 1;");
+        assert_eq!(e.sqlstate(), "0A000");
+        assert_eq!(e.hint(), Some("#select-shapes"));
+        assert!(e.to_string().contains("SELECT without FROM"), "{e}");
     }
 
     #[test]

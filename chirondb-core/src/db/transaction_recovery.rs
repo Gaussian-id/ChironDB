@@ -69,33 +69,79 @@ pub(super) fn recover_transaction_storage_projections_after(
     root: &Path,
     frontier: u64,
 ) -> Result<()> {
+    // The repair pass does not revisit decisions a legacy checkpoint proved
+    // complete (evicted with both projections). For those its only check was
+    // that the target store directory still exists; preflight already
+    // requires the WAL of every catalog collection.
+    let skip = journal.completed_checkpoint_frontier()?;
+    // Incarnations need the newest catalog change of every name, however
+    // old. A legacy checkpoint carries those through a prefix; only newer
+    // decisions are read again.
+    let cached = if frontier == 0 {
+        journal.catalog_incarnations()?
+    } else {
+        None
+    };
+    let through = cached.as_ref().map_or(0, |cached| cached.through);
+    let scanned_through = journal.max_committed_sequence()?;
+    let mut newest = std::collections::BTreeMap::<String, (u64, bool)>::new();
     let mut incarnations = Incarnations::new(journal.dir())?;
     incarnations.disk.insert_batch(|batch| {
-        journal.for_each_recovery_after(
+        for (name, sequence, created) in cached.iter().flat_map(|cached| &cached.newest) {
+            batch.insert(
+                &incarnation_key(name, Some(*sequence))?,
+                &Incarnation {
+                    sequence: *sequence,
+                    created: *created,
+                },
+            )?;
+            newest.insert(name.clone(), (*sequence, *created));
+        }
+        journal.for_each_recovery_skipping(
             frontier,
+            through,
             |decision| {
-                if let Some(change) = decision.catalog {
+                if let Some(change) = decision.catalog
+                    && decision.commit_sequence > through
+                {
+                    let created = matches!(
+                        change,
+                        crate::transaction_journal::CatalogChange::Create { .. }
+                    );
                     let key = incarnation_key(change.name(), Some(decision.commit_sequence))?;
                     batch.insert(
                         &key,
                         &Incarnation {
                             sequence: decision.commit_sequence,
-                            created: matches!(
-                                change,
-                                crate::transaction_journal::CatalogChange::Create { .. }
-                            ),
+                            created,
                         },
                     )?;
+                    if decision.commit_sequence <= scanned_through {
+                        newest.insert(
+                            change.name().to_owned(),
+                            (decision.commit_sequence, created),
+                        );
+                    }
                 }
                 Ok(false)
             },
             |_| unreachable!("metadata pass never selects a body"),
         )
     })?;
+    if frontier == 0 {
+        journal.set_catalog_incarnations(crate::transaction_journal::CatalogIncarnations {
+            through: scanned_through,
+            newest: newest
+                .into_iter()
+                .map(|(name, (sequence, created))| (name, sequence, created))
+                .collect(),
+        })?;
+    }
 
     let applied = AppliedIndex::default();
-    journal.for_each_recovery_after(
+    journal.for_each_recovery_skipping(
         frontier,
+        skip,
         |decision| {
             if let TransactionTarget::Collection { name } = decision.target
                 && incarnations.retired(name, decision.commit_sequence)?
@@ -334,8 +380,13 @@ pub(super) fn recover_transaction_audit_projections_after(
     audit_writer: &Arc<audit::AuditWriter>,
     frontier: u64,
 ) -> Result<()> {
-    journal.for_each_recovery_after(
+    // Terminals of decisions through this frontier precede the boundary of
+    // the verified audit checkpoint: its prefix digest proved they are still
+    // in the log, so they are not looked up one by one again.
+    let skip = audit_writer.recovered_projected_through()?;
+    journal.for_each_recovery_skipping(
         frontier,
+        skip,
         |decision| {
             Ok(!decision.audit_projected
                 || !audit_writer.has_durable_transaction_projection(decision.transaction_id)?)

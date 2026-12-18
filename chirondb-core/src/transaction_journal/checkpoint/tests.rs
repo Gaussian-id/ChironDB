@@ -378,3 +378,106 @@ fn sigkill_during_cache_publication_preserves_every_acknowledged_decision() {
         assert_eq!(receipt.response.unwrap()["index"], 512);
     }
 }
+
+fn commit_legacy(journal: &TransactionJournal, index: u64) -> CommittedTransaction {
+    journal
+        .commit(
+            TransactionTarget::Collection {
+                name: "docs".into(),
+            },
+            WalEntry::DeleteBatch {
+                ids: vec![format!("row-{index}")],
+            },
+            TransactionAudit::mutation("delete", Some("docs"), &context(), Value::Null),
+        )
+        .unwrap()
+}
+
+fn visited(journal: &TransactionJournal, skip: u64) -> Vec<u64> {
+    let mut sequences = Vec::new();
+    journal
+        .for_each_recovery_skipping(
+            0,
+            skip,
+            |decision| {
+                sequences.push(decision.commit_sequence);
+                Ok(false)
+            },
+            |_| unreachable!(),
+        )
+        .unwrap();
+    sequences
+}
+
+#[test]
+fn legacy_checkpoint_frontier_skips_only_completed_evicted_decisions() {
+    let _isolated = crate::failpoint::isolate_from_env_failpoints();
+    let root = tempfile::tempdir().unwrap();
+    let journal = TransactionJournal::open(root.path()).unwrap();
+    for index in 0..600 {
+        complete(&journal, &commit_legacy(&journal, index));
+    }
+    assert!(!journal.inner.lock().unwrap().state.authoritative);
+    journal.checkpoint_completed_frontier().unwrap();
+    let frontier = journal.completed_checkpoint_frontier().unwrap();
+    assert_eq!(frontier, journal.max_committed_sequence().unwrap());
+    // Committed but not projected when the process dies.
+    let pending = commit_legacy(&journal, 600);
+    drop(journal);
+
+    let journal = TransactionJournal::open(root.path()).unwrap();
+    // The reopened cache still proves the old prefix, not the pending one.
+    assert_eq!(journal.completed_checkpoint_frontier().unwrap(), frontier);
+    assert_eq!(visited(&journal, 0).len(), 601);
+    // Skipping offers only what the checkpoint cannot prove complete,
+    // including a live decision even when a caller passes a later bound.
+    assert_eq!(
+        visited(&journal, frontier),
+        [pending.prepare.commit_sequence]
+    );
+    assert_eq!(
+        visited(&journal, u64::MAX),
+        [pending.prepare.commit_sequence]
+    );
+    complete(&journal, &pending);
+}
+
+#[test]
+fn catalog_incarnations_round_trip_through_the_legacy_checkpoint() {
+    let _isolated = crate::failpoint::isolate_from_env_failpoints();
+    let root = tempfile::tempdir().unwrap();
+    let journal = TransactionJournal::open(root.path()).unwrap();
+    for index in 0..600 {
+        complete(&journal, &commit_legacy(&journal, index));
+    }
+    let through = journal.max_committed_sequence().unwrap();
+    let cached = CatalogIncarnations {
+        through,
+        newest: vec![("docs".into(), 7, true), ("gone".into(), 9, false)],
+    };
+    journal.set_catalog_incarnations(cached).unwrap();
+    // No new decision since the last publication: incarnations alone
+    // still make the checkpoint worth republishing.
+    journal.checkpoint_completed_frontier().unwrap();
+    drop(journal);
+    let journal = TransactionJournal::open(root.path()).unwrap();
+    let loaded = journal.catalog_incarnations().unwrap().unwrap();
+    assert_eq!(loaded.through, through);
+    assert_eq!(
+        loaded.newest,
+        [
+            ("docs".to_string(), 7, true),
+            ("gone".to_string(), 9, false)
+        ]
+    );
+
+    // Too large a set is not cached, and the next open recomputes it.
+    let huge = CatalogIncarnations {
+        through,
+        newest: (0..INCARNATION_CACHE_BYTES / 8)
+            .map(|index| (format!("collection-{index}"), index as u64, true))
+            .collect(),
+    };
+    journal.set_catalog_incarnations(huge).unwrap();
+    assert!(journal.catalog_incarnations().unwrap().is_none());
+}

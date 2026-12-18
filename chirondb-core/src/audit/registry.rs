@@ -18,6 +18,103 @@ const PENDING: usize = 32;
 // Two was the old bound (one flushing, one filling) that stalled appends for
 // a large merge's whole duration.
 const _: () = assert!(PENDING * DELTA >= 16 * 1024);
+/// Open intents tracked between checkpoints. More than this falls back to a
+/// full orphan scan on the next open, so memory stays bounded.
+pub(super) const OPEN_INTENTS: usize = 4096;
+/// Slots admitted before any intent is open; more are admitted as needed.
+const OPEN_INTENT_SLOTS: usize = 32;
+
+type IntentDigest = [u8; 32];
+fn intent_digest(id: &str) -> IntentDigest {
+    Sha256::digest(id.as_bytes()).into()
+}
+
+/// Operation IDs with an open intent, as sorted digests. The writer holds
+/// this for its lifetime, so its charge follows the number of intents open at
+/// once instead of reserving [`OPEN_INTENTS`] slots from a small pool.
+#[derive(Debug)]
+struct OpenIntents {
+    digests: Vec<IntentDigest>,
+    // Last: the digests drop before their reservation.
+    memory: MetadataCharge,
+}
+impl OpenIntents {
+    fn new(memory: MetadataCharge) -> Result<Self> {
+        let mut open = Self {
+            digests: Vec::new(),
+            memory,
+        };
+        if !open.grow(OPEN_INTENT_SLOTS)? {
+            return Err(GaussError::ResourceExhausted(
+                "audit open-intent allocation failed".into(),
+            ));
+        }
+        Ok(open)
+    }
+    /// Admit the new storage while the old is still alive, then move. The
+    /// first [`OPEN_INTENT_SLOTS`] are admitted like a request; more only
+    /// while the pool stays at most a quarter full, because tracking merely
+    /// speeds up the next open. `false`: the pool or allocator refused.
+    fn grow(&mut self, slots: usize) -> Result<bool> {
+        let bytes = |slots: usize| (slots * size_of::<IntentDigest>()) as u64;
+        let held = bytes(self.digests.capacity());
+        if slots <= OPEN_INTENT_SLOTS {
+            self.memory.prepare(held + bytes(slots))?;
+        } else if !self.memory.grow_while_idle(held + bytes(slots)) {
+            return Ok(false);
+        }
+        let mut digests = Vec::new();
+        if digests.try_reserve_exact(slots).is_err() {
+            self.memory.reduce(held);
+            return Ok(false);
+        }
+        // `insert` fills `capacity()` slots; only `slots` are charged.
+        debug_assert_eq!(digests.capacity(), slots);
+        digests.append(&mut self.digests);
+        self.digests = digests;
+        self.memory.reduce(bytes(slots));
+        Ok(true)
+    }
+    /// Make room for one more intent. `false`: the set is full, or the pool
+    /// or allocator refused to grow it. An explicit cancel stays an error; a
+    /// passed deadline only stops tracking.
+    fn reserve(&mut self) -> Result<bool> {
+        let open = self.digests.len();
+        if open >= OPEN_INTENTS {
+            return Ok(false);
+        }
+        if open < self.digests.capacity() {
+            return Ok(true);
+        }
+        match self.grow((open * 2).clamp(OPEN_INTENT_SLOTS, OPEN_INTENTS)) {
+            Err(GaussError::ResourceExhausted(_)) => Ok(false),
+            grown => grown,
+        }
+    }
+    /// Never allocates; `false` when [`Self::reserve`] left no room.
+    fn insert(&mut self, id: &str) -> bool {
+        let digest = intent_digest(id);
+        match self.digests.binary_search(&digest) {
+            Ok(_) => true,
+            Err(_) if self.digests.len() == self.digests.capacity() => false,
+            Err(index) => {
+                self.digests.insert(index, digest);
+                true
+            }
+        }
+    }
+    fn remove(&mut self, id: &str) {
+        if let Ok(index) = self.digests.binary_search(&intent_digest(id)) {
+            self.digests.remove(index);
+        }
+        // A burst's slots go back once nothing is open. Freeing never
+        // allocates; the next intent readmits the first slots.
+        if self.digests.is_empty() && self.digests.capacity() > OPEN_INTENT_SLOTS {
+            self.digests = Vec::new();
+            self.memory.reduce(0);
+        }
+    }
+}
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) struct Terminal {
     pub(super) operation_id: String,
@@ -72,6 +169,14 @@ pub(super) struct Registry {
     /// Delta storage beyond the two `_memory` admits: one per queued batch
     /// after the first.
     queued_memory: MetadataCharge,
+    /// Operation IDs whose newest intent was installed after the last point
+    /// where every older intent was known to be closed. `None`: unknown (no
+    /// such point, more than [`OPEN_INTENTS`] open, or memory for them was
+    /// refused), and orphan recovery must scan every recorded intent.
+    open_intents: Option<OpenIntents>,
+    /// Journal commit frontier whose audit terminals the verified checkpoint
+    /// prefix holds; 0 without a checkpoint.
+    pub(super) projected_through: u64,
     #[cfg(test)]
     pub(super) recovery_decoded_records: u64,
 }
@@ -91,6 +196,8 @@ impl Registry {
         }
         let path = audit_log_path(root);
         let queued_memory = memory.empty_in_same_pool();
+        // Optional tracking: refused memory only means a full orphan scan.
+        let open_intents = OpenIntents::new(memory.empty_in_same_pool()).ok();
         let mut registry = Self {
             // Rebuilt from the verified log on every start: scratch, not fsynced.
             disk: Some(DiskMap::scratch(path.parent().expect("audit parent"))?),
@@ -99,6 +206,8 @@ impl Registry {
             spare,
             _memory: memory,
             queued_memory,
+            open_intents,
+            projected_through: 0,
             #[cfg(test)]
             recovery_decoded_records: 0,
         };
@@ -107,6 +216,21 @@ impl Registry {
             .transpose()?
             .flatten();
         let cached = checkpoint::recover(&mut registry, root, journal)?;
+        if let Some(c) = cached.as_deref() {
+            // Trust the frontier only for the same journal history.
+            if c.projected_through != 0
+                && let Some(journal) = journal
+                && c.projected_id.is_some()
+                && journal.committed_decision_at(c.projected_through)? == c.projected_id
+            {
+                registry.projected_through = c.projected_through;
+            }
+            if !c.intents_closed {
+                registry.open_intents = None;
+            }
+        } else {
+            registry.open_intents = None;
+        }
         let mut decoded = 0_u64;
         let (hash, sequence) =
             scan_verified_from(root, None, cached.as_deref(), |value, sequence| {
@@ -159,6 +283,12 @@ impl Registry {
             .try_fold(1024_u64, |total, bytes| total.checked_add(bytes as u64))
             .ok_or_else(|| invalid("audit registry metadata overflow"))?;
             memory.prepare(bytes)?;
+            // Grow before the durable append; installation cannot.
+            if let Some(open) = &mut self.open_intents
+                && !open.reserve()?
+            {
+                self.forget_open_intents();
+            }
             Entry::Intent(Intent {
                 category: category.into(),
                 operation: operation.into(),
@@ -204,8 +334,35 @@ impl Registry {
         if self.delta.len() == DELTA {
             return Err(invalid("audit registry delta is full"));
         }
+        if let Some(open) = &mut self.open_intents {
+            match &*entry {
+                Entry::Intent(value) => {
+                    if !open.insert(&value.operation_id) {
+                        self.forget_open_intents();
+                    }
+                }
+                Entry::Terminal(value) => open.remove(&value.operation_id),
+            }
+        }
         self.delta.push(entry);
         Ok(())
+    }
+    /// Every recorded intent is closed: none was left open since the last
+    /// closed point. A checkpoint carrying this skips the full orphan scan.
+    pub(super) fn intents_closed(&self) -> bool {
+        self.open_intents
+            .as_ref()
+            .is_some_and(|open| open.digests.is_empty())
+    }
+    /// Stop tracking until orphan recovery establishes the next closed point.
+    fn forget_open_intents(&mut self) {
+        if let Some(open) = self.open_intents.take() {
+            metrics::counter!("chirondb_audit_open_intent_tracking_stopped_total").increment(1);
+            tracing::warn!(
+                open = open.digests.len(),
+                "audit open-intent tracking stopped; the next orphan recovery scans every intent"
+            );
+        }
     }
     /// The disk map is owned by a running [`Flush`].
     pub(super) fn flush_running(&self) -> bool {
@@ -399,53 +556,254 @@ pub(super) fn validate(
 }
 
 pub(super) fn recover_orphans(writer: &AuditWriter) -> Result<()> {
-    let mut cursor = writer.idle_registry()?.registry.orphan_cursor()?;
-    let mut previous: Option<[u8; 33]> = None;
-    for record in &mut cursor {
-        let record = record?;
-        let key: [u8; 33] = record.key()[..33]
-            .try_into()
-            .map_err(|_| invalid("audit registry intent key"))?;
-        if previous == Some(key) {
-            continue;
-        }
-        previous = Some(key);
-        let intent = record.decode::<Entry>()?.try_map(|entry| match entry {
-            Entry::Intent(value)
-                if prefix(1, &value.operation_id) == key
-                    && record.key()[33..] == (!value.sequence).to_be_bytes() =>
-            {
-                Ok(value)
+    // With a known open set, every other recorded intent is closed: only
+    // these can be orphans. Otherwise scan every recorded intent.
+    // Taking the set leaves it unknown until this recovery completes.
+    let (candidates, mut full) = {
+        let mut state = writer.idle_registry()?;
+        match state.registry.open_intents.take() {
+            Some(open) => {
+                state.registry.flush()?;
+                (Some(open), None)
             }
-            _ => Err(invalid("audit registry intent binding changed")),
-        })?;
-        if writer
-            .idle_registry()?
-            .registry
-            .terminal(&intent.operation_id)?
-            .is_some()
-        {
-            continue;
+            None => (None, Some(state.registry.orphan_cursor()?)),
         }
-        writer.append(
-            &intent.category,
-            &intent.operation,
-            &intent.operation_id,
-            "interrupted",
-            intent.collection.as_deref(),
-            &intent.context,
-            Some("process_interrupted"),
-            Value::Null,
-            true,
-            false,
-        )?;
+    };
+    let mut candidates = candidates.iter().flat_map(|open| &open.digests);
+    let mut next_cursor = |full: &mut Option<Cursor>| -> Result<Option<Cursor>> {
+        if let Some(cursor) = full.take() {
+            return Ok(Some(cursor));
+        }
+        let Some(digest) = candidates.next() else {
+            return Ok(None);
+        };
+        let mut key = [1_u8; 33];
+        key[1..].copy_from_slice(digest);
+        Ok(Some(
+            writer
+                .idle_registry()?
+                .registry
+                .disk()?
+                .prefix_cursor(&key)?,
+        ))
+    };
+    let mut previous: Option<[u8; 33]> = None;
+    while let Some(mut cursor) = next_cursor(&mut full)? {
+        for record in &mut cursor {
+            let record = record?;
+            let key: [u8; 33] = record.key()[..33]
+                .try_into()
+                .map_err(|_| invalid("audit registry intent key"))?;
+            if previous == Some(key) {
+                continue;
+            }
+            previous = Some(key);
+            let intent = record.decode::<Entry>()?.try_map(|entry| match entry {
+                Entry::Intent(value)
+                    if prefix(1, &value.operation_id) == key
+                        && record.key()[33..] == (!value.sequence).to_be_bytes() =>
+                {
+                    Ok(value)
+                }
+                _ => Err(invalid("audit registry intent binding changed")),
+            })?;
+            if writer
+                .idle_registry()?
+                .registry
+                .terminal(&intent.operation_id)?
+                .is_some()
+            {
+                continue;
+            }
+            writer.append(
+                &intent.category,
+                &intent.operation,
+                &intent.operation_id,
+                "interrupted",
+                intent.collection.as_deref(),
+                &intent.context,
+                Some("process_interrupted"),
+                Value::Null,
+                true,
+                false,
+            )?;
+        }
     }
+    // Every recorded intent now has a terminal (or a newer terminal for its
+    // operation, which orphan recovery has always accepted as closed).
+    let mut state = writer.idle_registry()?;
+    let memory = state.registry._memory.empty_in_same_pool();
+    state.registry.open_intents = OpenIntents::new(memory).ok();
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn record(registry: &mut Registry, id: &str, outcome: &str, sequence: u64) {
+        registry.flush_if_full().unwrap();
+        let entry = if outcome == "intent" {
+            let value = serde_json::json!({"operation_id": id, "outcome": outcome});
+            registry.prepare(&value, sequence).unwrap().unwrap()
+        } else {
+            Owned::from_parts(
+                Entry::Terminal(Terminal {
+                    operation_id: id.into(),
+                    sequence,
+                    digest: [0; 32],
+                }),
+                MetadataCharge::default().into_reservation(),
+            )
+        };
+        registry.install(entry).unwrap();
+    }
+    fn tracking(root: &Path) -> Registry {
+        let (mut registry, _, _) = Registry::recover(root, None).unwrap();
+        // Without a checkpoint nothing is known about older intents.
+        assert!(!registry.intents_closed());
+        let memory = registry._memory.empty_in_same_pool();
+        registry.open_intents = Some(OpenIntents::new(memory).unwrap());
+        registry
+    }
+
+    #[test]
+    fn open_intent_set_tracks_terminals_and_degrades_to_unknown_when_full() {
+        let _isolated = crate::failpoint::isolate_from_env_failpoints();
+        let root = tempfile::tempdir().unwrap();
+        // Its own idle pool: growth past the first slots needs one.
+        crate::relational::wal_decode::with_test_storage_pool(64 * 1024 * 1024, |_| {
+            let mut registry = tracking(root.path());
+            assert!(registry.intents_closed());
+            record(&mut registry, "a", "intent", 1);
+            assert!(!registry.intents_closed());
+            record(&mut registry, "a", "success", 2);
+            assert!(registry.intents_closed());
+            let full = OPEN_INTENTS as u64;
+            for index in 0..full {
+                record(&mut registry, &format!("op-{index}"), "intent", 3 + index);
+            }
+            // Full, not overflowed: every one is tracked, and closing all of
+            // them in another order leaves nothing open.
+            let open = registry.open_intents.as_ref().unwrap();
+            assert_eq!(open.digests.len(), OPEN_INTENTS);
+            for index in (0..full).rev() {
+                assert!(!registry.intents_closed());
+                let sequence = 3 + full + index;
+                record(&mut registry, &format!("op-{index}"), "success", sequence);
+            }
+            assert!(registry.intents_closed());
+            for index in 0..=full {
+                let sequence = 3 + 2 * full + index;
+                record(&mut registry, &format!("re-{index}"), "intent", sequence);
+            }
+            assert!(registry.open_intents.is_none());
+            record(&mut registry, "re-0", "success", 4 * full);
+            assert!(!registry.intents_closed());
+        });
+    }
+
+    /// Tracking only speeds up the next open: when the pool cannot admit more
+    /// of it, the audited intent still goes through and the set is unknown.
+    #[test]
+    fn refused_open_intent_growth_never_refuses_the_audited_intent() {
+        let _isolated = crate::failpoint::isolate_from_env_failpoints();
+        let root = tempfile::tempdir().unwrap();
+        let capacity = 4 * 1024 * 1024;
+        crate::relational::wal_decode::with_test_storage_pool(capacity, |used| {
+            let mut registry = tracking(root.path());
+            for index in 0..OPEN_INTENT_SLOTS as u64 {
+                record(&mut registry, &format!("op-{index}"), "intent", 1 + index);
+            }
+            assert!(registry.open_intents.is_some());
+            // Room for one more entry (about 1.1 KiB), not for 64 slots.
+            let mut pressure = MetadataCharge::default();
+            pressure.prepare(capacity - used() - 1700).unwrap();
+            record(&mut registry, "one-more", "intent", 100);
+            assert!(registry.open_intents.is_none());
+            assert!(!registry.intents_closed());
+            drop(pressure);
+            drop(registry);
+            assert_eq!(used(), 0);
+        });
+    }
+
+    fn tracked_slots(registry: &Registry) -> (usize, u64) {
+        let open = registry.open_intents.as_ref().unwrap();
+        (open.digests.capacity(), open.memory.bytes())
+    }
+
+    /// Every slot is charged as it grows, and a burst's extra slots go back
+    /// to the pool once nothing is open.
+    #[test]
+    fn open_intent_growth_charges_its_slots_and_returns_them_after_a_burst() {
+        let _isolated = crate::failpoint::isolate_from_env_failpoints();
+        let root = tempfile::tempdir().unwrap();
+        let slot = size_of::<IntentDigest>() as u64;
+        crate::relational::wal_decode::with_test_storage_pool(64 * 1024 * 1024, |_| {
+            let mut registry = tracking(root.path());
+            assert_eq!(tracked_slots(&registry), (32, 32 * slot));
+            for index in 0..65 {
+                record(&mut registry, &format!("op-{index}"), "intent", 1 + index);
+            }
+            assert_eq!(tracked_slots(&registry), (128, 128 * slot));
+            for index in 0..65 {
+                record(
+                    &mut registry,
+                    &format!("op-{index}"),
+                    "success",
+                    100 + index,
+                );
+            }
+            assert!(registry.intents_closed());
+            assert_eq!(tracked_slots(&registry), (0, 0));
+            record(&mut registry, "again", "intent", 200);
+            assert_eq!(tracked_slots(&registry), (32, 32 * slot));
+        });
+    }
+
+    /// Past the first slots, tracking only speeds up the next open, so it
+    /// grows only in an idle pool and never takes memory a request needs.
+    #[test]
+    fn open_intent_growth_stays_out_of_a_busy_pool() {
+        let _isolated = crate::failpoint::isolate_from_env_failpoints();
+        let root = tempfile::tempdir().unwrap();
+        let capacity = 4 * 1024 * 1024;
+        crate::relational::wal_decode::with_test_storage_pool(capacity, |used| {
+            let mut registry = tracking(root.path());
+            for index in 0..OPEN_INTENT_SLOTS as u64 {
+                record(&mut registry, &format!("op-{index}"), "intent", 1 + index);
+            }
+            // A quarter full: plenty of room left, but none of it for tracking.
+            let mut busy = MetadataCharge::default();
+            busy.prepare(capacity / 4 - used()).unwrap();
+            record(&mut registry, "one-more", "intent", 100);
+            assert!(registry.open_intents.is_none());
+            drop(busy);
+            drop(registry);
+            assert_eq!(used(), 0);
+        });
+    }
+
+    /// An idle writer holds its whole footprint for the process lifetime, so
+    /// a small profile's storage pool must not pay for intents nobody opened.
+    #[test]
+    fn idle_writer_charges_small_storage_pools_only_its_deltas() {
+        let _isolated = crate::failpoint::isolate_from_env_failpoints();
+        let root = tempfile::tempdir().unwrap();
+        // The storage pool of an 8 MiB SQL pool.
+        crate::relational::wal_decode::with_test_storage_pool(4 * 1024 * 1024, |used| {
+            let writer = AuditWriter::open(root.path()).unwrap();
+            let deltas = (std::mem::size_of::<Owned<Entry>>() * DELTA * 2) as u64;
+            assert!(
+                used() <= deltas + 16 * 1024,
+                "idle audit writer holds {} bytes, its deltas are {deltas}",
+                used()
+            );
+            drop(writer);
+            assert_eq!(used(), 0);
+        });
+    }
+
     #[test]
     fn historical_registry_uses_bounded_delta_and_releases_runs_and_admission() {
         let root = tempfile::tempdir().unwrap();

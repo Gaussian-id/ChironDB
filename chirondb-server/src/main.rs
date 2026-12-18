@@ -176,6 +176,8 @@ struct Args {
     /// `grouped`), `grouped` otherwise.
     #[arg(long, value_enum)]
     audit_read_ack: Option<AuditReadAck>,
+    /// TOML config file. Command-line flags override its values; it overrides
+    /// environment variables such as CHIRONDB_DATA_DIR.
     #[arg(long)]
     config: Option<PathBuf>,
     #[arg(long)]
@@ -664,7 +666,22 @@ async fn async_main() -> anyhow::Result<()> {
     let secure_profile =
         initialized_installation || public_listener && !config.allow_insecure_non_loopback;
     if secure_profile && tenant_enforcement != TenantEnforcement::Enforced {
-        bail!("production listeners require --tenant-enforcement enforced after tenant migration");
+        if initialized_installation {
+            bail!(
+                "production listeners require --tenant-enforcement enforced after tenant migration (this installation is initialized)"
+            );
+        }
+        bail!(
+            "production listeners require --tenant-enforcement enforced after tenant migration: \
+             a listener is not on loopback (HTTP {}, gRPC {}, wire {}). A non-loopback listener \
+             also needs TLS, API credentials, RBAC with stable principal IDs and an external \
+             encryption keyring (docs/HTTP_API.md). For local development only, listen on \
+             127.0.0.1 or set CHIRONDB_ALLOW_INSECURE_NON_LOOPBACK=true \
+             (--allow-insecure-non-loopback)",
+            config.listen_http,
+            config.listen_grpc,
+            config.listen_wire
+        );
     }
     let read_ack = audit_read_ack(audit_read_ack_mode, secure_profile)?;
     if secure_profile && config.cluster.is_some() {
@@ -1263,8 +1280,9 @@ fn effective_config(args: Args) -> anyhow::Result<EffectiveConfig> {
         Some(path) => {
             let raw = std::fs::read_to_string(path)
                 .with_context(|| format!("failed to read config {}", path.display()))?;
-            toml::from_str::<FileConfig>(&raw)
-                .with_context(|| format!("failed to parse config {}", path.display()))?
+            toml::from_str::<FileConfig>(&raw).with_context(|| {
+                format!("failed to parse config {} (TOML expected)", path.display())
+            })?
         }
         None => FileConfig::default(),
     };

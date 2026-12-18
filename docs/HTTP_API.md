@@ -178,6 +178,16 @@ request is the transaction boundary. DDL must be the only statement in its
 request; multiple DML and read statements commit atomically. Mutating requests
 always use the durable transaction journal and return a `transaction_id`.
 
+Create the table first (DDL goes in its own request):
+
+```bash
+curl --fail http://127.0.0.1:7401/v1/sql \
+  -H 'content-type: application/json' \
+  -d '{"statements": [{"sql": "CREATE TABLE documents (id UUID PRIMARY KEY, title TEXT)", "parameters": []}]}'
+```
+
+Then write to it:
+
 ```bash
 curl --fail http://127.0.0.1:7401/v1/sql \
   -H 'content-type: application/json' \
@@ -388,7 +398,12 @@ and DELETE predicates support comparisons, `AND`/`OR`/`NOT`, `IS NULL`,
 `IN`/`NOT IN`, `BETWEEN`/`NOT BETWEEN`, and bare BOOLEAN columns with SQL
 three-valued logic. CHECK constraints use the same NULL rules. SELECT also supports bounded
 `INNER/LEFT` equijoins, projection, `SELECT DISTINCT`, `GROUP BY`, `HAVING`, `COUNT`, `SUM`,
-`AVG`, `MIN`, `MAX`, `ORDER BY`, `LIMIT/OFFSET`, and `EXPLAIN`. Aggregates
+`AVG`, `MIN`, `MAX`, `ORDER BY`, `LIMIT/OFFSET`, and `EXPLAIN`. `GROUP BY`
+accepts columns, computed expressions, output aliases (`GROUP BY minute`) and
+one-based output positions (`GROUP BY 1, 2`). As in PostgreSQL, a name that is
+also an input column groups by that column. `SELECT DISTINCT ON (col, ...)`
+keeps the first row of each key in `ORDER BY` order. Its keys must be columns,
+and they must lead the `ORDER BY`. Aggregates
 ignore NULL except `COUNT(*)`; an ungrouped aggregate over no rows returns one
 row with count zero and the other aggregates NULL. Integer `SUM` rejects on
 64-bit overflow and `AVG` returns double precision. `ORDER BY` accepts source
@@ -413,6 +428,13 @@ aggregates:
   `replace`, `concat` and `||`;
 - NULL handling: `COALESCE`, `NULLIF`, `GREATEST`, `LEAST`, `IS [NOT] NULL`;
 - `CASE WHEN ... THEN ... ELSE ... END` and the simple `CASE x WHEN ...` form;
+- time: `time_bucket('<n> <unit>', ts)` as in TimescaleDB. It returns the
+  start of the bucket containing `ts`, with buckets aligned to Monday
+  2000-01-03 00:00 UTC. Widths use fixed units, from microseconds to weeks;
+  month and year widths are rejected. `TIMESTAMPTZ` literals and text
+  parameters accept RFC 3339 (`2016-01-01T08:00:00Z`). They also accept
+  PostgreSQL's text form (`2016-01-01 08:00:00 +0000`,
+  `2016-01-01 15:00:00+07`), which is converted to UTC;
 - arithmetic `+ - * / %` (integer overflow and division by zero are errors;
   integer meets float as float), `abs`, unary minus;
 - `[NOT] LIKE` / `[NOT] ILIKE` with `%`, `_` and `ESCAPE` (backslash by
@@ -603,7 +625,8 @@ or explicit `ALL`. A DISTINCT aggregate is bounded to 100,000 unique typed
 values and returns `resource_exhausted` rather than growing without limit.
 `COUNT(DISTINCT *)` is rejected; callers must name a column.
 
-Unsupported syntax is rejected before commit. `DISTINCT ON`, `FILTER`,
+Unsupported syntax is rejected before commit. `DISTINCT ON` over expressions or
+aggregates, `FILTER`,
 window/ordered aggregates, HAVING expressions outside projected group or
 aggregate outputs, expression evaluation beyond the listed predicate and
 upsert-expression subsets, tuple assignment in `DO UPDATE`, correlated/recursive

@@ -129,6 +129,9 @@ impl<W> GatedWriter<W> {
             fatal: None,
         }
     }
+    pub(super) fn get_ref(&self) -> &W {
+        &self.inner
+    }
 }
 
 fn audit_unavailable_frame() -> Vec<u8> {

@@ -150,6 +150,34 @@ fn atomic_batch_retries_and_restart_preserve_ordered_edge_ids() {
     assert_eq!(examined(&db), 49, "retry resurrected a removed edge");
 }
 
+/// Soak regression (Week 3, 10,998 mutations): compaction physically drops
+/// a deleted edge from the ledger and retires its retry record on disk, but
+/// the live graph kept that record. The next seal copied it into its recovery
+/// catalog and candidate validation rejected the generation as corrupt.
+#[test]
+fn compaction_after_compacted_away_idempotent_edge_keeps_sealing() {
+    let root = tempfile::tempdir().unwrap();
+    let scope = TenantScope::tenant("writer", "acme");
+    let db = seed(root.path());
+    // The soak replaces an edge created with a per-edge idempotency key.
+    let replaced = RelateRequest {
+        idempotency_key: Some("replaced-edge".into()),
+        ..edge("b", 0)
+    };
+    let first = db.relate_scoped("docs", replaced, true, &scope).unwrap();
+    db.unrelate_scoped("docs", &first.edge_id, true, &scope)
+        .unwrap();
+    db.relate_scoped("docs", edge("b", 1), true, &scope)
+        .unwrap();
+    db.compact_collection("docs").unwrap();
+    // Any later write gives the next compaction a WAL prefix to seal.
+    db.relate_scoped("docs", edge("b", 2), true, &scope)
+        .unwrap();
+    db.compact_collection("docs")
+        .expect("seal after compaction must not resurrect a retired retry record");
+    assert_eq!(examined(&db), 2);
+}
+
 #[test]
 fn replay_rechecks_namespace_permissions_after_compaction() {
     let root = tempfile::tempdir().unwrap();

@@ -468,9 +468,12 @@ impl Iterator for DiskIndexEntries {
     }
 }
 
-/// Verify every stored projection against its row, then check cardinality to
-/// detect omissions. Sorted merge guarantees unique keys, so valid membership
-/// plus equal cardinality proves equality without materializing either set.
+/// Re-project the rows in one sequential scan, sort that projection, and
+/// require the stored runs to yield exactly the same records in the same
+/// order. Equal keys bind index ID, values, row ID and version start; equal
+/// values bind the version end. Missing, extra or altered records all fail.
+/// A per-record row lookup instead cost one random locator seek and row-frame
+/// read per index entry (CREATE INDEX on 100k rows read 25M segment records).
 pub(super) fn validate_projection(
     table: &TableState,
     directory: &Path,
@@ -478,71 +481,28 @@ pub(super) fn validate_projection(
     snapshot: u64,
 ) -> Result<()> {
     let physical = catalog_index_owners(&table.definition).collect::<BTreeMap<_, _>>();
-    let mut actual = 0_u64;
+    let expected =
+        checkpoint::sort::project(table, directory, SegmentKind::Index, snapshot, false)?
+            .into_reader()?;
+    let mut expected = expected.cursor();
     for record in runs::RunMerge::open(directory, SegmentKind::Index, references)? {
         check_sql_cancelled()?;
         let record = record?;
-        let (_, persisted) = decode_index_record(&record.key, &record.value, snapshot)?;
+        decode_index_record(&record.key, &record.value, snapshot)?;
         if !record.key.starts_with(b"IK\x01") {
             return Err(invalid("unsupported physical index key"));
         }
         let id = u64::from_be_bytes(record.key[3..11].try_into().expect("checked key length"));
-        let columns = physical
-            .get(&id)
-            .ok_or_else(|| invalid("index projection references an unknown index"))?;
-        let versions = table
-            .rows
-            .get(&persisted.row_id)?
-            .ok_or_else(|| invalid("index projection references a missing row"))?;
-        let version = versions
-            .iter()
-            .find(|version| version.begin == persisted.begin)
-            .filter(|version| version.end == persisted.end)
-            .ok_or_else(|| invalid("index projection references an unknown row version"))?;
-        let values = columns
-            .iter()
-            .map(|column| {
-                let position = column_index(&table.definition, column)?;
-                Ok((
-                    &table.definition.columns[position].data_type,
-                    &version.values[position],
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if values
-            .iter()
-            .any(|(_, value)| matches!(value, RelationalValue::Null))
-            || encode_index_key_v1(id, &values, persisted.row_id, version.begin)? != record.key
-        {
-            return Err(invalid("index segment projection is inconsistent"));
+        if !physical.contains_key(&id) {
+            return Err(invalid("index projection references an unknown index"));
         }
-        actual = actual.checked_add(1).ok_or_else(sql_overloaded)?;
-    }
-    let positions = physical
-        .values()
-        .map(|columns| {
-            columns
-                .iter()
-                .map(|column| column_index(&table.definition, column))
-                .collect::<Result<Vec<_>>>()
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut expected = 0_u64;
-    for row in table.rows.iter() {
-        check_sql_cancelled()?;
-        let (_, versions) = row?;
-        for version in versions.iter() {
-            for columns in &positions {
-                if columns
-                    .iter()
-                    .all(|index| !matches!(version.values[*index], RelationalValue::Null))
-                {
-                    expected = expected.checked_add(1).ok_or_else(sql_overloaded)?;
-                }
-            }
+        match expected.next().transpose()? {
+            Some(wanted) if wanted == record => {}
+            Some(_) => return Err(invalid("index segment projection is inconsistent")),
+            None => return Err(invalid("index segment projection cardinality mismatch")),
         }
     }
-    if actual != expected {
+    if expected.next().transpose()?.is_some() {
         return Err(invalid("index segment projection cardinality mismatch"));
     }
     Ok(())

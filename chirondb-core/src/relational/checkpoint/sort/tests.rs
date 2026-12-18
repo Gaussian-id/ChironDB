@@ -53,7 +53,7 @@ fn bounded_batches_and_binary_merges_match_an_independent_sort() {
         sorter.push(row).unwrap();
         assert!(sorter.levels.iter().flatten().count() <= 13);
     }
-    assert!(sorter.peak_rows <= BATCH_ROWS);
+    assert!(sorter.peak_rows <= MAX_BATCH_ROWS);
     assert!(sorter.peak_bytes <= sorter.byte_limit);
     assert!(sorter.serial > 2);
     expected.sort_by(|a, b| a.key.cmp(&b.key));
@@ -76,10 +76,10 @@ fn row_limit_and_oversized_single_record_are_handled_without_full_batches() {
     let directory = tempdir().unwrap();
     let mut sorter = Sorter::new(directory.path(), SegmentKind::Index, 1).unwrap();
     sorter.byte_limit = usize::MAX;
-    for id in (0..2050).rev() {
+    for id in (0..2 * MAX_BATCH_ROWS as u32 + 2).rev() {
         sorter.push(record(id, 1)).unwrap();
     }
-    assert_eq!(sorter.peak_rows, 1024);
+    assert_eq!(sorter.peak_rows, MAX_BATCH_ROWS);
     drop(sorter.finish().unwrap());
     assert_empty(directory.path());
     let mut sorter = Sorter::new(directory.path(), SegmentKind::Row, 1).unwrap();
@@ -324,6 +324,11 @@ fn killed_sort_preserves_the_checkpoint_and_replays_acknowledged_writes() {
             &path.join("paused"),
             &path.join("release"),
         );
+        // An idle pool lets one batch hold every row, and then nothing merges.
+        // A quarter-full pool keeps batches at BATCH_ROWS, so the sort merges.
+        let mut busy = memory::Charge::storage();
+        busy.prepare(crate::resource_profile::current().sql_pool_bytes / 8)
+            .unwrap();
         engine.checkpoint().unwrap();
         panic!("parent should terminate the paused sorter");
     }

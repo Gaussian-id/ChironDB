@@ -780,3 +780,58 @@ fn canonical_index_version_parser_accepts_exactly_serde_output() {
         );
     }
 }
+
+#[test]
+fn projection_validation_does_not_seek_rows() {
+    // Validation used to resolve each index record with a random row lookup:
+    // a locator seek through up to one sparse block plus the row frame. On
+    // checkpointed rows that cost ~128 segment records per index record.
+    let directory = tempdir().unwrap();
+    let engine = RelationalEngine::open(
+        directory.path(),
+        TransactionJournal::open(directory.path()).unwrap(),
+    )
+    .unwrap();
+    engine
+        .execute(request(
+            "CREATE TABLE records (id BIGINT PRIMARY KEY, bucket BIGINT NOT NULL)",
+        ))
+        .unwrap();
+    const ROWS: usize = 4_000;
+    let values = (0..ROWS)
+        .map(|i| format!("({i},{})", i % 100))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(request(&format!("INSERT INTO records VALUES {values}")))
+        .unwrap();
+    engine
+        .execute(request("CREATE INDEX records_bucket ON records (bucket)"))
+        .unwrap();
+    engine.checkpoint().unwrap();
+    drop(engine);
+    // Reopen so every row is read from its checkpointed segment.
+    let engine = RelationalEngine::open(
+        directory.path(),
+        TransactionJournal::open(directory.path()).unwrap(),
+    )
+    .unwrap();
+    let state = engine.state.read();
+    let table = &state.tables["records"];
+    assert!(table.rows.has_disk_base());
+    assert!(table.rows.checkpoint_delta().next().is_none());
+    let records = index_segment_records(table).unwrap();
+    assert_eq!(records.len(), 2 * ROWS);
+    let name = "projection.rseg";
+    let meta = write_segment(
+        &directory.path().join(name),
+        SegmentKind::Index,
+        state.sequence,
+        &records,
+    )
+    .unwrap();
+    let reference = segment_reference(name.into(), &meta);
+    super::rows::ROW_POINT_READS.with(|reads| reads.set(0));
+    validate_projection(table, directory.path(), &[reference], state.sequence).unwrap();
+    assert_eq!(super::rows::ROW_POINT_READS.with(|reads| reads.get()), 0);
+}

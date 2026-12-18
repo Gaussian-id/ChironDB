@@ -389,6 +389,26 @@ impl NamedV4Store {
             ordinal,
         )
     }
+
+    /// [`Self::vector_cow`] for a caller that only scores the row.
+    pub(crate) fn with_vector<R>(
+        &self,
+        ordinal: usize,
+        score: impl FnOnce(&[f32]) -> Result<R>,
+    ) -> Result<R> {
+        if ordinal >= self.ids.len() {
+            return Err(GaussError::InvalidRequest(
+                "vector ordinal out of range".into(),
+            ));
+        }
+        with_dense_row(
+            &self.vectors,
+            self.vector_encoding,
+            self.vector_dim,
+            ordinal,
+            score,
+        )
+    }
 }
 
 pub fn inspect_named_vector_storage(dir: &Path) -> Result<Vec<NamedVectorStorageStats>> {
@@ -685,6 +705,24 @@ impl V4Store {
                 read_dense_row(vectors, self.vector_encoding, self.vector_dim, ordinal)
             }
             PrimaryVectorStore::DiskAnn(diskann) => diskann.try_vector_admitted(ordinal),
+        }
+    }
+
+    /// [`Self::vector_cow`] for a caller that only scores the row.
+    pub(crate) fn with_vector<R>(
+        &self,
+        ordinal: usize,
+        score: impl FnOnce(&[f32]) -> Result<R>,
+    ) -> Result<R> {
+        match &self.vectors {
+            PrimaryVectorStore::Persistent(vectors) if ordinal < self.ids.len() => with_dense_row(
+                vectors,
+                self.vector_encoding,
+                self.vector_dim,
+                ordinal,
+                score,
+            ),
+            _ => score(&self.vector_cow(ordinal)?),
         }
     }
 
@@ -2142,14 +2180,7 @@ fn read_dense_row(
     dim: usize,
     ordinal: usize,
 ) -> Result<VectorRead<'_>> {
-    let invalid = || corrupt(vectors.path(), "sealed vector row range overflow");
-    let row_bytes = encoding.row_bytes(dim).ok_or_else(invalid)?;
-    let start = ordinal
-        .checked_mul(row_bytes)
-        .and_then(|offset| offset.checked_add(24))
-        .ok_or_else(invalid)?;
-    let end = start.checked_add(row_bytes).ok_or_else(invalid)?;
-    let row = vectors.read_range_admitted(start..end)?;
+    let row = vectors.read_range_admitted(dense_row_range(vectors, encoding, dim, ordinal)?)?;
     match encoding {
         DenseVectorEncoding::F32 => {
             if let Some(bytes) = row.borrowed_bytes() {
@@ -2168,20 +2199,107 @@ fn read_dense_row(
             }
         }
         DenseVectorEncoding::ScaledF16 => {
-            let scale = f32::from_le_bytes(row[..4].try_into().expect("validated scale width"));
-            if !scale.is_finite() || scale <= 0.0 {
-                return Err(corrupt(vectors.path(), "invalid sealed f16 decode scale"));
-            }
-            VectorRead::decode(
-                dim,
-                row[4..].chunks_exact(2).map(|bytes| {
-                    f16::from_bits(u16::from_le_bytes(bytes.try_into().expect("f16 width")))
-                        .to_f32()
-                        * scale
-                }),
-            )
+            let scale = scaled_f16_scale(vectors.path(), &row)?;
+            VectorRead::owned_with(dim, || {
+                let mut values = Vec::new();
+                values.try_reserve_exact(dim).map_err(|_| {
+                    GaussError::ResourceExhausted("decoded vector memory is full".into())
+                })?;
+                values.resize(dim, 0.0);
+                decode_scaled_f16(scale, &row[4..], &mut values);
+                Ok(values)
+            })
         }
     }
+}
+
+/// Byte range of row `ordinal` after the 24-byte vector file header.
+fn dense_row_range(
+    vectors: &encryption::PersistentFile,
+    encoding: DenseVectorEncoding,
+    dim: usize,
+    ordinal: usize,
+) -> Result<std::ops::Range<usize>> {
+    let invalid = || corrupt(vectors.path(), "sealed vector row range overflow");
+    let row_bytes = encoding.row_bytes(dim).ok_or_else(invalid)?;
+    let start = ordinal
+        .checked_mul(row_bytes)
+        .and_then(|offset| offset.checked_add(24))
+        .ok_or_else(invalid)?;
+    let end = start.checked_add(row_bytes).ok_or_else(invalid)?;
+    Ok(start..end)
+}
+
+fn scaled_f16_scale(path: &Path, row: &[u8]) -> Result<f32> {
+    let scale = f32::from_le_bytes(row[..4].try_into().expect("validated scale width"));
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(corrupt(path, "invalid sealed f16 decode scale"));
+    }
+    Ok(scale)
+}
+
+/// Decodes little-endian f16 components times `scale` into `out`, with the
+/// same result as converting each component and multiplying: the slice
+/// conversion is exact, and is vectorized where the CPU converts f16.
+fn decode_scaled_f16(scale: f32, halves: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(halves.len(), out.len() * 2);
+    // [1] Aligned little-endian bytes are already `f16` values.
+    let aligned = cfg!(target_endian = "little")
+        && halves.as_ptr().align_offset(std::mem::align_of::<f16>()) == 0;
+    if aligned {
+        // SAFETY: `f16` is a 2-byte `repr(transparent)` u16, the bytes are
+        // aligned for it, little-endian, and hold exactly `out.len()` values.
+        let values =
+            unsafe { std::slice::from_raw_parts(halves.as_ptr().cast::<f16>(), out.len()) };
+        half::slice::HalfFloatSliceExt::convert_to_f32_slice(values, out);
+    } else {
+        for (value, bytes) in out.iter_mut().zip(halves.chunks_exact(2)) {
+            *value = f16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]])).to_f32();
+        }
+    }
+    // [2] Apply the row scale after the exact conversion.
+    for value in out.iter_mut() {
+        *value *= scale;
+    }
+}
+
+/// Rows up to this width are decoded into a per-thread buffer for scoring.
+/// ponytail: fixed cap (16 KiB per searching thread, outside the storage
+/// pool); wider rows take the admitted allocation path.
+const SCORE_BUFFER_DIM: usize = 4096;
+
+thread_local! {
+    static SCORE_BUFFER: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Calls `score` with row `ordinal`. A scaled-f16 row is decoded into a
+/// reused per-thread buffer, so an exact rerank neither allocates nor
+/// charges the storage pool per candidate; other rows go through
+/// [`read_dense_row`].
+fn with_dense_row<R>(
+    vectors: &encryption::PersistentFile,
+    encoding: DenseVectorEncoding,
+    dim: usize,
+    ordinal: usize,
+    score: impl FnOnce(&[f32]) -> Result<R>,
+) -> Result<R> {
+    if encoding != DenseVectorEncoding::ScaledF16 || dim > SCORE_BUFFER_DIM {
+        return score(&read_dense_row(vectors, encoding, dim, ordinal)?);
+    }
+    // [1] Read and validate the row exactly as `read_dense_row` does.
+    let row = vectors.read_range_admitted(dense_row_range(vectors, encoding, dim, ordinal)?)?;
+    let scale = scaled_f16_scale(vectors.path(), &row)?;
+    SCORE_BUFFER.with(|buffer| {
+        // [2] A nested call (the buffer is in use) decodes its own row.
+        let Ok(mut buffer) = buffer.try_borrow_mut() else {
+            drop(row);
+            return score(&read_dense_row(vectors, encoding, dim, ordinal)?);
+        };
+        // [3] Decode into the reused buffer and score it in place.
+        buffer.resize(dim, 0.0);
+        decode_scaled_f16(scale, &row[4..], &mut buffer[..dim]);
+        score(&buffer[..dim])
+    })
 }
 
 fn read_ids_file(
@@ -2303,6 +2421,46 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn scored_f16_rows_match_elementwise_decode_bit_for_bit() {
+        // Rows of every f16 class (normal, subnormal, zero, negative), at an
+        // odd dimension so later rows start at an unaligned-for-f32 offset.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("scored-f16.gdx");
+        let (dim, rows, scale) = (101usize, 5usize, 0.371_f32);
+        let mut bytes = vec![0; 24];
+        let mut expected = Vec::new();
+        for row in 0..rows {
+            bytes.extend_from_slice(&scale.to_le_bytes());
+            for column in 0..dim {
+                let bits = ((row * 7919 + column * 104_729) % 0x7c00) as u16
+                    | if column % 3 == 0 { 0x8000 } else { 0 };
+                bytes.extend_from_slice(&bits.to_le_bytes());
+                expected.push(f16::from_bits(bits).to_f32() * scale);
+            }
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let file = encryption::PersistentFile::open(&path).unwrap();
+        for row in 0..rows {
+            let want = &expected[row * dim..(row + 1) * dim];
+            let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            let read = read_dense_row(&file, DenseVectorEncoding::ScaledF16, dim, row).unwrap();
+            assert_eq!(bits(&read), bits(want));
+            let scored = with_dense_row(&file, DenseVectorEncoding::ScaledF16, dim, row, |v| {
+                // A nested read while the per-thread buffer is borrowed.
+                let other = (row + 1) % rows;
+                let inner =
+                    with_dense_row(&file, DenseVectorEncoding::ScaledF16, dim, other, |w| {
+                        Ok(bits(w))
+                    })?;
+                assert_eq!(inner, bits(&expected[other * dim..(other + 1) * dim]));
+                Ok(bits(v))
+            })
+            .unwrap();
+            assert_eq!(scored, bits(want));
+        }
+    }
 
     #[test]
     fn decoded_f16_row_refuses_before_output_allocation_and_retains_success() {

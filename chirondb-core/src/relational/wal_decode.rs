@@ -88,6 +88,14 @@ impl MetadataCharge {
         check_sql_cancelled()?;
         self.0.prepare(bytes)
     }
+    /// Optionally grow to `bytes` while the pool stays at most a quarter full.
+    pub(crate) fn grow_while_idle(&mut self, bytes: u64) -> bool {
+        self.0.grow_while_idle(bytes)
+    }
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> u64 {
+        self.0.bytes()
+    }
     pub(crate) fn reduce(&mut self, bytes: u64) {
         assert!(bytes <= self.0.bytes(), "metadata reduction cannot grow");
         self.0

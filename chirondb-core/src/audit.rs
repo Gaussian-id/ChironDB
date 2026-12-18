@@ -506,9 +506,16 @@ impl AuditWriter {
         let Some(journal) = self.journal.as_deref() else {
             return Ok(());
         };
-        let Some(binding) = journal.audit_checkpoint_binding()? else {
-            return Ok(());
-        };
+        let binding = journal.audit_checkpoint_binding()?;
+        // Read before taking the writer lock (the journal never waits on it
+        // while holding its own). Every decision up to this frontier marked
+        // its audit projection after that terminal's append, which therefore
+        // precedes the boundary published below.
+        let projected_through = journal.completed_commit_frontier()?.unwrap_or(0);
+        let projected = (
+            projected_through,
+            journal.committed_decision_at(projected_through)?,
+        );
         let mut state = loop {
             crate::relational::check_sql_cancelled()?;
             match self.state.try_lock() {
@@ -546,7 +553,7 @@ impl AuditWriter {
             .parent()
             .and_then(Path::parent)
             .ok_or_else(|| invalid("audit root missing"))?;
-        checkpoint::publish(registry, root, binding, *sequence, previous_hash)
+        checkpoint::publish(registry, root, binding, *sequence, previous_hash, projected)
     }
 
     pub(crate) fn with_frozen_frontier<T>(
@@ -870,6 +877,18 @@ impl AuditWriter {
     /// The recovered hash chain was synchronized before these IDs were
     /// installed. If a live group is not yet durable, use the normal append
     /// path so duplicate detection waits for synchronization.
+    /// Journal commit frontier whose audit terminals the verified recovery
+    /// checkpoint holds (0 without one). Projection recovery need not look
+    /// each of those terminals up again.
+    pub(crate) fn recovered_projected_through(&self) -> Result<u64> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| invalid("audit writer lock poisoned"))?
+            .registry
+            .projected_through)
+    }
+
     pub(crate) fn has_durable_transaction_projection(
         &self,
         transaction_id: crate::transaction_journal::TransactionId,

@@ -422,8 +422,11 @@ fn sync_directory_impl(path: &Path) -> std::io::Result<()> {
 
     // Required to open a directory handle with CreateFileW.
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    // FlushFileBuffers needs write access: a read-only handle fails with
+    // "Access is denied. (os error 5)" and no data dir could open.
     std::fs::OpenOptions::new()
         .read(true)
+        .write(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?
         .sync_all()
@@ -646,6 +649,16 @@ mod tests {
             inject_once,
         },
     };
+
+    // Real directory sync on every platform; on Windows this failed with
+    // os error 5 until the handle had write access.
+    #[test]
+    fn a_new_directory_can_be_synced() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("data");
+        std::fs::create_dir(&dir).unwrap();
+        super::sync_directory_impl(&dir).unwrap();
+    }
 
     #[test]
     fn injected_copy_failure_does_not_publish_destination() {

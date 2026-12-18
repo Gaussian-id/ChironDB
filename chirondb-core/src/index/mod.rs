@@ -377,6 +377,21 @@ pub trait IndexBackend: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Candidate ids borrowed from a backend that keeps them resident, in the
+    /// same order and under the same contract as the owned
+    /// `try_candidate_ids_with_recall_target*` methods. `None`: not supported,
+    /// use those instead.
+    fn try_candidate_id_refs(
+        &self,
+        _query: &[f32],
+        _k: usize,
+        _ef_search: Option<usize>,
+        _filter: Option<&dyn FilterPredicate>,
+        _cancelled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<Result<Vec<&str>>> {
+        None
+    }
+
     /// Fallible candidate selection. Storage-backed implementations must override
     /// this adapter to propagate read failures; it preserves legacy implementations.
     fn try_candidate_ids_with_recall_target(

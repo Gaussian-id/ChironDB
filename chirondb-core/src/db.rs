@@ -1705,6 +1705,17 @@ impl Db {
             && wal_flushed
             && Instant::now() < deadline
             && self.checkpoint_common_frontier(deadline).is_ok();
+        // Optional restart cache: the next open skips decisions it proves
+        // complete. Failure leaves the journal authoritative and recovery full.
+        if background_drained
+            && wal_flushed
+            && Instant::now() < deadline
+            && let Err(error) = crate::relational::with_sql_deadline(deadline, || {
+                self.transaction_journal.checkpoint_completed_frontier()
+            })
+        {
+            tracing::warn!(%error, "transaction journal checkpoint was not published");
+        }
         let audit_flushed = Instant::now() < deadline
             && crate::relational::with_sql_deadline(deadline, || {
                 self.audit_writer.flush_and_shutdown()
@@ -7576,6 +7587,11 @@ impl Db {
                     mutable.acknowledge_seal(plan.graph_epoch, end_lsn);
                     mutable.install_compaction_tail_tombstones(tail_edge_tombstones);
                     mutable.attach_sealed_adjacency(Arc::clone(&published));
+                    // The manifest is already committed: keep the records on
+                    // a ledger read error and let the next seal report it.
+                    if let Err(error) = mutable.retire_compacted_idempotency() {
+                        tracing::warn!(%error, "could not retire compacted graph retry records");
+                    }
                 }
                 let new_searcher =
                     new_searcher.expect("validated searcher before graph publication");
@@ -8944,6 +8960,12 @@ impl Db {
                 .any(|collection| collection.read().security.is_some())
         {
             return Err(crate::security::SecurityError::Forbidden.into());
+        }
+        if !source.as_ref().exists() {
+            return Err(GaussError::InvalidRequest(format!(
+                "restore source {} does not exist",
+                source.as_ref().display()
+            )));
         }
         let source_catalog = read_catalog(source.as_ref())?;
         if !source_catalog.protected.is_empty() || source_catalog.installation.is_some() {
