@@ -1,7 +1,7 @@
 # Getting started with ChironDB
 
 Run ChironDB locally, write your first points, and try dense and hybrid search.
-This guide follows the `0.7.16` source tree and uses a small collection of
+This guide follows the `0.7.17` source tree and uses a small collection of
 demonstration vectors. Generate real embeddings in your application before
 sending them to ChironDB.
 
@@ -64,7 +64,7 @@ curl --fail --retry 15 --retry-connrefused --retry-delay 1 --retry-max-time 30 \
 Expected response:
 
 ```json
-{"status":"ok","version":"0.7.16"}
+{"status":"ok","version":"0.7.17"}
 ```
 
 By default, HTTP uses port `7401`, gRPC uses `7402`, and ChironWire plus the
@@ -135,7 +135,7 @@ to succeed; inspect startup with `docker logs chirondb` if needed.
 
 The repository's [Compose file](../docker-compose.yml) does the same in one
 command: `docker compose up -d` builds this checkout (the first build takes a
-while) and tags it `ghcr.io/gaussian-id/chirondb:0.7.16`. Once that image is
+while) and tags it `ghcr.io/gaussian-id/chirondb:0.7.17`. Once that image is
 published, `docker compose pull` fetches it instead. Available signed binaries will be listed on
 the [Releases page](https://github.com/Gaussian-id/ChironDB/releases); a source
 version number alone does not mean release artifacts have been published.
