@@ -152,11 +152,12 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
             .collect::<Vec<_>>();
+        // The rate-limited call is audited by its denial record alone.
         assert_eq!(
             rows.iter()
                 .filter(|r| r["operation"] == "grpc_authenticate")
                 .count(),
-            2
+            1
         );
         assert_eq!(
             rows.iter()

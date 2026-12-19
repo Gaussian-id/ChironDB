@@ -85,6 +85,17 @@ pub(crate) fn dispatch_sql<T>(f: impl FnOnce() -> T) -> T {
     leave_runtime(f)
 }
 
+/// Append a load-shed audit record. Grouped acknowledgement does not wait for
+/// its fsync; a durable profile does, and that wait must not park a runtime
+/// worker that admitted requests need to finish and release their permits.
+pub(crate) fn dispatch_shed_audit<T>(db: &crate::Db, f: impl FnOnce() -> T) -> T {
+    if db.audit_read_ack() == crate::audit::ReadAck::Durable {
+        leave_runtime(f)
+    } else {
+        f()
+    }
+}
+
 /// See "Long searches and the runtime" in the module docs.
 fn leave_runtime<T>(f: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current() {

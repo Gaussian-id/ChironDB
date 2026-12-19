@@ -95,8 +95,8 @@ async fn write_legacy_work_error<W: AsyncWrite + Unpin>(
             "server overloaded",
         )
     };
-    if db
-        .audit_access_event(
+    if crate::dispatch::dispatch_shed_audit(db, || {
+        db.audit_access_event(
             "resource",
             operation,
             outcome,
@@ -107,7 +107,8 @@ async fn write_legacy_work_error<W: AsyncWrite + Unpin>(
             None,
             Some(code),
         )
-        .is_err()
+    })
+    .is_err()
     {
         return write_audit_unavailable(writer).await;
     }

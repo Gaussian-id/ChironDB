@@ -58,9 +58,8 @@ impl SearchAdmission {
         }
         metrics::counter!("gaussdb_work_limited_requests_total", "transport" => "grpc")
             .increment(1);
-        pending
-            .db
-            .audit_access_event(
+        crate::dispatch::dispatch_shed_audit(&pending.db, || {
+            pending.db.audit_access_event(
                 "resource",
                 "grpc_work_limit",
                 "denied",
@@ -71,7 +70,8 @@ impl SearchAdmission {
                 pending.request_id.as_deref(),
                 Some("resource_exhausted"),
             )
-            .map_err(|_| Status::unavailable("audit unavailable"))?;
+        })
+        .map_err(|_| Status::unavailable("audit unavailable"))?;
         Err(Status::resource_exhausted("server overloaded"))
     }
 }

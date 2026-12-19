@@ -39,10 +39,10 @@ const AUDIT_GROUP_COMMIT_DELAY: Duration = Duration::from_millis(1);
 /// crash-loss window and memory pinned by a slow or stalled audit disk.
 pub const AUDIT_GROUPED_UNSYNCED_MAX: u64 = 1024;
 
-/// How a successful read request's audit records are acknowledged before its
-/// response is published. Mutations, authentication failures, authorization
-/// denials and every non-read event stay durable before their response in
-/// both modes; only callers of [`AuditReceipt::acknowledge_read`] consult it.
+/// How a successful read request's audit records, and load-shed denials, are
+/// acknowledged before the response is published. Mutations, authentication
+/// failures, authorization denials and every other event stay durable before
+/// their response in both modes.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ReadAck {
     /// Wait for the group-commit fsync covering the request's records.
@@ -1069,6 +1069,7 @@ impl AuditWriter {
     ///   ([`is_successful_access`], `durable == false`) under
     ///   [`ReadAck::Grouped`] does not wait, bounded by
     ///   [`AUDIT_GROUPED_UNSYNCED_MAX`] and failing closed after a sync error;
+    /// - a load-shed denial ([`is_load_shed`]) is acknowledged the same way;
     /// - everything else (denials, failures, admin and non-journaled
     ///   mutations, or reads under [`ReadAck::Durable`]) waits for an urgent
     ///   group fsync before the caller may respond.
@@ -1111,10 +1112,7 @@ impl AuditWriter {
             self.wake_group_committer();
             return Ok(());
         }
-        if !durable
-            && is_successful_access(category, outcome)
-            && self.read_ack() == ReadAck::Grouped
-        {
+        if !audit_append_waits(category, outcome, durable, self.read_ack()) {
             // [1] Append and observe the unsynced backlog under one lock.
             let mut flush = None;
             let (sequence, backlog) = self.append_locked(
@@ -1560,6 +1558,20 @@ fn spawn_group_committer(
 fn is_successful_access(category: &str, outcome: &str) -> bool {
     matches!(category, "authentication" | "authorization" | "access")
         && matches!(outcome, "success" | "authorized")
+}
+
+/// A request rejected by work or rate admission. It records load, not a
+/// security decision, so it is acknowledged like a successful access record.
+fn is_load_shed(category: &str, outcome: &str) -> bool {
+    category == "resource" && outcome == "denied"
+}
+
+/// Whether a standard-installation record waits for its group fsync before
+/// the caller may respond. `read_ack` is `Durable` on protected installations.
+fn audit_append_waits(category: &str, outcome: &str, durable: bool, read_ack: ReadAck) -> bool {
+    durable
+        || read_ack == ReadAck::Durable
+        || !(is_successful_access(category, outcome) || is_load_shed(category, outcome))
 }
 
 pub fn audit_log_path(root: &Path) -> PathBuf {
@@ -2444,6 +2456,85 @@ mod tests {
         receive.recv().unwrap().unwrap();
         writer.flush_and_shutdown().unwrap();
         assert_eq!(writer.state.lock().unwrap().durable_sequence, 2);
+        verify_hash_chain(temp.path()).unwrap();
+    }
+
+    #[test]
+    fn audit_append_waits_only_spares_access_and_load_shed_under_grouped_ack() {
+        use ReadAck::{Durable, Grouped};
+        for (category, outcome, durable, ack, waits) in [
+            ("resource", "denied", false, Grouped, false),
+            ("resource", "denied", false, Durable, true),
+            ("resource", "denied", true, Grouped, true),
+            ("resource", "cancelled", false, Grouped, true),
+            ("access", "success", false, Grouped, false),
+            ("access", "success", false, Durable, true),
+            ("authentication", "denied", false, Grouped, true),
+            ("authentication", "denied", false, Durable, true),
+            ("authorization", "denied", false, Grouped, true),
+            ("authorization", "denied", false, Durable, true),
+            ("access", "failure", false, Grouped, true),
+            ("admin", "success", false, Grouped, true),
+        ] {
+            assert_eq!(
+                audit_append_waits(category, outcome, durable, ack),
+                waits,
+                "{category}/{outcome} durable={durable} {ack:?}"
+            );
+        }
+    }
+
+    /// A load-shed record joins the chain like a successful access record:
+    /// under grouped acknowledgement it neither waits for nor urges the group
+    /// fsync. A durable acknowledgement still waits.
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn resource_denial_returns_before_group_fsync() {
+        let temp = TempDir::new().unwrap();
+        let writer = AuditWriter::open(temp.path()).unwrap();
+        writer.set_relaxed(true);
+        writer.set_read_ack(ReadAck::Grouped);
+        let marker = temp.path().join("marker");
+        let release = temp.path().join("release");
+        let _env = crate::failpoint::test_env("pause:audit.before_group_sync", &marker, &release);
+        let context = AuditContext::embedded();
+        writer
+            .record(access_event(&context, "authentication", "success", false))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let paused = marker.exists();
+        let shed = {
+            let writer = writer.clone();
+            returns_early(move || {
+                let context = AuditContext::embedded();
+                writer.record(access_event(&context, "resource", "denied", false))
+            })
+        };
+        let (unsynced, urgent) = {
+            let state = writer.state.lock().unwrap();
+            (state.durable_sequence, state.urgent)
+        };
+        writer.set_read_ack(ReadAck::Durable);
+        let durable = {
+            let writer = writer.clone();
+            returns_early(move || {
+                let context = AuditContext::embedded();
+                writer.record(access_event(&context, "resource", "denied", false))
+            })
+        };
+        std::fs::write(&release, b"continue").unwrap();
+        shed.1.join().unwrap();
+        durable.1.join().unwrap();
+        assert!(paused, "group committer did not reach storage boundary");
+        assert!(shed.0, "a grouped load-shed record waited for its fsync");
+        assert_eq!(unsynced, 0, "load-shed ack returned before its fsync");
+        assert!(!urgent, "a load-shed record must not urge the group commit");
+        assert!(!durable.0, "a durable load-shed record returned early");
+        writer.flush_and_shutdown().unwrap();
+        assert_eq!(writer.state.lock().unwrap().durable_sequence, 3);
         verify_hash_chain(temp.path()).unwrap();
     }
 
