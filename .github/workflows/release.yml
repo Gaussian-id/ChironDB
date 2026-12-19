@@ -535,19 +535,27 @@ jobs:
         with:
           subject-path: ${{ steps.archive.outputs.path }}
 
-  publish-container:
-    name: publish + sign container
+  # Each architecture builds on its own native runner and pushes by digest
+  # only; container-publish joins the two digests into one tagged manifest.
+  # A single QEMU-emulated two-platform build hit GitHub's 6 h job limit.
+  container-build:
+    name: build container (${{ matrix.arch }})
     if: needs.source.outputs.publish == 'true'
     needs: [source, build]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.source.outputs.source_sha }}
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
@@ -572,20 +580,101 @@ jobs:
           labels: |
             org.opencontainers.image.revision=${{ needs.source.outputs.source_sha }}
 
-      - name: Build and push multi-platform image
+      - name: Build and push the image by digest
         id: image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             CHIRONDB_VERSION=${{ needs.source.outputs.version }}
             VCS_REF=${{ needs.source.outputs.source_sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=container-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=container-${{ matrix.arch }}
+
+      - name: Export the image digest
+        env:
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${IMAGE_DIGEST#sha256:}"
+
+      - name: Upload the image digest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: container-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  container-publish:
+    name: publish + sign container
+    if: needs.source.outputs.publish == 'true'
+    needs: [source, container-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.source.outputs.source_sha }}
+
+      - name: Download the image digests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: container-digest-*
+          merge-multiple: true
+
+      # Emulation only runs the arm64 `--version` check below; nothing is compiled under it.
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate image metadata
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.source.outputs.release_tag }}
+            type=raw,value=beta,enable=${{ contains(needs.source.outputs.release_tag, '-beta.') && !contains(needs.source.outputs.release_tag, '-rc.') }}
+            type=raw,value=sha-${{ needs.source.outputs.source_short_sha }}
+
+      - name: Create and push the multi-platform manifest
+        id: image
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          META_JSON: ${{ steps.meta.outputs.json }}
+          IMAGE_VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          digests=(*)
+          test "${#digests[@]}" -eq 2
+          tag_args=()
+          while IFS= read -r tag; do
+            tag_args+=(--tag "$tag")
+          done < <(jq -r '.tags[]' <<< "$META_JSON")
+          sources=()
+          for digest in "${digests[@]}"; do
+            sources+=("${IMAGE_NAME}@sha256:${digest}")
+          done
+          docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
+          digest=$(docker buildx imagetools inspect "${IMAGE_NAME}:${IMAGE_VERSION}" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$digest" == sha256:* ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Require anonymous GHCR access
         env:
@@ -645,7 +734,7 @@ jobs:
   sign-and-publish:
     name: sign + publish release
     if: needs.source.outputs.publish == 'true'
-    needs: [source, build, publish-container]
+    needs: [source, build, container-publish]
     runs-on: ubuntu-latest
     env:
       SOURCE_SHA: ${{ needs.source.outputs.source_sha }}
