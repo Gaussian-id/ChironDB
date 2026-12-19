@@ -137,3 +137,5 @@ tonic-prost-build = "0.14.6"
 proptest = "1.11.0"
 rcgen = "0.14.9"
 tempfile = "3.27.0"
+# Paused clock for the load-shed delay tests.
+tokio = { version = "1.52.3", features = ["test-util"] }

@@ -72,6 +72,7 @@ impl SearchAdmission {
             )
         })
         .map_err(|_| Status::unavailable("audit unavailable"))?;
+        tokio::time::sleep(crate::dispatch::SHED_RESPONSE_DELAY).await;
         Err(Status::resource_exhausted("server overloaded"))
     }
 }

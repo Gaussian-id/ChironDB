@@ -133,6 +133,103 @@ async fn shed_request_writes_single_audit_record() {
     crate::audit::verify_hash_chain(directory.path()).unwrap();
 }
 
+/// Calls the router in process: with a paused clock, time then advances only
+/// while every request waits on a timer, so the shed delay cannot elapse
+/// while admitted requests are still running.
+fn call(router: &Router, key: Option<&str>) -> tokio::task::JoinHandle<StatusCode> {
+    use tonic::codegen::Service;
+    let mut request = axum::http::Request::post("/collections/docs/search");
+    if let Some(key) = key {
+        request = request.header("x-chirondb-api-key", key);
+    }
+    let request = request.body(axum::body::Body::empty()).unwrap();
+    let mut router = router.clone();
+    tokio::spawn(async move { router.call(request).await.unwrap().status() })
+}
+
+async fn settle() {
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A shed request is answered only after `SHED_RESPONSE_DELAY` and holds no
+/// work slot or queue position meanwhile: requests admitted during the delay
+/// are served before the shed response leaves.
+#[tokio::test(start_paused = true)]
+async fn shed_response_is_delayed_without_holding_a_work_slot() {
+    use crate::dispatch::SHED_RESPONSE_DELAY;
+    use tokio::time::Instant;
+    let directory = tempfile::tempdir().unwrap();
+    let db = Db::open(directory.path()).unwrap();
+    let gate = Arc::new(Semaphore::new(0));
+    let entered = Arc::new(AtomicUsize::new(0));
+    // One slot and an eight-deep queue: the tenth request is shed.
+    let auth = AuthConfig::disabled().with_work_limits(1, 1);
+    let router = router(&db, auth, Arc::clone(&gate), Arc::clone(&entered));
+    let admitted = (0..9).map(|_| call(&router, None)).collect::<Vec<_>>();
+    settle().await;
+    assert_eq!(entered.load(Ordering::Acquire), 1);
+    let started = Instant::now();
+    let shed = call(&router, None);
+    settle().await;
+    assert!(!shed.is_finished(), "the shed response was not delayed");
+    // The slot and the queue drain, and one more request is admitted and
+    // served, all while the shed response is still waiting.
+    gate.add_permits(1);
+    for request in admitted {
+        assert_eq!(request.await.unwrap(), StatusCode::OK);
+    }
+    assert_eq!(call(&router, None).await.unwrap(), StatusCode::OK);
+    assert!(started.elapsed() < SHED_RESPONSE_DELAY);
+    assert!(
+        !shed.is_finished(),
+        "admitted requests waited for the delay"
+    );
+    assert_eq!(shed.await.unwrap(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(started.elapsed() >= SHED_RESPONSE_DELAY);
+    let shed = records(directory.path())
+        .into_iter()
+        .filter(|record| record["operation"] == "http_work_limit")
+        .count();
+    assert_eq!(shed, 1);
+}
+
+/// Authentication and authorization failures are not load shedding and are
+/// answered without the shed delay.
+#[tokio::test(start_paused = true)]
+async fn auth_failures_are_not_delayed() {
+    use crate::dispatch::SHED_RESPONSE_DELAY;
+    use crate::rbac::{ApiKeyEntry, RbacConfig, Role};
+    use tokio::time::Instant;
+    let directory = tempfile::tempdir().unwrap();
+    let db = Db::open(directory.path()).unwrap();
+    let auth =
+        AuthConfig::from_optional_key(Some("scoped-key".to_string())).with_rbac(RbacConfig {
+            keys: vec![ApiKeyEntry {
+                id: Some("scoped".to_string()),
+                key: "scoped-key".to_string(),
+                tenant_id: None,
+                role: Role::Admin,
+                allowed_collections: vec!["other".to_string()],
+                max_collections: None,
+                capabilities: Vec::new(),
+            }],
+        });
+    let router = router(&db, auth, Arc::new(Semaphore::new(1)), Arc::default());
+    for (key, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some("scoped-key"), StatusCode::FORBIDDEN),
+    ] {
+        let started = Instant::now();
+        assert_eq!(call(&router, key).await.unwrap(), expected);
+        assert!(
+            started.elapsed() < SHED_RESPONSE_DELAY,
+            "{expected} was delayed"
+        );
+    }
+}
+
 /// A retry storm of shed requests on a two-worker runtime, with the audit
 /// group fsync stalled: the shed requests must answer at once and the one
 /// admitted request must still complete. Before the fix every shed request

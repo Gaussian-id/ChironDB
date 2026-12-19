@@ -741,6 +741,7 @@ pub async fn require_http_auth(
                 metrics::counter!("gaussdb_work_limited_requests_total", "transport" => "http")
                     .increment(1);
                 audit_shed("http_work_limit")?;
+                tokio::time::sleep(crate::dispatch::SHED_RESPONSE_DELAY).await;
                 return Err(crate::api::coded_error(
                     StatusCode::TOO_MANY_REQUESTS,
                     "server overloaded",
@@ -778,6 +779,7 @@ pub async fn require_http_auth(
         metrics::counter!("gaussdb_rate_limited_requests_total", "transport" => "http")
             .increment(1);
         audit_shed("http_rate_limit")?;
+        tokio::time::sleep(crate::dispatch::SHED_RESPONSE_DELAY).await;
         Err(crate::api::coded_error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate limit exceeded",
