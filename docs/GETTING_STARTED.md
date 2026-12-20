@@ -135,8 +135,9 @@ to succeed; inspect startup with `docker logs chirondb` if needed.
 
 The repository's [Compose file](../docker-compose.yml) does the same in one
 command: `docker compose up -d` builds this checkout (the first build takes a
-while) and tags it `ghcr.io/gaussian-id/chirondb:0.8.0`. Once that image is
-published, `docker compose pull` fetches it instead. Available signed binaries will be listed on
+while) and tags it `kevinchiputra/chirondb:0.8.0`. Once that image is
+published on [Docker Hub](https://hub.docker.com/r/kevinchiputra/chirondb),
+`docker compose pull` fetches it instead. Available signed binaries will be listed on
 the [Releases page](https://github.com/Gaussian-id/ChironDB/releases); a source
 version number alone does not mean release artifacts have been published.
 

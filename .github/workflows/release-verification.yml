@@ -3,13 +3,21 @@ name: release-verification
 on:
   release:
     types: [published]
+  # GitHub starts no workflow for a release that release.yml creates with
+  # GITHUB_TOKEN, so run this by hand after each release.
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Published version tag to verify'
+        type: string
+        required: true
 
 permissions:
   contents: read
-  packages: read
 
 env:
-  IMAGE_NAME: ghcr.io/gaussian-id/chirondb
+  IMAGE_NAME: kevinchiputra/chirondb # Docker Hub
+  RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
 
 jobs:
   clean-host-verification:
@@ -18,7 +26,7 @@ jobs:
       - name: Download public release artifacts
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release download "${{ github.event.release.tag_name }}" --repo "${{ github.repository }}" --dir dist
+        run: gh release download "$RELEASE_TAG" --repo "${{ github.repository }}" --dir dist
       - name: Verify checksums
         working-directory: dist
         run: sha256sum --check SHA256SUMS
@@ -42,10 +50,8 @@ jobs:
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             SHA256SUMS
       - name: Verify published image signature and runtime
-        env:
-          VERSION: ${{ github.event.release.tag_name }}
         run: |
-          VERSION="${VERSION#v}"
+          VERSION="${RELEASE_TAG#v}"
           docker pull "${IMAGE_NAME}:${VERSION}"
           digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "${IMAGE_NAME}:${VERSION}")"
           cosign verify \
