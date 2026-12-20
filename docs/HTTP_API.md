@@ -879,21 +879,31 @@ gRPC `Scroll`: vectors travel as packed `float` fields. Measured locally on
 25,000 × 1,024-d points, gRPC `Scroll` with `limit=5000` moved 103 MB in 0.26 s;
 HTTP JSON scroll with vectors moved 495 MB in 5.2 s.
 
-Optional write bounds, all unset (unbounded) by default and fixed once the
-collection exists:
+Write bounds, fixed once the collection exists. A bound you leave out takes
+its default; `0` disables it:
 
-- `max_vector_norm` (finite, > 0): rejects a dense or named vector whose L2
-  norm is above the limit.
-- `max_sparse_nnz` (> 0): rejects a sparse vector with more non-zero entries.
-- `max_sparse_weight` (finite, > 0): rejects a sparse vector with any weight
-  whose absolute value is above the limit.
+| Field | Default | Effect |
+| --- | --- | --- |
+| `max_vector_norm` | `10000` on `dot` collections; none for `l2` and `cosine` | rejects a dense or named vector whose L2 norm is above the limit |
+| `max_sparse_nnz` | `4096` | rejects a sparse vector with more non-zero entries |
+| `max_sparse_weight` | `100` | rejects a sparse vector with any weight whose absolute value is above the limit |
 
-A rejected write returns 400 and names the bound. Consider `max_vector_norm` for
-`dot` collections: there, a single vector with a huge norm outranks every other
-point for almost every query. Pick a value comfortably above your embedding
-model's largest legitimate norm. When it is unset on a `dot` collection, the
-server logs a rate-limited warning for accepted vectors with an extremely large
-norm. Follower replay of leader writes does not re-check these bounds.
+The defaults sit well above real data: unit-normalised embeddings have norm 1
+and raw model outputs stay below about 100; SPLADE weights stay below about 5
+and BM25 term weights below about 50; a BGE-M3 or BM25 vector for an
+8K-token document has about 1,000-2,500 terms. A value you set must be finite
+and > 0 (or `0`). The response to create and get returns the bounds in force;
+a bound that is absent there is disabled, or the collection was created before
+these defaults existed.
+
+A rejected write returns 400, names the bound, the value and the limit, and
+says how to raise it: create the collection with a higher value. Without a
+norm bound on a `dot` collection, a single vector with a huge norm outranks
+every other point for almost every query, so lower `max_vector_norm` to a
+margin above your embedding model's largest legitimate norm when you know it.
+At startup the server logs a warning for each collection with a disabled
+bound. Follower replay of leader writes, WAL recovery, snapshots and restore
+do not re-check these bounds.
 
 ```bash
 curl --fail -X POST http://127.0.0.1:7401/v1/collections \

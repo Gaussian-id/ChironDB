@@ -30,6 +30,7 @@ pub mod raft;
 pub mod raft_grpc;
 pub mod rbac;
 mod request_cancel;
+mod request_id;
 mod response_output;
 mod security_http;
 pub mod security_paths;

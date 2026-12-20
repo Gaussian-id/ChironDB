@@ -1,6 +1,6 @@
 [package]
 name = "chirondb"
-version = "0.7.18"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.92"
 license = "AGPL-3.0-only"
@@ -77,8 +77,8 @@ path = "src/bin/chironmcp.rs"
 chrono = { version = "0.4.45", features = ["serde"] }
 rmcp = { version = "=3.9.0", default-features = false, features = ["server", "client", "transport-io", "transport-streamable-http-server", "transport-streamable-http-client-reqwest", "reqwest"] }
 tokio-util = "0.7"
-chirondb-types = { version = "=0.7.18", path = "../chirondb-types" }
-chirondb-core = { version = "=0.7.18", path = "../chirondb-core" }
+chirondb-types = { version = "=0.8.0", path = "../chirondb-types" }
+chirondb-core = { version = "=0.8.0", path = "../chirondb-core" }
 anyhow = "1.0.103"
 axum = { version = "0.8.9", features = ["ws"] }
 axum-server = { version = "0.8.0", features = ["tls-rustls"] }
@@ -110,6 +110,9 @@ tonic-prost = "0.14.6"
 tonic-reflection = "0.14.6"
 tonic-web = "0.14.6"
 tower-http = { version = "0.6.10", features = ["cors", "trace"] }
+# Already in the build through axum/tonic; named here for the `Layer` trait
+# that tonic's `Server::layer` needs.
+tower-layer = "0.3.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.23.1", features = ["v4", "serde"] }

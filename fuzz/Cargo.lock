@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "chirondb"
-version = "0.7.18"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -379,6 +379,7 @@ dependencies = [
  "tonic-reflection",
  "tonic-web",
  "tower-http",
+ "tower-layer",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -386,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "chirondb-core"
-version = "0.7.18"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -458,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "chirondb-types"
-version = "0.7.18"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3443,6 +3444,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tracing-serde"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ce3ac3b993e76bff41d19cde2460435c03546dccdbf77255452bacf9e768bba"
+dependencies = [
+ "serde",
+ "tracing-core",
+]
+
+[[package]]
 name = "tracing-subscriber"
 version = "0.3.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3452,12 +3463,15 @@ dependencies = [
  "nu-ansi-term",
  "once_cell",
  "regex-automata",
+ "serde",
+ "serde_json",
  "sharded-slab",
  "smallvec",
  "thread_local",
  "tracing",
  "tracing-core",
  "tracing-log",
+ "tracing-serde",
 ]
 
 [[package]]

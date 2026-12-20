@@ -46,7 +46,7 @@ def main() -> None:
         fail("Dockerfile default version does not match the workspace")
 
     compose = (ROOT / "docker-compose.yml").read_text()
-    if f"ghcr.io/gaussian-id/chirondb:{expected}" not in compose:
+    if f"image: kevinchiputra/chirondb:{expected}" not in compose:
         fail("docker-compose.yml does not pin the workspace version")
 
     tag = os.environ.get("GITHUB_REF_NAME") if os.environ.get("GITHUB_REF_TYPE") == "tag" else None

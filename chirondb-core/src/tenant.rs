@@ -325,6 +325,18 @@ impl TenantScope {
         Ok(Some(Filter(Value::Object(object))))
     }
 
+    /// The tenant whose corpus statistics may shape this caller's scores
+    /// (BM25 `avgdl`/df, sparse average mass): its own when enforcement scopes
+    /// it, `None` (the whole collection) for system, cross-read or unenforced
+    /// callers. Ordinary filters never change statistics.
+    pub(crate) fn statistics_tenant(&self, enforcement: TenantEnforcement) -> Option<&str> {
+        if enforcement.blocks() && !self.system && !self.cross_read {
+            self.tenant_id.as_deref()
+        } else {
+            None
+        }
+    }
+
     /// Whether a point may be handed to this caller.
     ///
     /// Used on the paths that fetch by id, where there is no filter to narrow.

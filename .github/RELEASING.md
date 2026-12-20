@@ -29,12 +29,20 @@ official SIFT/recovery runs on the selected workflow commit without publishing
 archives, images or a GitHub Release. Retry publication requires the workflow
 on the default branch; candidate branches cannot use that path.
 
-On the first GHCR publication, a package administrator must set the package's
-visibility to public in its GitHub package settings. Repository permission
-inheritance does not set package visibility; GitHub provides no REST package
-visibility update endpoint. The workflow checks an actual anonymous manifest
-fetch using an empty Docker credential configuration, with 60 attempts and a
-15-second delay between checks. If the package remains private or unavailable,
-publication fails closed. Set its
-visibility and rerun the failed jobs after correcting access. See
-[GitHub's package visibility documentation](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility).
+The image is published to Docker Hub as `kevinchiputra/chirondb`, with the
+repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`. The token needs
+read and write access. An invalid login fails before the long gates;
+this does not check write access. No public image is published to GHCR. The
+release rehearsal still uses a private GHCR candidate image.
+
+The workflow checks an actual anonymous manifest fetch using an empty Docker
+credential configuration, with 60 attempts and a 15-second delay between checks.
+If the repository is private or unavailable, publication fails closed. Correct
+the access and rerun the failed jobs.
+
+After the release is published, verify it from a clean runner:
+
+```sh
+gh workflow run release-verification.yml --repo Gaussian-id/ChironDB --ref main \
+  -f release_tag=v0.8.0
+```

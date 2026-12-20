@@ -25,13 +25,12 @@ on:
 
 permissions:
   contents: write # to create the GitHub Release and upload assets
-  packages: write # to publish the production image to GHCR
   id-token: write # for cosign keyless (Sigstore OIDC) signing
   attestations: write
 
 env:
   BINS: chirondb chironql chironmcp chironctl chironbench chirondrill chironrecall chirongrpcctl chironwirectl gaussdb gaussctl gaussbench gaussdrill gaussrecall gaussgrpcctl gausswirectl
-  IMAGE_NAME: ghcr.io/gaussian-id/chirondb
+  IMAGE_NAME: kevinchiputra/chirondb # Docker Hub
 
 jobs:
   source:
@@ -59,6 +58,13 @@ jobs:
           RETRY_RELEASE_TAG: ${{ inputs.release_tag }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: python3 .github/tools/release_context.py
+      # The image is pushed hours later; a bad credential must fail now.
+      - name: Check the Docker Hub login
+        if: steps.source.outputs.publish == 'true'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
   wal-release-gate:
     name: WAL official SIFT-128 release gate
@@ -560,12 +566,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      - name: Log in to GHCR
+      - name: Log in to Docker Hub
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Generate image metadata
         id: meta
@@ -635,12 +640,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      - name: Log in to GHCR
+      - name: Log in to Docker Hub
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Generate image metadata
         id: meta
@@ -676,21 +680,20 @@ jobs:
           [[ "$digest" == sha256:* ]]
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
-      - name: Require anonymous GHCR access
+      - name: Require anonymous image access
         env:
           IMAGE_VERSION: ${{ needs.source.outputs.version }}
         run: |
           set -euo pipefail
           anonymous_config=$(mktemp -d)
           trap 'rm -rf "$anonymous_config"' EXIT
-          echo "Waiting for anonymous image access; first publication requires public visibility in GHCR package settings."
           for _attempt in {1..60}; do
-            if DOCKER_CONFIG="$anonymous_config" docker manifest inspect "${IMAGE_NAME}:${IMAGE_VERSION}" > /dev/null 2>&1; then
+            if DOCKER_CONFIG="$anonymous_config" docker manifest inspect "${IMAGE_NAME}:${IMAGE_VERSION}" > /dev/null; then
               exit 0
             fi
             sleep 15
           done
-          echo "::error::Image is not anonymously accessible. Set the package visibility to public, then rerun the failed jobs."
+          echo "::error::Image is not anonymously accessible. Make the Docker Hub repository public, then rerun the failed jobs."
           exit 1
 
       - name: Verify both platforms and the published runtime

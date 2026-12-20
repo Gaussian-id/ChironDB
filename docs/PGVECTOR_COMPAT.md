@@ -53,8 +53,24 @@ predicate.
 ## select-shapes
 
 A vector search is `SELECT … FROM t [WHERE …] ORDER BY <vector column> <op>
-'[…]'::vector LIMIT k`. `SELECT` without `FROM` (for example `SELECT 1`) is not
-supported.
+'[…]'::vector LIMIT k`. `SELECT` without `FROM` is answered only for one integer
+constant with an optional `AS` alias, such as the `SELECT 1` health check that
+drivers and poolers send. Other `SELECT` statements without `FROM` are not
+supported, except the catalog calls below, such as `SELECT version()`.
+
+## catalog
+
+Common driver and tool probes are answered from a small, read-only catalog:
+`version()`, `current_database()`, `current_schema()`, `SHOW server_version`,
+`pg_class`, `pg_namespace`, `pg_attribute`, `pg_type`, `pg_index`,
+`information_schema.tables` and `information_schema.columns`. The startup
+queries of the SQLancer PostgreSQL provider on `pg_collation`, `pg_opclass`,
+`pg_operator`, `pg_am`, `pg_proc`, `pg_database`, `pg_statistic_ext` and
+`pg_indexes` are answered too. Only these exact query shapes are recognized as
+probes. A changed `pg_indexes` query still gets the general `pg_index` rows,
+and a changed table listing still gets the general `pg_class` rows, as before;
+both ignore the `WHERE` clause. Other changed probes and other catalog queries
+are not answered.
 
 ## operators
 

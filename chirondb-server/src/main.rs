@@ -276,6 +276,10 @@ struct Args {
     /// WebSocket metrics push interval (ms). Default 5000.
     #[arg(long)]
     ws_metrics_interval: Option<u64>,
+    /// Log line format: `text` (default) or `json` (one object per line).
+    /// Also `log_format` in the config file or CHIRONDB_LOG_FORMAT.
+    #[arg(long)]
+    log_format: Option<observability::LogFormat>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -319,6 +323,7 @@ struct FileConfig {
     cors_origin: Vec<String>,
     enable_grpc_web: bool,
     ws_metrics_interval: Option<u64>,
+    log_format: Option<observability::LogFormat>,
 }
 
 #[derive(Debug)]
@@ -357,6 +362,7 @@ struct EffectiveConfig {
     cors_origins: Vec<String>,
     enable_grpc_web: bool,
     ws_metrics_interval_ms: u64,
+    log_format: observability::LogFormat,
 }
 
 fn compatible_env(primary: &str, legacy: &str) -> Option<String> {
@@ -611,9 +617,10 @@ async fn async_main() -> anyhow::Result<()> {
     } else {
         observability::LogTarget::Stdout
     };
-    let tracing_guard = observability::init_tracing_to(log_target)
-        .map_err(|error| anyhow::anyhow!("failed to initialize tracing: {error}"))?;
+    // The config file can choose the log format, so it is read first.
     let config = effective_config(args)?;
+    let tracing_guard = observability::init_tracing_to(log_target, config.log_format)
+        .map_err(|error| anyhow::anyhow!("failed to initialize tracing: {error}"))?;
     let initialized_installation =
         chirondb::security::onboarding::requires_protected_startup(&config.data_dir);
     if initialized_installation {
@@ -1402,6 +1409,15 @@ fn effective_config(args: Args) -> anyhow::Result<EffectiveConfig> {
             .ws_metrics_interval
             .or(file.ws_metrics_interval)
             .unwrap_or(5000),
+        log_format: match args.log_format.or(file.log_format) {
+            Some(format) => format,
+            None => std::env::var("CHIRONDB_LOG_FORMAT")
+                .ok()
+                .map(|raw| raw.parse())
+                .transpose()
+                .map_err(|error| anyhow::anyhow!("CHIRONDB_LOG_FORMAT: {error}"))?
+                .unwrap_or_default(),
+        },
     })
 }
 
@@ -1780,8 +1796,8 @@ fn absolute_path(path: &Path) -> anyhow::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, auto_compaction_should_run, effective_config, prefer_primary,
-        validate_external_keyring_path, validate_listener_security,
+        Args, FileConfig, auto_compaction_should_run, effective_config, observability,
+        prefer_primary, validate_external_keyring_path, validate_listener_security,
     };
     use clap::Parser;
     use std::path::PathBuf;
@@ -1923,6 +1939,7 @@ wal_archive_retain_last = 3
 cold_object_store_url = "file:///tmp/gaussdb-cold"
 enable_grpc_web = true
 cors_origin = ["http://127.0.0.1:3000"]
+log_format = "json"
 "#,
         )
         .unwrap();
@@ -1972,6 +1989,7 @@ cors_origin = ["http://127.0.0.1:3000"]
             cors_origin: Vec::new(),
             enable_grpc_web: false,
             ws_metrics_interval: None,
+            log_format: None,
         })
         .unwrap();
 
@@ -1989,6 +2007,7 @@ cors_origin = ["http://127.0.0.1:3000"]
         assert_eq!(config.wal_archive_retain_last, Some(3));
         assert!(config.enable_grpc_web);
         assert_eq!(config.cors_origins, ["http://127.0.0.1:3000"]);
+        assert_eq!(config.log_format, observability::LogFormat::Json);
         assert_eq!(
             config.cold_object_store_url,
             Some("file:///tmp/gaussdb-cold".to_string())
@@ -2005,6 +2024,7 @@ cors_origin = ["http://127.0.0.1:3000"]
 listen_http = "127.0.0.1:17401"
 data_dir = "/tmp/from-config"
 auto_compact_interval_secs = 2
+log_format = "json"
 "#,
         )
         .unwrap();
@@ -2054,6 +2074,7 @@ auto_compact_interval_secs = 2
             enable_grpc_web: false,
             ws_metrics_interval: None,
             intra_query_parallel: None,
+            log_format: Some(observability::LogFormat::Text),
         })
         .unwrap();
 
@@ -2061,5 +2082,16 @@ auto_compact_interval_secs = 2
         assert_eq!(config.data_dir, PathBuf::from("/tmp/from-cli"));
         assert_eq!(config.max_points_per_collection, Some(77));
         assert_eq!(config.auto_compact_interval_secs, 9);
+        assert_eq!(config.log_format, observability::LogFormat::Text);
+    }
+
+    #[test]
+    fn log_format_accepts_only_text_and_json() {
+        use observability::LogFormat;
+        assert_eq!("text".parse::<LogFormat>().unwrap(), LogFormat::Text);
+        assert_eq!("JSON".parse::<LogFormat>().unwrap(), LogFormat::Json);
+        assert!("logfmt".parse::<LogFormat>().is_err());
+        assert!(toml::from_str::<FileConfig>("log_format = \"yaml\"").is_err());
+        assert_eq!(LogFormat::default(), LogFormat::Text);
     }
 }

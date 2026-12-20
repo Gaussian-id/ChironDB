@@ -234,7 +234,8 @@ pub fn router_with_options(db: Db, auth: AuthConfig, options: ServerOptions) -> 
                 shutdown_db,
                 shutdown_admission,
             ))
-            .layer(middleware::map_response(security_headers));
+            .layer(middleware::map_response(security_headers))
+            .layer(crate::request_id::RequestIdLayer);
     }
     if let Err(error) = crate::ml_runtime::initialize(&db) {
         tracing::error!(error = %error, "ML scheduler recovery unavailable");
@@ -277,6 +278,7 @@ pub fn router_with_options(db: Db, auth: AuthConfig, options: ServerOptions) -> 
         ))
         .layer(middleware::map_response(json_error_bodies))
         .layer(middleware::map_response(security_headers))
+        .layer(crate::request_id::RequestIdLayer)
 }
 
 /// Error bodies that axum's extractors (or any other layer) write as plain

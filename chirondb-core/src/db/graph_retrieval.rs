@@ -1909,6 +1909,7 @@ impl Db {
             cancelled,
             started,
             budget,
+            scope.statistics_tenant(enforcement),
         )?;
 
         let mut candidates = HashMap::<String, P3HybridCandidate>::new();
@@ -2569,6 +2570,7 @@ impl Db {
                             budget: Some(budget.wall_time()),
                             started,
                             cancelled: Some(cancelled),
+                            tenant: scope.statistics_tenant(self.tenant_enforcement()),
                         },
                     )?;
                     searched += outcome.searched;
@@ -2749,6 +2751,7 @@ impl Db {
                             budget: Some(budget.wall_time()),
                             started,
                             cancelled: Some(cancelled),
+                            tenant: scope.statistics_tenant(self.tenant_enforcement()),
                         },
                     )?;
                     searched += outcome.searched;
@@ -3074,6 +3077,7 @@ impl Db {
                             budget: Some(budget.wall_time()),
                             started,
                             cancelled: Some(cancelled),
+                            tenant: scope.statistics_tenant(self.tenant_enforcement()),
                         },
                     )?;
                     if sparse.degraded {
@@ -3132,6 +3136,7 @@ impl Db {
                         cancelled,
                         started,
                         budget,
+                        scope.statistics_tenant(self.tenant_enforcement()),
                     )?;
                     (ranked, searched, P4Termination::ExactFallback)
                 } else {
@@ -3861,6 +3866,7 @@ fn materialize_progressive_sparse_cursor(
     cancelled: &AtomicBool,
     started: Instant,
     budget: TraversalBudget,
+    tenant: Option<&str>,
 ) -> Result<ProgressiveRankCursor> {
     if candidate_cap == 0 {
         return Ok(ProgressiveRankCursor {
@@ -3888,6 +3894,7 @@ fn materialize_progressive_sparse_cursor(
             budget: Some(budget.wall_time()),
             started,
             cancelled: Some(cancelled),
+            tenant,
         },
     )?;
     if outcome.degraded {
@@ -4372,6 +4379,7 @@ fn p3h_exact_fallback_locked(
             budget: Some(budget.wall_time()),
             started,
             cancelled: Some(cancelled),
+            tenant: scope.statistics_tenant(enforcement),
         },
     )?;
     if sparse.degraded {
@@ -4429,6 +4437,7 @@ fn p4_exact_hybrid_locked(
     cancelled: &AtomicBool,
     started: Instant,
     budget: TraversalBudget,
+    tenant: Option<&str>,
 ) -> Result<(Vec<ScoredPoint>, usize)> {
     ensure_hybrid_rank_memory(nodes.len(), true, true, budget)?;
     let resolver = CollectionReadResolver {
@@ -4460,6 +4469,7 @@ fn p4_exact_hybrid_locked(
             budget: Some(budget.wall_time()),
             started,
             cancelled: Some(cancelled),
+            tenant,
         },
     )?;
     if sparse.degraded {

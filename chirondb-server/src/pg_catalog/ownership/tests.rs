@@ -119,7 +119,7 @@ fn catalog_classification_matches_routes_without_building_a_response() {
     for sql in [
         "",
         ";",
-        "select 1",
+        "select 1 + 1",
         "SELECT count(*) FROM information_schema.tables",
         "SELECT table_name AS alias FROM information_schema.tables",
     ] {
