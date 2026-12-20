@@ -34,6 +34,11 @@ pub struct Streamer {
     pub base_lsn: u64,
     /// Running logical byte estimate used by the seal threshold.
     vector_bytes: usize,
+    /// Live ids whose dense vector changed, keyed to the `replace_seq` of the
+    /// latest change. A background graph build re-indexes the ids replaced
+    /// after its snapshot; installing a graph clears the record.
+    replaced: HashMap<String, u64>,
+    replace_seq: u64,
 }
 
 impl Streamer {
@@ -48,6 +53,8 @@ impl Streamer {
             named_hnsw: HashMap::new(),
             base_lsn,
             vector_bytes: 0,
+            replaced: HashMap::new(),
+            replace_seq: 0,
         }
     }
 
@@ -58,11 +65,24 @@ impl Streamer {
             .vector_bytes
             .saturating_add(new_bytes)
             .saturating_sub(old.as_ref().map(point_bytes).unwrap_or(0));
+        if let Some(old) = &old
+            && self.points[&old.id].vector != old.vector
+        {
+            self.replace_seq += 1;
+            self.replaced.insert(old.id.clone(), self.replace_seq);
+            // The graph traverses its own copy of the old vector. Un-indexing
+            // the id makes the upsert paths add a fresh node (the old one stays
+            // a ghost, as after a delete) and lets exact backfill cover it.
+            if let Some(hnsw) = self.hnsw.as_mut() {
+                hnsw.remove_from_indexed(&old.id);
+            }
+        }
         old
     }
 
     pub fn remove(&mut self, id: &str) -> Option<Point> {
         let old = self.points.remove(id);
+        self.replaced.remove(id);
         self.vector_bytes = self
             .vector_bytes
             .saturating_sub(old.as_ref().map(point_bytes).unwrap_or(0));
@@ -71,7 +91,34 @@ impl Streamer {
 
     pub fn take_points(&mut self) -> HashMap<String, Point> {
         self.vector_bytes = 0;
+        self.replaced.clear();
         std::mem::take(&mut self.points)
+    }
+
+    /// Sequence of the latest vector replacement; a graph build snapshots it
+    /// together with the points it builds from.
+    pub fn replace_seq(&self) -> u64 {
+        self.replace_seq
+    }
+
+    /// True when `id`'s vector changed after the snapshot taken at `seq`.
+    pub fn replaced_after(&self, id: &str, seq: u64) -> bool {
+        self.replaced.get(id).is_some_and(|&changed| changed > seq)
+    }
+
+    /// Install a graph that already covers every current vector.
+    pub fn install_hnsw(&mut self, hnsw: H2qgIndex) {
+        self.replaced.clear();
+        self.hnsw = Some(hnsw);
+    }
+
+    /// Replaced and deleted vectors stay in the graph as ghost nodes. Once
+    /// they outnumber the live nodes they crowd the search beam, so the graph
+    /// must be rebuilt from the live points.
+    pub fn hnsw_needs_rebuild(&self) -> bool {
+        self.hnsw
+            .as_ref()
+            .is_some_and(|hnsw| hnsw.is_hnsw() && hnsw.cells() > 2 * hnsw.indexed_points())
     }
 
     pub fn estimated_bytes(&self) -> usize {
@@ -177,6 +224,24 @@ mod tests {
         streamer.insert(point("b", 2, json!(null)));
         assert_eq!(streamer.take_points().len(), 1);
         assert_eq!(streamer.estimated_bytes(), 0);
+    }
+
+    #[test]
+    fn only_vector_changes_are_recorded_for_reindexing() {
+        let mut streamer = Streamer::new();
+        streamer.insert(point("a", 4, json!({"x": "one"})));
+        streamer.insert(point("a", 4, json!({"x": "two"})));
+        assert_eq!(streamer.replace_seq(), 0, "payload-only overwrite");
+
+        let mut moved = point("a", 4, json!(null));
+        moved.vector[0] = 2.0;
+        streamer.insert(moved);
+        assert_eq!(streamer.replace_seq(), 1);
+        assert!(streamer.replaced_after("a", 0));
+        assert!(!streamer.replaced_after("a", 1));
+
+        streamer.remove("a");
+        assert!(!streamer.replaced_after("a", 0));
     }
 
     #[test]

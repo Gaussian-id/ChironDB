@@ -85,6 +85,28 @@ pub(crate) fn dispatch_sql<T>(f: impl FnOnce() -> T) -> T {
     leave_runtime(f)
 }
 
+/// How long a load-shed rejection (429, `RESOURCE_EXHAUSTED`, SQLSTATE 53300)
+/// waits on an async timer before it is sent. The request holds no work slot
+/// or queue position meanwhile; clients that retry at once then spend less
+/// CPU on rejections that admitted searches need. Delayed rejections in
+/// flight are at most the shed rate times the delay: one per retrying
+/// connection (or gRPC stream) for closed-loop clients, and for an open-loop
+/// flood still a few KB each (100k/s is 1,000 timers at 10 ms).
+// 10 ms: the smallest of 10/25/50 ms that kept C64 good QPS >= 0.9x C8 (0.93x)
+// in the glove-100 retry-storm test on a 4-CPU container.
+pub(crate) const SHED_RESPONSE_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Append a load-shed audit record. Grouped acknowledgement does not wait for
+/// its fsync; a durable profile does, and that wait must not park a runtime
+/// worker that admitted requests need to finish and release their permits.
+pub(crate) fn dispatch_shed_audit<T>(db: &crate::Db, f: impl FnOnce() -> T) -> T {
+    if db.audit_read_ack() == crate::audit::ReadAck::Durable {
+        leave_runtime(f)
+    } else {
+        f()
+    }
+}
+
 /// See "Long searches and the runtime" in the module docs.
 fn leave_runtime<T>(f: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current() {

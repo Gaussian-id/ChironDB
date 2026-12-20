@@ -1193,6 +1193,12 @@ fn startup_phase<T>(gate: &StartupGate, phase: &'static str, work: impl FnOnce()
     result
 }
 
+const MAX_AUTO_COMPACTION_DEFERRALS: u32 = 4;
+
+fn auto_compaction_should_run(search_inflight: usize, deferred_ticks: u32) -> bool {
+    search_inflight == 0 || deferred_ticks >= MAX_AUTO_COMPACTION_DEFERRALS
+}
+
 fn spawn_auto_compaction(
     db: Db,
     threshold_bytes: u64,
@@ -1200,6 +1206,7 @@ fn spawn_auto_compaction(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(interval);
+        let mut deferred_ticks = 0u32;
         loop {
             interval.tick().await;
             // PA-5: defer compaction while search is in flight. Compaction
@@ -1208,7 +1215,8 @@ fn spawn_auto_compaction(
             // for the lock). Defer up to a small number of ticks; force a
             // run after that to keep WAL growth bounded.
             let inflight = db.search_inflight();
-            if inflight > 0 {
+            if !auto_compaction_should_run(inflight, deferred_ticks) {
+                deferred_ticks += 1;
                 tracing::debug!(
                     inflight,
                     threshold_bytes,
@@ -1217,6 +1225,15 @@ fn spawn_auto_compaction(
                 metrics::counter!("gaussdb_auto_compaction_deferred_total").increment(1);
                 continue;
             }
+            if inflight > 0 {
+                tracing::info!(
+                    inflight,
+                    deferred_ticks,
+                    threshold_bytes,
+                    "auto-compaction forced after deferrals: search in flight"
+                );
+            }
+            deferred_ticks = 0;
             let db = db.clone();
             match tokio::task::spawn_blocking(move || {
                 db.compact_collections_for_maintenance(threshold_bytes)
@@ -1763,12 +1780,20 @@ fn absolute_path(path: &Path) -> anyhow::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, effective_config, prefer_primary, validate_external_keyring_path,
-        validate_listener_security,
+        Args, auto_compaction_should_run, effective_config, prefer_primary,
+        validate_external_keyring_path, validate_listener_security,
     };
     use clap::Parser;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    #[test]
+    fn deferred_auto_compaction_runs_after_four_busy_ticks() {
+        assert!(auto_compaction_should_run(0, 0));
+        assert!(!auto_compaction_should_run(3, 0));
+        assert!(!auto_compaction_should_run(1, 3));
+        assert!(auto_compaction_should_run(1, 4));
+    }
 
     #[test]
     fn encryption_keyring_must_be_outside_data_dir() {

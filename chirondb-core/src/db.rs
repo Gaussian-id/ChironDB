@@ -5010,17 +5010,22 @@ impl Db {
             // params, so they don't need the lock held; `spawn_index_build`
             // reconciles points inserted during the build window on completion.
             let mut pending_build: Option<PendingIndexBuild> = None;
+            // A ghost-heavy streamer graph is rebuilt off-lock while the
+            // current one keeps serving; the build's catch-up re-indexes
+            // vectors replaced meanwhile.
+            let ghost_rebuild = collection.streamer.hnsw_needs_rebuild();
             if pending_seal.is_none()
-                && !h2qg_present_before
-                && !rabitq_present_before
-                && !vamana_present_before
-                && !ivf_present_before
                 && !collection.index_build_in_flight
                 && collection.streamer_hnsw_required()
-                && collection.streamer.hnsw.is_none()
-                && collection.rabitq.is_none()
-                && collection.vamana.is_none()
-                && collection.ivf.is_none()
+                && (ghost_rebuild
+                    || (!h2qg_present_before
+                        && !rabitq_present_before
+                        && !vamana_present_before
+                        && !ivf_present_before
+                        && collection.streamer.hnsw.is_none()
+                        && collection.rabitq.is_none()
+                        && collection.vamana.is_none()
+                        && collection.ivf.is_none()))
             {
                 collection.index_build_in_flight = true;
                 let vector_dim = collection.config.vector_dim;
@@ -5039,7 +5044,9 @@ impl Db {
                     .index_kind
                     .as_deref()
                     .map(str::to_ascii_lowercase);
-                let kind = if index_kind.as_deref() == Some("rabitq") {
+                let kind = if ghost_rebuild {
+                    PendingIndexBuildKind::H2qg
+                } else if index_kind.as_deref() == Some("rabitq") {
                     PendingIndexBuildKind::Rabitq
                 } else if index_kind.as_deref() == Some("vamana") {
                     PendingIndexBuildKind::Vamana
@@ -11888,7 +11895,9 @@ fn spawn_index_build(pending: PendingIndexBuild) {
             let estimated = build_admission::estimated_build_bytes(point_count, vector_dim, weight);
             let _permit =
                 build_admission::acquire_cancellable(estimated, lifecycle.cancellation())?;
-            let owned_points: Vec<Point> = {
+            // Vector replacements up to here are in the snapshot; later ones
+            // must be re-indexed by the H2QG catch-up below.
+            let (owned_points, mut caught_up_seq): (Vec<Point>, u64) = {
                 let collection = coll.read();
                 if matches!(kind, PendingIndexBuildKind::H2qg)
                     && collection.streamer.base_lsn != streamer_base_lsn
@@ -11903,7 +11912,7 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                     );
                     return Ok(());
                 }
-                match kind {
+                let points = match kind {
                     PendingIndexBuildKind::H2qg => {
                         collection.streamer.points.values().cloned().collect()
                     }
@@ -11911,7 +11920,8 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                         .iter_live()
                         .map(|point| point.map(Cow::into_owned))
                         .collect::<Result<Vec<_>>>()?,
-                }
+                };
+                (points, collection.streamer.replace_seq())
             };
             if lifecycle.is_cancelled() {
                 return Err(GaussError::ResourceExhausted(
@@ -12043,7 +12053,7 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                     // installation for minutes. Catch up large snapshots off-lock;
                     // only the final bounded tail is reconciled atomically.
                     loop {
-                        let missing = {
+                        let (missing, seen_seq) = {
                             let collection = coll.read();
                             if collection.streamer.base_lsn != streamer_base_lsn {
                                 drop(collection);
@@ -12059,13 +12069,17 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                                 );
                                 return Ok(());
                             }
-                            collection
-                                .streamer
+                            let streamer = &collection.streamer;
+                            let missing = streamer
                                 .points
                                 .iter()
-                                .filter(|(id, _)| !index.contains(id))
+                                .filter(|(id, _)| {
+                                    !index.contains(id)
+                                        || streamer.replaced_after(id, caught_up_seq)
+                                })
                                 .map(|(_, point)| point.clone())
-                                .collect::<Vec<_>>()
+                                .collect::<Vec<_>>();
+                            (missing, streamer.replace_seq())
                         };
                         if missing.len() <= INDEX_BUILD_LOCK_BACKFILL_MAX {
                             break;
@@ -12091,8 +12105,10 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                                 );
                                 return Ok(());
                             }
+                            // A replaced id gets a fresh node; its old one stays a ghost.
                             index.insert_point(&point, vector_dim)?;
                         }
+                        caught_up_seq = seen_seq;
                     }
                     let mut collection = coll.write();
                     if lifecycle.is_cancelled() {
@@ -12116,8 +12132,9 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                     }
                     #[cfg(any(test, feature = "benchmark-internals"))]
                     index.benchmark_enter_locked_catchup();
-                    for (id, point) in collection.streamer.points.iter() {
-                        if !index.contains(id) {
+                    let streamer = &collection.streamer;
+                    for (id, point) in streamer.points.iter() {
+                        if !index.contains(id) || streamer.replaced_after(id, caught_up_seq) {
                             index.insert_point(point, vector_dim)?;
                         }
                     }
@@ -12126,7 +12143,7 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                     index.benchmark_mark_installed();
                     #[cfg(any(test, feature = "benchmark-internals"))]
                     let installed_receipt = index.benchmark_build_receipt();
-                    collection.streamer.hnsw = Some(index);
+                    collection.streamer.install_hnsw(index);
                     collection.index_build_in_flight = false;
                     drop(collection);
                     #[cfg(any(test, feature = "benchmark-internals"))]

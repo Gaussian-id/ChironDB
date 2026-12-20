@@ -649,17 +649,37 @@ pub async fn require_http_auth(
     let graph_route = is_graph_http_path(canonical_http_path(path));
     let mcp_route = canonical_http_path(path) == "/mcp";
     let collection = extract_collection_from_path(path).map(str::to_string);
-    audit_http(
-        &db,
-        "authentication",
-        "http_authenticate",
-        "success",
-        collection.as_deref(),
-        &principal.id,
-        principal.tenant_id.as_deref(),
-        request_id.as_deref(),
-        None,
-    )?;
+    let audit_authenticated = || {
+        audit_http(
+            &db,
+            "authentication",
+            "http_authenticate",
+            "success",
+            collection.as_deref(),
+            &principal.id,
+            principal.tenant_id.as_deref(),
+            request_id.as_deref(),
+            None,
+        )
+    };
+    // A load-shed request is audited by its one denial record, written after
+    // the admission checks below; the record names the same principal and
+    // route this authentication record would.
+    let audit_shed = |operation: &str| {
+        crate::dispatch::dispatch_shed_audit(&db, || {
+            audit_http(
+                &db,
+                "resource",
+                operation,
+                "denied",
+                collection.as_deref(),
+                &principal.id,
+                principal.tenant_id.as_deref(),
+                request_id.as_deref(),
+                Some("resource_exhausted"),
+            )
+        })
+    };
     // Direct graph routes perform the complete graph-specific role,
     // capability and collection check in their handler. Doing the generic
     // collection/role check first would leak a different error envelope and,
@@ -682,6 +702,7 @@ pub async fn require_http_auth(
         authorize(&principal, operation, collection.as_deref())
     };
     if let Err(error) = decision {
+        audit_authenticated()?;
         audit_http(
             &db,
             "authorization",
@@ -719,17 +740,8 @@ pub async fn require_http_auth(
             let Some(permit) = auth.begin_http_work(&principal).await else {
                 metrics::counter!("gaussdb_work_limited_requests_total", "transport" => "http")
                     .increment(1);
-                audit_http(
-                    &db,
-                    "resource",
-                    "http_work_limit",
-                    "denied",
-                    collection.as_deref(),
-                    &principal.id,
-                    principal.tenant_id.as_deref(),
-                    request_id.as_deref(),
-                    Some("resource_exhausted"),
-                )?;
+                audit_shed("http_work_limit")?;
+                tokio::time::sleep(crate::dispatch::SHED_RESPONSE_DELAY).await;
                 return Err(crate::api::coded_error(
                     StatusCode::TOO_MANY_REQUESTS,
                     "server overloaded",
@@ -739,6 +751,7 @@ pub async fn require_http_auth(
             };
             Some(Arc::new(permit))
         };
+        audit_authenticated()?;
         if let Some(permit) = &_work_permit {
             request.extensions_mut().insert(Arc::clone(permit));
         }
@@ -765,17 +778,8 @@ pub async fn require_http_auth(
     } else {
         metrics::counter!("gaussdb_rate_limited_requests_total", "transport" => "http")
             .increment(1);
-        audit_http(
-            &db,
-            "resource",
-            "http_rate_limit",
-            "denied",
-            collection.as_deref(),
-            &principal.id,
-            principal.tenant_id.as_deref(),
-            request_id.as_deref(),
-            Some("resource_exhausted"),
-        )?;
+        audit_shed("http_rate_limit")?;
+        tokio::time::sleep(crate::dispatch::SHED_RESPONSE_DELAY).await;
         Err(crate::api::coded_error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate limit exceeded",
@@ -893,6 +897,50 @@ impl Interceptor for GrpcAuthInterceptor {
                 .map_err(|_| Status::unavailable("audit unavailable"))?;
             return Err(Status::unauthenticated("missing or invalid api key"));
         };
+        let request_id = request
+            .metadata()
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        // A load-shed call is audited by its one denial record; authentication
+        // is audited only once the call passed rate and work admission.
+        let audit_shed = |operation: &str| {
+            crate::dispatch::dispatch_shed_audit(&self.db, || {
+                self.db.audit_access_event(
+                    "resource",
+                    operation,
+                    "denied",
+                    None,
+                    &permission.id,
+                    permission.tenant_id.as_deref(),
+                    "grpc",
+                    request_id.as_deref(),
+                    Some("resource_exhausted"),
+                )
+            })
+            .map_err(|_| Status::unavailable("audit unavailable"))
+        };
+        if !self.auth.allows_principal_request(&permission) {
+            metrics::counter!("gaussdb_rate_limited_requests_total", "transport" => "grpc")
+                .increment(1);
+            audit_shed("grpc_rate_limit")?;
+            return Err(Status::resource_exhausted("rate limit exceeded"));
+        }
+        let admission = request
+            .extensions()
+            .get::<crate::grpc_admission::SearchAdmission>()
+            .cloned();
+        let work_permit = if admission.is_some() {
+            None
+        } else {
+            let Some(work_permit) = self.auth.try_begin_work(&permission) else {
+                metrics::counter!("gaussdb_work_limited_requests_total", "transport" => "grpc")
+                    .increment(1);
+                audit_shed("grpc_work_limit")?;
+                return Err(Status::resource_exhausted("server overloaded"));
+            };
+            Some(Arc::new(work_permit))
+        };
         if let Some(audit) = request.extensions().get::<crate::grpc_audit::SearchAudit>() {
             audit.authenticate(
                 &self.db,
@@ -900,11 +948,7 @@ impl Interceptor for GrpcAuthInterceptor {
                     principal_id: permission.id.clone(),
                     tenant_id: permission.tenant_id.clone(),
                     transport: "grpc".to_string(),
-                    request_id: request
-                        .metadata()
-                        .get("x-request-id")
-                        .and_then(|value| value.to_str().ok())
-                        .map(str::to_owned),
+                    request_id: request_id.clone(),
                 },
             )?;
         } else {
@@ -917,74 +961,19 @@ impl Interceptor for GrpcAuthInterceptor {
                     &permission.id,
                     permission.tenant_id.as_deref(),
                     "grpc",
-                    request
-                        .metadata()
-                        .get("x-request-id")
-                        .and_then(|value| value.to_str().ok()),
+                    request_id.as_deref(),
                     None,
                 )
                 .map_err(|_| Status::unavailable("audit unavailable"))?;
         }
-        if !self.auth.allows_principal_request(&permission) {
-            metrics::counter!("gaussdb_rate_limited_requests_total", "transport" => "grpc")
-                .increment(1);
-            self.db
-                .audit_access_event(
-                    "resource",
-                    "grpc_rate_limit",
-                    "denied",
-                    None,
-                    &permission.id,
-                    permission.tenant_id.as_deref(),
-                    "grpc",
-                    request
-                        .metadata()
-                        .get("x-request-id")
-                        .and_then(|value| value.to_str().ok()),
-                    Some("resource_exhausted"),
-                )
-                .map_err(|_| Status::unavailable("audit unavailable"))?;
-            return Err(Status::resource_exhausted("rate limit exceeded"));
-        }
-        let work_permit = if let Some(admission) = request
-            .extensions()
-            .get::<crate::grpc_admission::SearchAdmission>()
-        {
+        if let Some(admission) = admission {
             admission.register(
                 self.auth.clone(),
                 self.db.clone(),
                 permission.clone(),
-                request
-                    .metadata()
-                    .get("x-request-id")
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned),
+                request_id,
             )?;
-            None
-        } else {
-            let Some(work_permit) = self.auth.try_begin_work(&permission) else {
-                metrics::counter!("gaussdb_work_limited_requests_total", "transport" => "grpc")
-                    .increment(1);
-                self.db
-                    .audit_access_event(
-                        "resource",
-                        "grpc_work_limit",
-                        "denied",
-                        None,
-                        &permission.id,
-                        permission.tenant_id.as_deref(),
-                        "grpc",
-                        request
-                            .metadata()
-                            .get("x-request-id")
-                            .and_then(|value| value.to_str().ok()),
-                        Some("resource_exhausted"),
-                    )
-                    .map_err(|_| Status::unavailable("audit unavailable"))?;
-                return Err(Status::resource_exhausted("server overloaded"));
-            };
-            Some(Arc::new(work_permit))
-        };
+        }
         // The resolved principal travels with the request so a handler can
         // build a tenant scope from it. Without this the gRPC path would have
         // no identity to scope by and would be unable to serve a
@@ -1108,6 +1097,9 @@ fn bearer_value(value: Option<&str>) -> Option<&str> {
 fn principal_key(key: Option<&str>) -> String {
     key.map_or_else(|| "anonymous".to_string(), crate::rbac::legacy_principal_id)
 }
+
+#[cfg(test)]
+mod shed_tests;
 
 #[cfg(test)]
 mod tests {

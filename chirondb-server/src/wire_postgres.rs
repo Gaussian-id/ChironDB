@@ -95,8 +95,8 @@ async fn write_legacy_work_error<W: AsyncWrite + Unpin>(
             "server overloaded",
         )
     };
-    if db
-        .audit_access_event(
+    if crate::dispatch::dispatch_shed_audit(db, || {
+        db.audit_access_event(
             "resource",
             operation,
             outcome,
@@ -107,9 +107,13 @@ async fn write_legacy_work_error<W: AsyncWrite + Unpin>(
             None,
             Some(code),
         )
-        .is_err()
+    })
+    .is_err()
     {
         return write_audit_unavailable(writer).await;
+    }
+    if !cancelled {
+        tokio::time::sleep(crate::dispatch::SHED_RESPONSE_DELAY).await;
     }
     write_error_response(writer, "ERROR", state, message, None).await
 }
@@ -584,6 +588,7 @@ where
                 };
                 let _active_query = backend.begin_query();
                 if !auth.allows_principal_request(&principal) {
+                    tokio::time::sleep(crate::dispatch::SHED_RESPONSE_DELAY).await;
                     write_error_response(
                         &mut writer,
                         "ERROR",
