@@ -97,7 +97,8 @@ jobs:
             export LC_ALL=C
             export TZ=UTC
             export ZERO_AR_DATE=1
-            export RUSTFLAGS="--remap-path-prefix=${source}=/workspace --remap-path-prefix=${RUNNER_TEMP}=/build --remap-path-prefix=/project=/workspace --remap-path-prefix=/home/runner/.cargo=/cargo --remap-path-prefix=/Users/runner/.cargo=/cargo"
+            # rustc applies the last matching rule, so the source folder comes after its parent.
+            export RUSTFLAGS="--remap-path-prefix=${RUNNER_TEMP}=/build --remap-path-prefix=${source}=/workspace --remap-path-prefix=/project=/workspace --remap-path-prefix=/home/runner/.cargo=/cargo --remap-path-prefix=/Users/runner/.cargo=/cargo"
             if [ "$USE_CROSS" = "true" ]; then
               (cd "$source" && cross build --release --locked --bins --target "$TARGET")
             else

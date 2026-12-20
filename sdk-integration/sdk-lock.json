@@ -1,14 +1,14 @@
 {
   "rust": {
     "repository": "Gaussian-id/chirondb-rust",
-    "revision": "69a896dd47d8e9045ddbd645419fb9f003324bf9"
+    "revision": "7a36f631e2a436f43399e6c10aae3db46ac90c1a"
   },
   "python": {
     "repository": "Gaussian-id/chirondb-py",
-    "revision": "3a68b8759e3ba725670bfabf2f75e26ead7a04c7"
+    "revision": "e31ea8cb8ba4f4ce63776708c533e5153146189a"
   },
   "node": {
     "repository": "Gaussian-id/chirondb-js",
-    "revision": "eba35cb075444327ae939fbf0067bf3ffb498b9d"
+    "revision": "4dd39baede9678bdbfb73930acabc7f07859e5f9"
   }
 }
