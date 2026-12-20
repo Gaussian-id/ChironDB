@@ -13,7 +13,7 @@ use crate::{
     error::{GaussError, Result},
     h2qg::H2qgIndex,
     model::{HybridFusion, Point, SearchHit, SearchResponse, SparseVector},
-    sparse_index::{SparseIndex, SparsePosting},
+    sparse_index::{SparseIndex, SparsePosting, sparse_length_divisor},
 };
 
 mod candidates;
@@ -782,6 +782,9 @@ pub(crate) struct SparseSearchParams<'a> {
     pub(crate) budget: Option<Duration>,
     pub(crate) started: Instant,
     pub(crate) cancelled: Option<&'a std::sync::atomic::AtomicBool>,
+    /// Statistics domain for length damping: the caller's tenant when it is
+    /// tenant-scoped (see `TenantScope::statistics_tenant`), `None` for all.
+    pub(crate) tenant: Option<&'a str>,
 }
 
 pub(crate) fn sparse_search_ranked(
@@ -797,7 +800,9 @@ pub(crate) fn sparse_search_ranked(
         budget,
         started,
         cancelled,
+        tenant,
     } = params;
+    let average_mass = sparse_index.average_mass(tenant);
     let use_block_max = sparse_query_can_use_block_max(sparse_index, query);
     let strategy = if use_block_max {
         "block_max"
@@ -815,6 +820,7 @@ pub(crate) fn sparse_search_ranked(
     let mut outcome = if use_block_max {
         sparse_search_block_max(
             sparse_index,
+            average_mass,
             points,
             query,
             limit,
@@ -827,6 +833,7 @@ pub(crate) fn sparse_search_ranked(
     } else {
         sparse_search_exhaustive(
             sparse_index,
+            average_mass,
             points,
             query,
             payload_candidates,
@@ -858,6 +865,7 @@ fn sparse_query_can_use_block_max(sparse_index: &SparseIndex, query: &SparseVect
 #[allow(clippy::too_many_arguments)]
 fn sparse_search_exhaustive(
     sparse_index: &SparseIndex,
+    average_mass: f32,
     points: &dyn PointResolver,
     query: &SparseVector,
     payload_candidates: Option<&HashSet<String>>,
@@ -885,7 +893,8 @@ fn sparse_search_exhaustive(
                 searched += 1;
                 // B4 (Phase 1): clone the id only on first insert; subsequent
                 // term-postings for the same doc reuse the existing slot.
-                let contrib = query_value * posting.value;
+                let contrib =
+                    query_value * posting.value / sparse_length_divisor(posting.mass, average_mass);
                 match scores.get_mut(posting.id.as_str()) {
                     Some(slot) => *slot += contrib,
                     None => {
@@ -905,6 +914,7 @@ fn sparse_search_exhaustive(
 #[allow(clippy::too_many_arguments)]
 fn sparse_search_block_max(
     sparse_index: &SparseIndex,
+    average_mass: f32,
     points: &dyn PointResolver,
     query: &SparseVector,
     limit: usize,
@@ -917,7 +927,10 @@ fn sparse_search_block_max(
     let mut terms = AdmittedVec::default();
     for (&dimension, &query_value) in query.indices.iter().zip(&query.values) {
         if let Some(list) = sparse_index.dimensions.get(&dimension) {
-            let bound = query_value * list.max_value;
+            // The largest weight over the shortest document bounds every
+            // length-normalised contribution in the list.
+            let bound =
+                query_value * list.max_value / sparse_length_divisor(list.min_mass, average_mass);
             terms.push((dimension, query_value, bound.max(0.0)))?;
         }
     }
@@ -948,7 +961,9 @@ fn sparse_search_block_max(
     let mut scores = ranking::BorrowedMap::<f32>::default();
     let mut searched = 0;
     let mut degraded = false;
-    'term_scan: for (term_position, (dimension, query_value, _)) in terms.iter().enumerate() {
+    'term_scan: for (term_position, (dimension, query_value, term_bound)) in
+        terms.iter().enumerate()
+    {
         let Some(list) = sparse_index.dimensions.get(dimension) else {
             continue;
         };
@@ -956,27 +971,31 @@ fn sparse_search_block_max(
         let prev_upper = prefix_bounds[term_position];
 
         // WAND term-level pruning: upper bound for any doc = prev_upper + term_max + future.
-        // Since postings are sorted value-desc, list.max_value is the max any doc contributes.
+        // `term_bound` is the max any doc in this list contributes.
         // If this can't beat the threshold, skip the entire term.
         if let Some(threshold) = sparse_score_threshold(&scores, limit)?
-            && prev_upper + *query_value * list.max_value + remaining_bound < threshold
+            && prev_upper + *term_bound + remaining_bound < threshold
         {
             continue 'term_scan;
         }
 
+        // Scores only grow, so a threshold computed before later blocks were
+        // scanned stays a safe lower bound; refresh it only after a scan.
+        let mut block_threshold = sparse_score_threshold(&scores, limit)?;
         for block in &list.blocks {
             if sparse_should_stop(budget, started, cancelled) {
                 degraded = true;
                 break 'term_scan;
             }
-            if let Some(threshold) = sparse_score_threshold(&scores, limit)? {
+            if let Some(threshold) = block_threshold {
+                let block_contribution = *query_value * block.max_value
+                    / sparse_length_divisor(block.min_mass, average_mass);
                 // Conservative block bound: uses global prev_upper (not per-block existing).
-                // Blocks are sorted value-desc so max_value decreases; once this fails,
-                // all remaining blocks for this term also fail → break instead of continue.
-                let conservative_bound =
-                    prev_upper + *query_value * block.max_value + remaining_bound;
+                // Blocks are sorted by raw value, not by length-normalised
+                // contribution, so a failing block does not bound later ones.
+                let conservative_bound = prev_upper + block_contribution + remaining_bound;
                 if conservative_bound < threshold {
-                    break;
+                    continue;
                 }
                 // Precise check: use the actual maximum accumulated score for docs in this block.
                 let existing = max_existing_sparse_score_in_block(
@@ -986,7 +1005,7 @@ fn sparse_search_block_max(
                     payload_candidates,
                     filter,
                 )?;
-                let block_bound = existing + *query_value * block.max_value + remaining_bound;
+                let block_bound = existing + block_contribution + remaining_bound;
                 if block_bound < threshold {
                     // This specific block fails with exact existing scores, but a later block
                     // could have docs with higher existing scores → skip block, not entire term.
@@ -1003,7 +1022,8 @@ fn sparse_search_block_max(
                 }
                 searched += 1;
                 // B4 (Phase 1): single clone-on-insert in block-max sparse loop.
-                let contrib = *query_value * posting.value;
+                let contrib = *query_value * posting.value
+                    / sparse_length_divisor(posting.mass, average_mass);
                 match scores.get_mut(posting.id.as_str()) {
                     Some(slot) => *slot += contrib,
                     None => {
@@ -1011,6 +1031,7 @@ fn sparse_search_block_max(
                     }
                 }
             }
+            block_threshold = sparse_score_threshold(&scores, limit)?;
         }
     }
     Ok(SparseSearchOutcome {
@@ -1751,7 +1772,8 @@ mod tests {
         }
         let index = build_sparse_index(&points);
 
-        // Query: term 0 weight 1.0, term 1 weight 0.5 → winner score = 10+2.5=12.5
+        // Query: term 0 weight 1.0, term 1 weight 0.5 → winner dot product = 10+2.5=12.5,
+        // length-normalised by its L1 mass 15 against the average mass (15+12+48*0.1)/50.
         let outcome = sparse_search_ranked(
             &index,
             &points,
@@ -1763,6 +1785,7 @@ mod tests {
                 budget: None,
                 started: Instant::now(),
                 cancelled: None,
+                tenant: None,
             },
         )
         .unwrap();
@@ -1770,7 +1793,133 @@ mod tests {
         assert_eq!(outcome.ranked.len(), 2);
         assert_eq!(outcome.ranked[0].id, "winner");
         assert_eq!(outcome.ranked[1].id, "second");
-        assert!((outcome.ranked[0].score - 12.5).abs() < 1e-4);
+        let expected = 12.5 / crate::sparse_index::sparse_length_divisor(15.0, 31.8 / 50.0);
+        assert!((outcome.ranked[0].score - expected).abs() < 1e-4);
+    }
+
+    #[test]
+    fn block_max_scans_short_documents_after_pruned_long_ones() {
+        // Raw-value order puts 48 long, heavy documents in the first three
+        // blocks and 200 short documents after them. After length damping
+        // the short ones win, so a pruned long block must not end the scan.
+        let all_terms = (0..40).collect::<Vec<u32>>();
+        let mut points = HashMap::new();
+        for doc in 0..48 {
+            let mut values = vec![10.0; all_terms.len()];
+            values[0] = 10.0 - doc as f32 * 0.01;
+            let id = format!("long-{doc:02}");
+            points.insert(id.clone(), make_point(&id, sv(&all_terms, &values)));
+        }
+        for doc in 0..200 {
+            let id = format!("short-{doc:03}");
+            points.insert(
+                id.clone(),
+                make_point(&id, sv(&[0], &[3.0 + doc as f32 * 0.005])),
+            );
+        }
+        let index = build_sparse_index(&points);
+        let outcome = sparse_search_ranked(
+            &index,
+            &points,
+            SparseSearchParams {
+                query: &sv(&[0], &[1.0]),
+                limit: 2,
+                payload_candidates: None,
+                filter: None,
+                budget: None,
+                started: Instant::now(),
+                cancelled: None,
+                tenant: None,
+            },
+        )
+        .unwrap();
+        let ids = outcome
+            .ranked
+            .iter()
+            .map(|point| point.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["short-199", "short-198"]);
+    }
+
+    #[test]
+    fn block_max_matches_exhaustive_under_length_normalisation() {
+        // Length normalisation makes block bounds non-monotone in block order
+        // (a later block may hold a shorter document), so pruning must stay
+        // exact. Mix short, long and stuffed documents and compare the
+        // pruned top-k with the exhaustive one.
+        let mut state = 0x00C0_FFEE_u64;
+        let mut next = move |bound: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % bound
+        };
+        let mut points = HashMap::new();
+        for doc in 0..600 {
+            let nnz = if doc % 50 == 0 { 64 } else { 1 + next(8) };
+            let mut terms = (0..nnz).map(|_| next(40) as u32).collect::<Vec<_>>();
+            terms.sort_unstable();
+            terms.dedup();
+            let values = terms
+                .iter()
+                .map(|_| 0.1 + next(1_000) as f32 / 100.0)
+                .collect::<Vec<_>>();
+            let id = format!("doc-{doc}");
+            points.insert(id.clone(), make_point(&id, sv(&terms, &values)));
+        }
+        let index = build_sparse_index(&points);
+        for _ in 0..100 {
+            let mut terms = (0..3).map(|_| next(40) as u32).collect::<Vec<_>>();
+            terms.sort_unstable();
+            terms.dedup();
+            let values = terms
+                .iter()
+                .map(|_| 0.5 + next(100) as f32 / 100.0)
+                .collect::<Vec<_>>();
+            let query = sv(&terms, &values);
+            assert!(sparse_query_can_use_block_max(&index, &query));
+            let limit = 10;
+            let started = Instant::now();
+            let average_mass = index.average_mass(None);
+            let mut pruned = sparse_search_block_max(
+                &index,
+                average_mass,
+                &points,
+                &query,
+                limit,
+                None,
+                None,
+                None,
+                started,
+                None,
+            )
+            .unwrap()
+            .ranked;
+            let mut exhaustive = sparse_search_exhaustive(
+                &index,
+                average_mass,
+                &points,
+                &query,
+                None,
+                None,
+                None,
+                started,
+                None,
+            )
+            .unwrap()
+            .ranked;
+            for ranked in [&mut pruned, &mut exhaustive] {
+                ranked.sort_unstable_by(rank_order);
+                ranked.truncate(limit);
+            }
+            // Term order differs between the two paths, so compare scores
+            // up to float summation error.
+            assert_eq!(pruned.len(), exhaustive.len(), "query {query:?}");
+            for (left, right) in pruned.iter().zip(exhaustive.iter()) {
+                assert_eq!(left.id, right.id, "query {query:?}");
+                assert!((left.score - right.score).abs() < 1e-4, "query {query:?}");
+            }
+        }
     }
 
     #[test]
@@ -1789,6 +1938,7 @@ mod tests {
                 budget: None,
                 started: Instant::now(),
                 cancelled: Some(&cancelled),
+                tenant: None,
             },
         )
         .unwrap();
@@ -1829,6 +1979,7 @@ mod tests {
                 budget: None,
                 started: Instant::now(),
                 cancelled: None,
+                tenant: None,
             },
         )
         .unwrap();
@@ -1870,6 +2021,7 @@ mod tests {
                     budget: None,
                     started: Instant::now(),
                     cancelled: None,
+                    tenant: None,
                 },
             );
             assert!(
@@ -1930,6 +2082,7 @@ mod tests {
                 budget: None,
                 started: Instant::now(),
                 cancelled: None,
+                tenant: None,
             },
         )
         .unwrap();
@@ -1963,6 +2116,7 @@ mod tests {
                         budget: None,
                         started: Instant::now(),
                         cancelled: None,
+                        tenant: None,
                     },
                 );
                 assert!(
@@ -1983,6 +2137,7 @@ mod tests {
                         budget: None,
                         started: Instant::now(),
                         cancelled: None,
+                        tenant: None,
                     },
                 )
                 .unwrap();

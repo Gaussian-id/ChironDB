@@ -1328,10 +1328,11 @@ impl Parser {
                 projection.push(self.parse_select_item()?);
             }
         }
-        // FROM is required for our shapes (no SELECT without FROM).
+        // FROM is required for our shapes. `SELECT 1` is answered earlier by
+        // the pg_catalog intercept.
         if !self.consume_keyword("from") {
             return Err(unsupported(
-                "SELECT without FROM (such as `SELECT 1`) is not supported; query a table",
+                "SELECT without FROM is supported only for a constant such as `SELECT 1`; query a table",
                 "#select-shapes",
             ));
         }

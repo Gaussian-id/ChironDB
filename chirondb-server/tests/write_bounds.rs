@@ -1,6 +1,7 @@
-//! RT-20 / RT-21: opt-in collection write bounds (`max_vector_norm`,
+//! Collection write bounds (`max_vector_norm`,
 //! `max_sparse_nnz`, `max_sparse_weight`) are settable over HTTP and gRPC,
-//! returned by both, and enforced on upsert. Unset = unbounded.
+//! returned by both, and enforced on upsert. Unset at create takes the safe
+//! default; 0 disables a bound.
 
 #[allow(dead_code)]
 mod common;
@@ -124,7 +125,8 @@ async fn http_create_sets_limits_and_upsert_enforces_them() {
     assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
     assert!(rejected.text().await.unwrap().contains("max_sparse_weight"));
 
-    // Unset limits are omitted from the response and stay unbounded.
+    // Unset limits take the defaults, returned in the response; oversized
+    // dense and sparse payloads get a 400 that names the bound and how to raise it.
     let plain = post(
         address,
         "/collections",
@@ -133,14 +135,54 @@ async fn http_create_sets_limits_and_upsert_enforces_them() {
     .await;
     assert_eq!(plain.status(), StatusCode::OK);
     let plain: Value = plain.json().await.unwrap();
+    assert_eq!(plain["max_vector_norm"], json!(10000.0));
+    assert_eq!(plain["max_sparse_nnz"], json!(4096));
+    assert_eq!(plain["max_sparse_weight"], json!(100.0));
+    let rejected = put(
+        address,
+        "/collections/plain/points",
+        upsert(json!([1.0e6, 0.0]), None),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let message = rejected.text().await.unwrap();
+    assert!(message.contains("max_vector_norm 10000"), "{message}");
+    assert!(message.contains("0 disables"), "{message}");
+    let stuffed =
+        Some(json!({"indices": (0..200).collect::<Vec<u32>>(), "values": vec![1000.0; 200]}));
+    let rejected = put(
+        address,
+        "/collections/plain/points",
+        upsert(json!([1.0, 0.0]), stuffed.clone()),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        rejected
+            .text()
+            .await
+            .unwrap()
+            .contains("max_sparse_weight 100")
+    );
+
+    // 0 disables a bound: omitted from the response, previous unbounded behaviour.
+    let open = post(
+        address,
+        "/collections",
+        json!({"name": "open", "vector_dim": 2, "metric": "dot",
+               "max_vector_norm": 0.0, "max_sparse_nnz": 0, "max_sparse_weight": 0.0}),
+    )
+    .await;
+    assert_eq!(open.status(), StatusCode::OK);
+    let open: Value = open.json().await.unwrap();
     for key in ["max_vector_norm", "max_sparse_nnz", "max_sparse_weight"] {
-        assert!(plain.get(key).is_none(), "{key}");
+        assert!(open.get(key).is_none(), "{key}");
     }
     assert_eq!(
         put(
             address,
-            "/collections/plain/points",
-            upsert(json!([1.0e6, 0.0]), None)
+            "/collections/open/points",
+            upsert(json!([1.0e6, 0.0]), stuffed)
         )
         .await
         .status(),
@@ -149,8 +191,7 @@ async fn http_create_sets_limits_and_upsert_enforces_them() {
 
     // Invalid limit values are refused at create.
     for body in [
-        json!({"name": "bad-norm", "vector_dim": 2, "max_vector_norm": 0.0}),
-        json!({"name": "bad-nnz", "vector_dim": 2, "max_sparse_nnz": 0}),
+        json!({"name": "bad-norm", "vector_dim": 2, "max_vector_norm": -1.0}),
         json!({"name": "bad-weight", "vector_dim": 2, "max_sparse_weight": -1.0}),
     ] {
         let response = post(address, "/collections", body.clone()).await;
@@ -223,9 +264,9 @@ async fn grpc_create_round_trips_limits() {
         .await
         .expect("create plain")
         .into_inner();
-    assert_eq!(plain.max_vector_norm, None);
-    assert_eq!(plain.max_sparse_nnz, None);
-    assert_eq!(plain.max_sparse_weight, None);
+    assert_eq!(plain.max_vector_norm, Some(10_000.0));
+    assert_eq!(plain.max_sparse_nnz, Some(4096));
+    assert_eq!(plain.max_sparse_weight, Some(100.0));
 
     let invalid = client
         .create_collection(common::grpc_auth_request(

@@ -575,15 +575,39 @@ API credentials, and RBAC with stable principal IDs are also required.
 
 **Process log.** Plain-text log lines at level `info` by default. Set
 `RUST_LOG` to change it; `RUST_LOG=debug` also logs each HTTP request's method,
-path, status and latency.
+path, status and latency (`RUST_LOG=info,tower_http=debug` logs only those
+request lines on top of `info`). Colour codes are used only when the log goes
+to a terminal, and never when `NO_COLOR` is set.
+
+**JSON log lines.** `--log-format json` (or `log_format = "json"` in the
+config file, or `CHIRONDB_LOG_FORMAT=json`) writes one JSON object per line
+with no colour codes, for log collectors. The default is `text`.
+
+**Request ids.** Every HTTP and gRPC response carries an `x-request-id` header,
+errors and `429` responses included. Send your own `x-request-id` (1 to 128
+visible ASCII characters, no spaces) and the server keeps it; otherwise it
+generates a UUID. A gRPC call that ends at a deadline (`grpc-timeout`, or the
+35 second limit in protected mode) has no id. Log lines written while the
+request runs carry it as `request_id` (in JSON, inside the `span` and `spans`
+fields). Two limits apply: work that the server moves to a blocking thread
+(for example HTTP hybrid, multi, recommend, rerank, text hybrid, calibrate and
+SQL requests, several gRPC calls, and most protected-mode HTTP work) writes
+lines without the id, and a log level above `info`, such as `RUST_LOG=warn`,
+removes it from every line.
 
 **Tracing.** OpenTelemetry export is on when `CHIRONDB_OTEL=1` or an
 `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` variable is
 set.
 
 **Audit log.** Every mutation and admin operation is appended to
-`<data-dir>/audit/audit.jsonl` as hash-chained JSON. Send an `x-request-id`
-header and it is recorded as `request_id`, which lets you follow one request.
+`<data-dir>/audit/audit.jsonl` as hash-chained JSON. Only a few records carry
+the request id as `request_id`, for a request with a valid API key. For HTTP,
+these are the records for authentication, reads, and permission, rate-limit
+and overload denials. For gRPC, these are the records for authentication and
+for rate-limit and overload denials. All other records have no id, among them
+mutation and admin records, failed authentication, gRPC reads and permission
+denials, HTTP graph permission denials, and all records of protected mode. So
+you cannot find a write, or a gRPC read, by its request id in the audit log.
 `chironctl security verify-audit` checks the chain while the server is stopped.
 
 **Config file.** `--config <file>` reads a TOML file (unknown keys are

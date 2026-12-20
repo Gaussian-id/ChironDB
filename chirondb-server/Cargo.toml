@@ -110,6 +110,9 @@ tonic-prost = "0.14.6"
 tonic-reflection = "0.14.6"
 tonic-web = "0.14.6"
 tower-http = { version = "0.6.10", features = ["cors", "trace"] }
+# Already in the build through axum/tonic; named here for the `Layer` trait
+# that tonic's `Server::layer` needs.
+tower-layer = "0.3.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.23.1", features = ["v4", "serde"] }

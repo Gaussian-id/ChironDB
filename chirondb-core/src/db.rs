@@ -1339,6 +1339,9 @@ impl Db {
             cold_object_store.as_ref(),
             transaction_journal.storage_projection_authority()?,
         )?;
+        for collection in collections.values() {
+            warn_disabled_write_bounds(&collection.read().config);
+        }
         // A snapshot's first activation is an import. Once identity exists,
         // legitimate live mutations may have advanced beyond its old marker.
         if !data_dir.join(GRAPH_IDENTITY_FILE).try_exists()? {
@@ -4089,7 +4092,8 @@ impl Db {
         mut request: HybridSearchRequest,
         scope: &crate::tenant::TenantScope,
     ) -> Result<SearchResponse> {
-        request.filter = scope.scope_filter(self.tenant_enforcement(), request.filter)?;
+        let enforcement = self.tenant_enforcement();
+        request.filter = scope.scope_filter(enforcement, request.filter)?;
         if request.graph.is_some() {
             return self.graph_hybrid_search_scoped_controlled(
                 collection_name,
@@ -4098,7 +4102,11 @@ impl Db {
                 self.build_lifecycle.cancellation(),
             );
         }
-        self.hybrid_search_unguarded(collection_name, request)
+        self.hybrid_search_unguarded(
+            collection_name,
+            request,
+            scope.statistics_tenant(enforcement),
+        )
     }
 
     pub fn multi_search_scoped(
@@ -5636,6 +5644,7 @@ impl Db {
             let point = col.streamer.points.get_mut(id).unwrap();
             remove_payload_point(&mut col.payload_index, point);
             col.sparse_index.text.remove(point);
+            let old_tenant = crate::sparse_index::point_tenant(point);
             if merge {
                 if let (Some(existing_obj), Some(new_obj)) =
                     (point.payload.as_object_mut(), payload.as_object())
@@ -5651,6 +5660,7 @@ impl Db {
             }
             insert_payload_point(&mut col.payload_index, point);
             col.sparse_index.text.insert(point);
+            crate::sparse_index::retenant_sparse_point(&mut col.sparse_index, old_tenant, point);
             point.clone()
         };
         col.streamer.refresh_point_bytes(old_bytes, id);
@@ -6044,13 +6054,16 @@ impl Db {
                 "graph-constrained hybrid search requires `hybrid_search_scoped`".to_string(),
             ));
         }
-        self.hybrid_search_unguarded(collection_name, request)
+        self.hybrid_search_unguarded(collection_name, request, None)
     }
 
+    /// `statistics_tenant` is the caller's corpus-statistics domain; see
+    /// `TenantScope::statistics_tenant`.
     fn hybrid_search_unguarded(
         &self,
         collection_name: &str,
         request: HybridSearchRequest,
+        statistics_tenant: Option<&str>,
     ) -> Result<SearchResponse> {
         debug_assert!(request.graph.is_none());
         let _lifecycle = self.lifecycle_gate.read();
@@ -6261,6 +6274,7 @@ impl Db {
                     budget,
                     started,
                     cancelled: Some(&self.shutdown_lifecycle.cancelled),
+                    tenant: statistics_tenant,
                 },
             )?;
             searched += sparse.searched;
@@ -10414,12 +10428,13 @@ fn validate_config(config: &CollectionConfig) -> Result<()> {
             "recall_sla {sla} out of range; must be in 0.5..=1.0"
         )));
     }
-    // RT-20/RT-21 — opt-in write bounds must themselves be usable limits.
+    // Write bounds must be usable limits (`normalize` has
+    // already turned 0, "disabled", into `None`).
     if let Some(norm) = config.max_vector_norm
         && !(norm.is_finite() && norm > 0.0)
     {
         return Err(GaussError::InvalidRequest(format!(
-            "max_vector_norm {norm} is invalid; must be finite and > 0"
+            "max_vector_norm {norm} is invalid; must be finite and > 0, or 0 to disable it"
         )));
     }
     if config.max_sparse_nnz == Some(0) {
@@ -10431,7 +10446,7 @@ fn validate_config(config: &CollectionConfig) -> Result<()> {
         && !(weight.is_finite() && weight > 0.0)
     {
         return Err(GaussError::InvalidRequest(format!(
-            "max_sparse_weight {weight} is invalid; must be finite and > 0"
+            "max_sparse_weight {weight} is invalid; must be finite and > 0, or 0 to disable it"
         )));
     }
     if config
@@ -12365,7 +12380,7 @@ fn warn_extreme_vector_norm(config: &CollectionConfig, point: &Point) {
             norm,
             threshold = EXTREME_VECTOR_NORM,
             "accepted a dot-metric vector with an extreme L2 norm; it can dominate search results. \
-             Set max_vector_norm on the collection to bound it (further warnings suppressed for {EXTREME_VECTOR_NORM_WARN_INTERVAL_SECS}s)"
+             max_vector_norm is disabled on this collection; recreate it with a bound (further warnings suppressed for {EXTREME_VECTOR_NORM_WARN_INTERVAL_SECS}s)"
         );
     }
 }
@@ -12433,14 +12448,49 @@ fn validate_sparse_vector(sparse_vector: &SparseVector) -> Result<()> {
     Ok(())
 }
 
+/// Write bounds are fixed at collection creation, so a rejected write names
+/// the only way to raise one.
+const RAISE_WRITE_BOUND_HINT: &str = "limits are fixed at creation: create the collection with a higher value (0 disables the limit)";
+
+/// Write bounds that are off for `config`: disabled at create, or
+/// left unset by a collection created before the defaults existed.
+fn disabled_write_bounds(config: &CollectionConfig) -> Vec<&'static str> {
+    let mut disabled = Vec::new();
+    if config.vector_dim > 0
+        && config.metric == crate::DistanceMetric::Dot
+        && config.max_vector_norm.is_none()
+    {
+        disabled.push("max_vector_norm");
+    }
+    if config.max_sparse_nnz.is_none() {
+        disabled.push("max_sparse_nnz");
+    }
+    if config.max_sparse_weight.is_none() {
+        disabled.push("max_sparse_weight");
+    }
+    disabled
+}
+
+fn warn_disabled_write_bounds(config: &CollectionConfig) {
+    let disabled = disabled_write_bounds(config);
+    if !disabled.is_empty() {
+        tracing::warn!(
+            collection = %config.name,
+            disabled = ?disabled,
+            "collection write bounds are disabled; one oversized dense or sparse vector can dominate search results"
+        );
+    }
+}
+
 /// RT-20 — reject a written dense vector whose L2 norm exceeds the
-/// collection's opt-in `max_vector_norm`. Accumulates in f64 so large finite
+/// collection's `max_vector_norm`. Accumulates in f64 so large finite
 /// components cannot overflow into a spurious accept or reject.
 fn validate_vector_norm(vector: &[f32], limit: f32, label: &str) -> Result<()> {
     let norm = l2_norm(vector);
     if norm > f64::from(limit) {
         return Err(GaussError::InvalidRequest(format!(
-            "{label} L2 norm {norm} exceeds collection max_vector_norm {limit}"
+            "{label} L2 norm {norm} exceeds collection max_vector_norm {limit}; \
+             {RAISE_WRITE_BOUND_HINT}"
         )));
     }
     Ok(())
@@ -12457,7 +12507,8 @@ fn validate_sparse_vector_bounds(
         let nnz = sparse_vector.indices.len();
         if nnz > limit as usize {
             return Err(GaussError::InvalidRequest(format!(
-                "sparse vector has {nnz} non-zero entries; collection max_sparse_nnz is {limit}"
+                "sparse vector has {nnz} non-zero entries; collection max_sparse_nnz is {limit}; \
+                 {RAISE_WRITE_BOUND_HINT}"
             )));
         }
     }
@@ -12469,7 +12520,8 @@ fn validate_sparse_vector_bounds(
             .find(|value| value.abs() > limit)
     {
         return Err(GaussError::InvalidRequest(format!(
-            "sparse vector weight {weight} exceeds collection max_sparse_weight {limit} (absolute value)"
+            "sparse vector weight {weight} exceeds collection max_sparse_weight {limit} (absolute value); \
+             {RAISE_WRITE_BOUND_HINT}"
         )));
     }
     Ok(())
@@ -14778,6 +14830,7 @@ mod tests {
     mod graph_pitr;
     mod graph_retrieval;
     mod graph_snapshot;
+    mod hybrid_term_stuffing;
     mod partitioned_delta;
     mod projection_binding;
     mod vector_bounds;
@@ -26639,7 +26692,10 @@ mod tests {
         let object_store = TempDir::new().unwrap();
         let db = Db::open(temp.path()).unwrap();
         db.set_cold_object_store_dir(Some(object_store.path().to_path_buf()));
-        db.create_collection(ls_vec_config("docs")).unwrap();
+        // Synthetic sparse weights run to 128, above the default bound of 100.
+        let mut config = ls_vec_config("docs");
+        config.max_sparse_weight = Some(128.0);
+        db.create_collection(config).unwrap();
         db.upsert(
             "docs",
             (0..128)

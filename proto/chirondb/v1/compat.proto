@@ -57,9 +57,10 @@ message CollectionConfig {
   optional float recall_sla = 11;
   // LS-Vec mutable-streamer logical-byte cap. Zero = engine default (512 MiB).
   uint64 streamer_max_bytes = 12;
-  // RT-20/RT-21 opt-in write-path bounds. Unset = unbounded (previous
-  // behavior). When set: max_vector_norm and max_sparse_weight must be finite
-  // and > 0; max_sparse_nnz must be > 0. Defaults are a pending policy decision.
+  // Write-path bounds. Unset = default (max_vector_norm 10000 on
+  // dot collections only, max_sparse_nnz 4096, max_sparse_weight 100); 0 =
+  // disabled. Otherwise max_vector_norm and max_sparse_weight must be finite
+  // and > 0. Responses omit a disabled bound.
   optional float max_vector_norm = 13;
   optional uint32 max_sparse_nnz = 14;
   optional float max_sparse_weight = 15;

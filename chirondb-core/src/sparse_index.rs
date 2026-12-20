@@ -172,6 +172,28 @@ pub(crate) const SPARSE_BLOCK_SIZE: usize = 16;
 pub(crate) struct SparseIndex {
     pub(crate) dimensions: HashMap<u32, SparsePostingList>,
     pub(crate) text: crate::bm25::TextIndex,
+    /// L1 mass of every indexed sparse vector, for the average document
+    /// length used by [`sparse_length_divisor`].
+    mass: MassStatistics,
+    /// The same per payload `tenant_id`, so a tenant-scoped caller's scores
+    /// use only its own tenant's statistics, as BM25's `avgdl` does.
+    tenant_mass: HashMap<Option<String>, MassStatistics>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct MassStatistics {
+    total: f64,
+    documents: usize,
+}
+
+impl MassStatistics {
+    fn average(&self) -> f32 {
+        if self.documents == 0 || self.total <= 0.0 {
+            0.0
+        } else {
+            (self.total / self.documents as f64) as f32
+        }
+    }
 }
 
 impl SparseIndex {
@@ -179,7 +201,97 @@ impl SparseIndex {
         Self {
             dimensions: HashMap::new(),
             text: crate::bm25::TextIndex::with_analyzer(analyzer),
+            mass: MassStatistics::default(),
+            tenant_mass: HashMap::new(),
         }
+    }
+
+    /// Mean L1 mass of the indexed sparse vectors in the caller's statistics
+    /// domain: one tenant's for a tenant-scoped caller, every point's
+    /// otherwise. 0 when the domain has none.
+    pub(crate) fn average_mass(&self, tenant: Option<&str>) -> f32 {
+        match tenant {
+            Some(tenant) => self
+                .tenant_mass
+                .get(&Some(tenant.to_owned()))
+                .map_or(0.0, MassStatistics::average),
+            None => self.mass.average(),
+        }
+    }
+
+    fn add_mass(&mut self, tenant: Option<String>, mass: f32) {
+        for stats in [&mut self.mass, self.tenant_mass.entry(tenant).or_default()] {
+            stats.total += f64::from(mass);
+            stats.documents += 1;
+        }
+    }
+
+    fn remove_mass(&mut self, tenant: Option<String>, mass: f32) {
+        self.mass.total -= f64::from(mass);
+        self.mass.documents = self.mass.documents.saturating_sub(1);
+        if let Some(stats) = self.tenant_mass.get_mut(&tenant) {
+            stats.total -= f64::from(mass);
+            stats.documents = stats.documents.saturating_sub(1);
+            if stats.documents == 0 {
+                self.tenant_mass.remove(&tenant);
+            }
+        }
+    }
+}
+
+/// The payload tenant a point's statistics are filed under (as in BM25).
+pub(crate) fn point_tenant(point: &Point) -> Option<String> {
+    point
+        .payload
+        .get(crate::tenant::TENANT_FIELD)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// A payload update changed `old`'s payload in place to `new`'s, leaving its
+/// sparse vector and postings untouched: move its mass to the new tenant.
+pub(crate) fn retenant_sparse_point(
+    index: &mut SparseIndex,
+    old_tenant: Option<String>,
+    new: &Point,
+) {
+    let Some(sparse_vector) = new.sparse_vector.as_ref() else {
+        return;
+    };
+    let new_tenant = point_tenant(new);
+    if sparse_vector.indices.is_empty() || old_tenant == new_tenant {
+        return;
+    }
+    let mass = sparse_mass(sparse_vector);
+    index.remove_mass(old_tenant, mass);
+    index.add_mass(new_tenant, mass);
+}
+
+/// L1 mass of a sparse vector: the sparse analogue of BM25's document length
+/// (the sum of term frequencies).
+fn sparse_mass(vector: &SparseVector) -> f32 {
+    vector.values.iter().map(|value| value.abs()).sum()
+}
+
+/// Length damping for the sparse dot product, from pivoted document-length
+/// normalisation (Singhal, Buckley & Mitra, SIGIR 1996), the `b` term of
+/// BM25 (Robertson & Zaragoza 2009), with document length = L1 mass:
+/// `max(1, (1 - b) + b * mass / average_mass)`.
+///
+/// A document that stuffs many terms or heavy weights is divided in
+/// proportion to its excess mass, so a single heavy term saturates like
+/// BM25's `tf / (tf + k)` with `k = avg * (1 - b) / b`, independent of the
+/// weight scale. The divisor is floored at 1, so documents at or below the
+/// average mass keep their raw score: impact-weighted vectors (BM25, SPLADE)
+/// already carry their own length normalisation, and the pivot's boost for
+/// short documents would count it twice. On BEIR SciFact sparse-only
+/// (BM25-encoded) nDCG@10 is 0.6543 unnormalised, 0.6502 with this floor and
+/// 0.6378 without it.
+pub(crate) fn sparse_length_divisor(mass: f32, average_mass: f32) -> f32 {
+    if average_mass > 0.0 {
+        ((1.0 - BM25_B) + BM25_B * mass / average_mass).max(1.0)
+    } else {
+        1.0
     }
 }
 
@@ -187,6 +299,8 @@ impl SparseIndex {
 pub(crate) struct SparsePosting {
     pub(crate) id: String,
     pub(crate) value: f32,
+    /// L1 mass of the whole sparse vector this posting belongs to.
+    pub(crate) mass: f32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -195,6 +309,9 @@ pub(crate) struct SparsePostingList {
     pub(crate) blocks: Vec<SparsePostingBlock>,
     pub(crate) max_value: f32,
     pub(crate) min_value: f32,
+    /// Smallest document mass in the list: with `max_value`, bounds the
+    /// length-normalised contribution for block-max pruning.
+    pub(crate) min_mass: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -202,6 +319,7 @@ pub(crate) struct SparsePostingBlock {
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) max_value: f32,
+    pub(crate) min_mass: f32,
 }
 
 #[cfg(test)]
@@ -224,6 +342,10 @@ pub(crate) fn try_build_sparse_index_iter<P: Borrow<Point>>(
         let Some(sparse_vector) = &point.sparse_vector else {
             continue;
         };
+        let mass = sparse_mass(sparse_vector);
+        if !sparse_vector.indices.is_empty() {
+            index.add_mass(point_tenant(point), mass);
+        }
         for (&dimension, &value) in sparse_vector.indices.iter().zip(&sparse_vector.values) {
             index
                 .dimensions
@@ -233,6 +355,7 @@ pub(crate) fn try_build_sparse_index_iter<P: Borrow<Point>>(
                 .push(SparsePosting {
                     id: point.id.clone(),
                     value,
+                    mass,
                 });
         }
     }
@@ -247,11 +370,16 @@ pub(crate) fn insert_sparse_point(index: &mut SparseIndex, point: &Point) {
     let Some(sparse_vector) = &point.sparse_vector else {
         return;
     };
+    let mass = sparse_mass(sparse_vector);
+    if !sparse_vector.indices.is_empty() {
+        index.add_mass(point_tenant(point), mass);
+    }
     for (&dimension, &value) in sparse_vector.indices.iter().zip(&sparse_vector.values) {
         let list = index.dimensions.entry(dimension).or_default();
         list.postings.push(SparsePosting {
             id: point.id.clone(),
             value,
+            mass,
         });
         rebuild_sparse_posting_blocks(list);
     }
@@ -262,14 +390,25 @@ pub(crate) fn remove_sparse_point(index: &mut SparseIndex, point: &Point) {
     let Some(sparse_vector) = &point.sparse_vector else {
         return;
     };
+    let mut removed_mass = None;
     for dimension in &sparse_vector.indices {
         if let Some(postings) = index.dimensions.get_mut(dimension) {
-            postings.postings.retain(|posting| posting.id != point.id);
+            postings.postings.retain(|posting| {
+                let keep = posting.id != point.id;
+                if !keep {
+                    removed_mass = Some(posting.mass);
+                }
+                keep
+            });
             rebuild_sparse_posting_blocks(postings);
             if postings.postings.is_empty() {
                 index.dimensions.remove(dimension);
             }
         }
+    }
+    // Count only what was indexed, so a repeated removal is still a no-op.
+    if let Some(mass) = removed_mass {
+        index.remove_mass(point_tenant(point), mass);
     }
 }
 
@@ -283,25 +422,34 @@ pub(crate) fn rebuild_sparse_posting_blocks(list: &mut SparsePostingList) {
     list.blocks.clear();
     list.max_value = f32::NEG_INFINITY;
     list.min_value = f32::INFINITY;
+    list.min_mass = f32::INFINITY;
     for posting in &list.postings {
         list.max_value = list.max_value.max(posting.value);
         list.min_value = list.min_value.min(posting.value);
+        list.min_mass = list.min_mass.min(posting.mass);
     }
     if list.postings.is_empty() {
         list.max_value = 0.0;
         list.min_value = 0.0;
+        list.min_mass = 0.0;
         return;
     }
     for start in (0..list.postings.len()).step_by(SPARSE_BLOCK_SIZE) {
         let end = (start + SPARSE_BLOCK_SIZE).min(list.postings.len());
-        let max_value = list.postings[start..end]
+        let block = &list.postings[start..end];
+        let max_value = block
             .iter()
             .map(|posting| posting.value)
             .fold(f32::NEG_INFINITY, f32::max);
+        let min_mass = block
+            .iter()
+            .map(|posting| posting.mass)
+            .fold(f32::INFINITY, f32::min);
         list.blocks.push(SparsePostingBlock {
             start,
             end,
             max_value,
+            min_mass,
         });
     }
 }
@@ -321,6 +469,69 @@ mod tests {
             sparse_vector: None,
             payload: json!({"title": title}),
         }
+    }
+
+    #[test]
+    fn average_mass_tracks_inserts_and_idempotent_removals() {
+        let sparse = |id: &str, values: Vec<f32>| Point {
+            id: id.to_string(),
+            vector: vec![0.0],
+            vectors: HashMap::new(),
+            sparse_vector: Some(crate::model::SparseVector {
+                indices: (0..values.len() as u32).collect(),
+                values,
+            }),
+            payload: json!({}),
+        };
+        let short = sparse("short", vec![1.0, -1.0]);
+        let long = sparse("long", vec![2.0; 5]);
+        let empty = sparse("empty", Vec::new());
+        let mut index = super::SparseIndex::default();
+        for point in [&short, &long, &empty] {
+            super::insert_sparse_point(&mut index, point);
+        }
+        assert_eq!(index.average_mass(None), 6.0);
+        super::remove_sparse_point(&mut index, &long);
+        super::remove_sparse_point(&mut index, &long);
+        super::remove_sparse_point(&mut index, &empty);
+        assert_eq!(index.average_mass(None), 2.0);
+        super::remove_sparse_point(&mut index, &short);
+        assert_eq!(index.average_mass(None), 0.0);
+        assert_eq!(super::sparse_length_divisor(5.0, 0.0), 1.0);
+        assert_eq!(super::sparse_length_divisor(2.0, 2.0), 1.0);
+        assert_eq!(super::sparse_length_divisor(0.5, 2.0), 1.0, "never boosts");
+        assert_eq!(super::sparse_length_divisor(10.0, 2.0), 4.0);
+    }
+
+    #[test]
+    fn average_mass_is_kept_per_tenant_and_follows_payload_retags() {
+        let sparse = |id: &str, tenant: Option<&str>, weight: f32| Point {
+            id: id.to_string(),
+            vector: vec![0.0],
+            vectors: HashMap::new(),
+            sparse_vector: Some(crate::model::SparseVector {
+                indices: vec![0, 1],
+                values: vec![weight, weight],
+            }),
+            payload: tenant.map_or(json!({}), |tenant| json!({"tenant_id": tenant})),
+        };
+        let mut index = super::SparseIndex::default();
+        super::insert_sparse_point(&mut index, &sparse("a", Some("tenant-a"), 1.0));
+        super::insert_sparse_point(&mut index, &sparse("b", Some("tenant-b"), 9.0));
+        super::insert_sparse_point(&mut index, &sparse("none", None, 5.0));
+        assert_eq!(index.average_mass(Some("tenant-a")), 2.0);
+        assert_eq!(index.average_mass(Some("tenant-b")), 18.0);
+        assert_eq!(index.average_mass(Some("tenant-c")), 0.0);
+        assert_eq!(index.average_mass(None), 10.0);
+
+        // A payload update moves "b" to tenant-a without touching postings.
+        let moved = sparse("b", Some("tenant-a"), 9.0);
+        super::retenant_sparse_point(&mut index, Some("tenant-b".to_string()), &moved);
+        assert_eq!(index.average_mass(Some("tenant-a")), 10.0);
+        assert_eq!(index.average_mass(Some("tenant-b")), 0.0);
+        super::remove_sparse_point(&mut index, &moved);
+        assert_eq!(index.average_mass(Some("tenant-a")), 2.0);
+        assert_eq!(index.average_mass(None), 6.0);
     }
 
     #[test]

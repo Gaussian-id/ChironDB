@@ -23,6 +23,8 @@
 //! | `from pg_catalog.pg_attribute`                     | list collection/native table columns |
 //! | `from pg_catalog.pg_type`                          | minimal type stub |
 //! | `from pg_catalog.pg_index`                         | minimal index stub |
+//! | `select 1` / `select <int> as <alias>`             | one constant row |
+//! | SQLancer probes: `pg_collation`, `pg_opclass`, `pg_operator`, `pg_am`, `pg_proc`, `pg_database`, `pg_statistic_ext`, `pg_indexes`, table listing | static or derived rows |
 //!
 //! Anything else falls through to the regular parser. Out of scope: full
 //! catalog fidelity or statistic columns. Native relational table/index OIDs
@@ -147,6 +149,187 @@ fn single_text_row(name: &str, value: &str) -> QueryResponse {
         }],
         rows: vec![vec![Some(value.to_string())]],
         tag: "SELECT 1".to_string(),
+    }
+}
+
+/// `select <int4> [as <alias>]`, the probe drivers, poolers and health checks
+/// send (`SELECT 1`). Any other `SELECT` without `FROM` falls through.
+fn constant_select(sql: &str) -> Option<(i32, &str)> {
+    let mut words = sql.split_ascii_whitespace();
+    if words.next()? != "select" {
+        return None;
+    }
+    let value = words.next()?.parse().ok()?;
+    let alias = match (words.next(), words.next(), words.next()) {
+        (None, _, _) => "?column?",
+        (Some("as"), Some(alias), None)
+            if alias.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+                && alias
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') =>
+        {
+            alias
+        }
+        _ => return None,
+    };
+    Some((value, alias))
+}
+
+fn constant_row(value: i32, alias: &str) -> QueryResponse {
+    QueryResponse::RowSet {
+        columns: vec![ColumnSpec {
+            name: alias.to_string(),
+            pg_type: PgType::Int4,
+        }],
+        rows: vec![vec![Some(value.to_string())]],
+        tag: "SELECT 1".to_string(),
+    }
+}
+
+fn text_column_rows(name: &str, values: &[&str]) -> QueryResponse {
+    QueryResponse::RowSet {
+        columns: vec![ColumnSpec {
+            name: name.to_string(),
+            pg_type: PgType::Text,
+        }],
+        rows: values
+            .iter()
+            .map(|value| vec![Some(value.to_string())])
+            .collect(),
+        tag: format!("SELECT {}", values.len()),
+    }
+}
+
+/// Default btree operator classes of the indexable relational column types.
+const BTREE_OPCLASSES: &[&str] = &[
+    "bool_ops",
+    "int2_ops",
+    "int4_ops",
+    "int8_ops",
+    "float4_ops",
+    "float8_ops",
+    "numeric_ops",
+    "text_ops",
+    "bytea_ops",
+    "date_ops",
+    "timestamptz_ops",
+    "uuid_ops",
+];
+
+/// Comparison, arithmetic and concatenation operators of the relational
+/// executor, plus the pgvector distance operators.
+const OPERATORS: &[&str] = &[
+    "=", "<>", "<", "<=", ">", ">=", "+", "-", "*", "/", "%", "||", "<->", "<#>", "<=>",
+];
+
+// shortcut: hand copy of the functions chirondb-core relational/scalar.rs
+// accepts; derive it from the engine if that set starts to change often.
+const SCALAR_FUNCTIONS: &[&str] = &[
+    "lower",
+    "upper",
+    "btrim",
+    "ltrim",
+    "rtrim",
+    "trim",
+    "substr",
+    "substring",
+    "replace",
+    "concat",
+    "left",
+    "right",
+    "length",
+    "char_length",
+    "character_length",
+    "octet_length",
+    "abs",
+    "time_bucket",
+    "coalesce",
+    "nullif",
+    "greatest",
+    "least",
+];
+
+fn list_pg_am(sql: &str) -> QueryResponse {
+    let names: &[&str] = match sql_text_filter(sql, "amtype") {
+        None => &["heap", "btree"],
+        Some("t") => &["heap"],
+        Some("i") => &["btree"],
+        Some(_) => &[],
+    };
+    text_column_rows("amname", names)
+}
+
+fn list_pg_proc() -> QueryResponse {
+    QueryResponse::RowSet {
+        columns: ["proname", "provolatile"]
+            .into_iter()
+            .map(|name| ColumnSpec {
+                name: name.to_string(),
+                pg_type: PgType::Text,
+            })
+            .collect(),
+        rows: SCALAR_FUNCTIONS
+            .iter()
+            .map(|name| vec![Some(name.to_string()), Some("i".to_string())])
+            .collect(),
+        tag: format!("SELECT {}", SCALAR_FUNCTIONS.len()),
+    }
+}
+
+fn list_pg_indexes(
+    tables: &chirondb_core::relational::RelationalCatalogSnapshot,
+    sql: &str,
+    allows_collection: &impl Fn(&str) -> bool,
+) -> QueryResponse {
+    let table_filter = sql_text_filter(sql, "tablename");
+    let mut names = tables
+        .iter()
+        .filter(|table| allows_collection(&table.name))
+        .filter(|table| table_filter.is_none_or(|name| name == table.name))
+        .flat_map(|table| table.indexes.iter().map(|index| index.name.as_str()))
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    text_column_rows("indexname", &names)
+}
+
+/// SQLancer's table listing (`information_schema.tables` joined to
+/// `pg_class`/`pg_namespace`), answered for the public schema only.
+fn sqlancer_table_listing(
+    tables: &chirondb_core::relational::RelationalCatalogSnapshot,
+    collections: &[String],
+    allows_collection: &impl Fn(&str) -> bool,
+) -> QueryResponse {
+    let mut names = tables
+        .iter()
+        .map(|table| table.name.as_str())
+        .chain(collections.iter().map(String::as_str))
+        .filter(|name| allows_collection(name))
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    names.dedup();
+    QueryResponse::RowSet {
+        columns: [
+            "table_name",
+            "table_schema",
+            "table_type",
+            "is_insertable_into",
+            "relkind",
+        ]
+        .into_iter()
+        .map(|name| ColumnSpec {
+            name: name.to_string(),
+            pg_type: PgType::Text,
+        })
+        .collect(),
+        tag: format!("SELECT {}", names.len()),
+        rows: names
+            .into_iter()
+            .map(|name| {
+                [name, "public", "BASE TABLE", "YES", "r"]
+                    .map(|value| Some(value.to_string()))
+                    .to_vec()
+            })
+            .collect(),
     }
 }
 
@@ -1602,7 +1785,208 @@ mod tests {
     #[test]
     fn falls_through_when_no_pattern_matches() {
         let (db, _g) = fresh_db();
-        assert!(intercept(&db, "SELECT 1;").is_none());
+        assert!(intercept(&db, "SELECT 1 + 1;").is_none());
         assert!(intercept(&db, "INSERT INTO t VALUES (1);").is_none());
+    }
+
+    fn rowset(db: &Db, sql: &str) -> (Vec<ColumnSpec>, Vec<Vec<Option<String>>>, String) {
+        match intercept(db, sql).unwrap_or_else(|| panic!("not intercepted: {sql}")) {
+            QueryResponse::RowSet { columns, rows, tag } => (columns, rows, tag),
+            other => panic!("{sql}: expected rows, got {other:?}"),
+        }
+    }
+
+    fn first_column(rows: &[Vec<Option<String>>]) -> Vec<&str> {
+        rows.iter().map(|row| row[0].as_deref().unwrap()).collect()
+    }
+
+    #[test]
+    fn select_constant_without_from_returns_one_row() {
+        let (db, _g) = fresh_db();
+        for (sql, name, value) in [
+            ("SELECT 1", "?column?", "1"),
+            ("select 1;", "?column?", "1"),
+            ("  SeLeCt \n  1  ;  ", "?column?", "1"),
+            ("SELECT 1 AS x", "x", "1"),
+            ("SELECT -7 as Health_Check", "health_check", "-7"),
+        ] {
+            let (columns, rows, tag) = rowset(&db, sql);
+            assert_eq!(columns.len(), 1, "{sql}");
+            assert_eq!(columns[0].name, name, "{sql}");
+            assert_eq!(columns[0].pg_type, PgType::Int4, "{sql}");
+            assert_eq!(rows, vec![vec![Some(value.to_string())]], "{sql}");
+            assert_eq!(tag, "SELECT 1", "{sql}");
+        }
+    }
+
+    #[test]
+    fn select_without_from_non_constant_falls_through() {
+        let (db, _g) = fresh_db();
+        for sql in [
+            "SELECT 1 + 1",
+            "SELECT now()",
+            "SELECT x",
+            "SELECT 'a'",
+            "SELECT 1, 2",
+            "SELECT 1 AS",
+            "SELECT 1 x",
+            "SELECT 1 AS \"X\"",
+            "SELECT 99999999999",
+            "SELECT 1 FROM t",
+            "SELECT1",
+        ] {
+            assert!(intercept(&db, sql).is_none(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn sqlancer_pg_collation_probe_returns_c() {
+        let (db, _g) = fresh_db();
+        let (columns, rows, _) = rowset(
+            &db,
+            "SELECT collname FROM pg_collation WHERE collname LIKE '%utf8' or collname = 'C';",
+        );
+        assert_eq!(columns[0].name, "collname");
+        assert_eq!(first_column(&rows), ["C"]);
+    }
+
+    #[test]
+    fn sqlancer_pg_opclass_probe_returns_btree_opclasses() {
+        let (db, _g) = fresh_db();
+        let (columns, rows, _) = rowset(&db, "select opcname FROM pg_opclass;");
+        assert_eq!(columns[0].name, "opcname");
+        assert!(first_column(&rows).contains(&"int4_ops"));
+        assert!(first_column(&rows).contains(&"text_ops"));
+    }
+
+    #[test]
+    fn sqlancer_pg_operator_probe_returns_supported_operators() {
+        let (db, _g) = fresh_db();
+        let (columns, rows, _) = rowset(&db, "SELECT oprname FROM pg_operator;");
+        assert_eq!(columns[0].name, "oprname");
+        for operator in ["=", "<>", "<", "+", "||", "<->"] {
+            assert!(first_column(&rows).contains(&operator), "{operator}");
+        }
+    }
+
+    #[test]
+    fn sqlancer_pg_am_probe_filters_by_amtype() {
+        let (db, _g) = fresh_db();
+        let (columns, rows, _) = rowset(&db, "SELECT amname FROM pg_am WHERE amtype = 't';");
+        assert_eq!(columns[0].name, "amname");
+        assert_eq!(first_column(&rows), ["heap"]);
+        let (_, rows, _) = rowset(&db, "SELECT amname FROM pg_am WHERE amtype = 'i'");
+        assert_eq!(first_column(&rows), ["btree"]);
+    }
+
+    #[test]
+    fn sqlancer_pg_proc_probe_lists_scalar_functions() {
+        let (db, _g) = fresh_db();
+        let (columns, rows, _) = rowset(&db, "SELECT proname, provolatile FROM pg_proc;");
+        assert_eq!(columns[0].name, "proname");
+        assert_eq!(columns[1].name, "provolatile");
+        assert!(first_column(&rows).contains(&"lower"));
+        assert!(first_column(&rows).contains(&"abs"));
+        assert!(rows.iter().all(|row| row[1].as_deref() == Some("i")));
+    }
+
+    #[test]
+    fn pg_database_probe_returns_current_database() {
+        let (db, _g) = fresh_db();
+        let (columns, rows, _) = rowset(&db, "SELECT datname FROM pg_database");
+        assert_eq!(columns[0].name, "datname");
+        assert_eq!(first_column(&rows), ["gaussdb"]);
+    }
+
+    #[test]
+    fn sqlancer_pg_statistic_ext_probe_is_empty() {
+        let (db, _g) = fresh_db();
+        let (columns, rows, tag) = rowset(
+            &db,
+            "SELECT stxname FROM pg_statistic_ext ORDER BY stxname;",
+        );
+        assert_eq!(columns[0].name, "stxname");
+        assert!(rows.is_empty());
+        assert_eq!(tag, "SELECT 0");
+    }
+
+    #[test]
+    fn sqlancer_pg_indexes_probe_lists_table_indexes() {
+        let (db, _g) = fresh_db();
+        db.execute_sql(sql("CREATE TABLE t0 (c0 INTEGER PRIMARY KEY, c1 TEXT)"))
+            .unwrap();
+        db.execute_sql(sql("CREATE INDEX i0 ON t0(c1)")).unwrap();
+        db.execute_sql(sql("CREATE TABLE t1 (c0 INTEGER)")).unwrap();
+        let (columns, rows, _) = rowset(
+            &db,
+            "SELECT indexname FROM pg_indexes WHERE tablename='t0' ORDER BY indexname;",
+        );
+        assert_eq!(columns[0].name, "indexname");
+        assert!(first_column(&rows).contains(&"i0"), "{rows:?}");
+        let (_, rows, _) = rowset(
+            &db,
+            "SELECT indexname FROM pg_indexes WHERE tablename='t1' ORDER BY indexname;",
+        );
+        assert!(rows.is_empty());
+    }
+
+    /// The SQLancer probes are matched by exact text, so a probe with another
+    /// `WHERE` or projection falls through as it did before they existed.
+    #[test]
+    fn near_miss_probes_are_not_answered_with_the_full_list() {
+        let (db, _g) = fresh_db();
+        db.execute_sql(sql("CREATE TABLE t0 (c0 INTEGER PRIMARY KEY, c1 TEXT)"))
+            .unwrap();
+        db.execute_sql(sql("CREATE INDEX i0 ON t0(c1)")).unwrap();
+        for query in [
+            "SELECT datname FROM pg_database WHERE datname = 'x'",
+            "SELECT datname, oid FROM pg_database",
+            "SELECT collname FROM pg_collation WHERE collname = 'x'",
+            "SELECT opcname FROM pg_opclass WHERE opcname = 'x'",
+            "SELECT oprname FROM pg_operator WHERE oprname = 'x'",
+            "SELECT amname FROM pg_am WHERE amname = 'x'",
+            "SELECT amname FROM pg_am WHERE amtype = 't' AND amname = 'x'",
+            "SELECT proname, provolatile FROM pg_proc WHERE proname = 'x'",
+            "SELECT stxname FROM pg_statistic_ext WHERE stxname = 'x'",
+        ] {
+            assert!(intercept(&db, query).is_none(), "{query}");
+        }
+        // Before 0.8.0 this matched the `pg_index` route, never the index list.
+        for query in [
+            "SELECT indexname FROM pg_indexes WHERE indexname = 'x'",
+            "SELECT indexname FROM pg_indexes WHERE tablename = 't0' AND indexname = 'x'",
+            "SELECT indexname FROM pg_indexes",
+        ] {
+            if let Some(QueryResponse::RowSet { rows, .. }) = intercept(&db, query) {
+                assert!(!first_column(&rows).contains(&"i0"), "{query}: {rows:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn sqlancer_table_listing_join_projects_requested_columns() {
+        let (db, _g) = fresh_db();
+        db.execute_sql(sql("CREATE TABLE t1 (c0 INTEGER)")).unwrap();
+        db.execute_sql(sql("CREATE TABLE t0 (c0 INTEGER)")).unwrap();
+        let (columns, rows, _) = rowset(
+            &db,
+            "SELECT t.table_name, t.table_schema, t.table_type, t.is_insertable_into, c.relkind FROM information_schema.tables t JOIN pg_class c ON c.relname = t.table_name JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = t.table_schema WHERE t.table_schema='public' OR t.table_schema LIKE 'pg_temp_%' ORDER BY t.table_name;",
+        );
+        assert_eq!(
+            columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            [
+                "table_name",
+                "table_schema",
+                "table_type",
+                "is_insertable_into",
+                "relkind"
+            ]
+        );
+        let expected = |name: &str| {
+            [name, "public", "BASE TABLE", "YES", "r"]
+                .map(|value| Some(value.to_string()))
+                .to_vec()
+        };
+        assert_eq!(rows, vec![expected("t0"), expected("t1")]);
     }
 }

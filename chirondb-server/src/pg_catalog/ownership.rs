@@ -94,6 +94,16 @@ enum Route {
     TypeLookup,
     Type,
     Index,
+    Constant,
+    Collation,
+    Opclass,
+    Operator,
+    AccessMethod,
+    Proc,
+    DatabaseList,
+    StatisticExt,
+    IndexNames,
+    TableListing,
 }
 pub(crate) struct CatalogPlan {
     normalized: String,
@@ -135,6 +145,14 @@ impl CatalogPlan {
                 | Route::Namespace
                 | Route::TypeLookup
                 | Route::Type
+                | Route::Constant
+                | Route::Collation
+                | Route::Opclass
+                | Route::Operator
+                | Route::AccessMethod
+                | Route::Proc
+                | Route::DatabaseList
+                | Route::StatisticExt
         )
     }
     pub(crate) fn execute_fixed(self, user: Option<&str>) -> Result<CatalogResponse> {
@@ -156,6 +174,21 @@ impl CatalogPlan {
             Route::Namespace => list_pg_namespace(),
             Route::TypeLookup => empty_type_lookup(),
             Route::Type => list_pg_type(),
+            Route::Constant => {
+                let Some((value, alias)) = constant_select(&self.normalized) else {
+                    return Err(GaussError::InvalidRequest(
+                        "constant SELECT changed after classification".into(),
+                    ));
+                };
+                constant_row(value, alias)
+            }
+            Route::Collation => text_column_rows("collname", &["C"]),
+            Route::Opclass => text_column_rows("opcname", BTREE_OPCLASSES),
+            Route::Operator => text_column_rows("oprname", OPERATORS),
+            Route::AccessMethod => list_pg_am(&self.normalized),
+            Route::Proc => list_pg_proc(),
+            Route::DatabaseList => text_column_rows("datname", &["gaussdb"]),
+            Route::StatisticExt => text_column_rows("stxname", &[]),
             _ => {
                 return Err(GaussError::InvalidRequest(
                     "catalog route requires a schema snapshot".into(),
@@ -194,6 +227,8 @@ impl CatalogPlan {
             Route::Class => Some(list_pg_class(tables, collections, allows)),
             Route::Attribute => Some(list_pg_attribute(tables, collections, allows)),
             Route::Index => Some(list_pg_index(tables, collections, allows)),
+            Route::IndexNames => Some(list_pg_indexes(tables, sql, allows)),
+            Route::TableListing => Some(sqlancer_table_listing(tables, collections, allows)),
             _ => unreachable!("fixed routes returned above"),
         }
         .ok_or_else(|| GaussError::InvalidRequest("catalog projection is unsupported".into()))?;
@@ -223,7 +258,7 @@ impl CatalogPlan {
                 Route::Constraints => add(1, table.unique_constraints.len())?,
                 Route::ForeignKeys => table.foreign_keys.len().max(1),
                 Route::Checks => table.check_constraints.len().max(1),
-                Route::Indexes | Route::Index => table.indexes.len(),
+                Route::Indexes | Route::Index | Route::IndexNames => table.indexes.len(),
                 _ => 1,
             };
             rows = add(rows, count)?;
@@ -242,7 +277,7 @@ impl CatalogPlan {
                         text = add(text, column.name.len())?;
                     }
                 }
-                Route::Class => {
+                Route::Class | Route::IndexNames => {
                     for index in &table.indexes {
                         text = add(text, index.name.len())?;
                     }
@@ -281,7 +316,11 @@ impl CatalogPlan {
         for name in collections.iter().filter(|name| allows(name)) {
             let count = match self.route {
                 Route::Columns(_) | Route::Attribute => 2,
-                Route::Tables(_) | Route::Names | Route::Class | Route::Index => 1,
+                Route::Tables(_)
+                | Route::Names
+                | Route::Class
+                | Route::Index
+                | Route::TableListing => 1,
                 _ => 0,
             };
             rows = add(rows, count)?;
@@ -353,6 +392,38 @@ fn projection_count(sql: &str, relation: &str, allowed: &[&str]) -> Option<usize
     }
     (count != 0).then_some(count)
 }
+/// Exact probes sent by SQLancer's PostgreSQL provider at startup. Any other
+/// text, such as the same query with another `WHERE`, is not a probe. Only the
+/// `amtype` and `tablename` literals vary.
+fn sqlancer_probe(sql: &str) -> Option<Route> {
+    let literal = |head: &str, tail: &str| {
+        sql.strip_prefix(head)
+            .and_then(|rest| rest.strip_suffix(tail))
+            .is_some_and(|value| !value.contains('\''))
+    };
+    match sql {
+        "select collname from pg_collation where collname like '%utf8' or collname = 'c'" => {
+            Some(Route::Collation)
+        }
+        "select opcname from pg_opclass" => Some(Route::Opclass),
+        "select oprname from pg_operator" => Some(Route::Operator),
+        "select proname, provolatile from pg_proc" => Some(Route::Proc),
+        "select datname from pg_database" => Some(Route::DatabaseList),
+        "select stxname from pg_statistic_ext order by stxname" => Some(Route::StatisticExt),
+        "select t.table_name, t.table_schema, t.table_type, t.is_insertable_into, c.relkind from information_schema.tables t join pg_class c on c.relname = t.table_name join pg_namespace n on n.oid = c.relnamespace and n.nspname = t.table_schema where t.table_schema='public' or t.table_schema like 'pg_temp_%' order by t.table_name" => {
+            Some(Route::TableListing)
+        }
+        _ if literal("select amname from pg_am where amtype = '", "'") => Some(Route::AccessMethod),
+        _ if literal(
+            "select indexname from pg_indexes where tablename='",
+            "' order by indexname",
+        ) =>
+        {
+            Some(Route::IndexNames)
+        }
+        _ => None,
+    }
+}
 fn classify(sql: &str) -> Option<Route> {
     if sql.is_empty() {
         return None;
@@ -380,6 +451,12 @@ fn classify(sql: &str) -> Option<Route> {
         "show standard_conforming_strings" => return Some(Route::Standard),
         "show server_version" => return Some(Route::Server),
         _ => {}
+    }
+    if constant_select(sql).is_some() {
+        return Some(Route::Constant);
+    }
+    if let Some(route) = sqlancer_probe(sql) {
+        return Some(route);
     }
     if sql.contains(" from information_schema.tables")
         && let Some(n) = projection_count(

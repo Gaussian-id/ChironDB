@@ -73,10 +73,21 @@ impl StartupGate {
     /// starting answers, as the TLS router does for its own.
     pub fn router(&self, tls: bool) -> Router {
         let gate = self.clone();
+        // Only the starting answers get the id layer; the real router has its own.
+        let starting = {
+            let gate = self.clone();
+            Router::new()
+                .fallback(move |request: Request| {
+                    let gate = gate.clone();
+                    async move { gate.starting(request.uri().path()) }
+                })
+                .layer(crate::request_id::RequestIdLayer)
+        };
         let router = Router::new()
             .fallback(move |request: Request| {
                 let gate = gate.clone();
-                async move { gate.dispatch(request).await }
+                let starting = starting.clone();
+                async move { gate.dispatch(request, starting).await }
             })
             .layer(middleware::map_response(crate::api::security_headers));
         if tls {
@@ -88,10 +99,8 @@ impl StartupGate {
         }
     }
 
-    async fn dispatch(&self, request: Request) -> Response {
-        let Some(router) = self.0.router.get() else {
-            return self.starting(request.uri().path());
-        };
+    async fn dispatch(&self, request: Request, starting: Router) -> Response {
+        let router = self.0.router.get().unwrap_or(&starting);
         // An axum `Router` is always ready, so `call` needs no `poll_ready`.
         let result: Result<Response, Infallible> = router.clone().call(request).await;
         match result {
@@ -130,17 +139,48 @@ mod tests {
     use axum::{body::Body, routing::get};
 
     async fn send(router: &Router, path: &str) -> (StatusCode, Option<String>, serde_json::Value) {
-        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
-        let response = router.clone().call(request).await.unwrap();
+        let (status, retry, _, body) = send_with_id(router, path, None).await;
+        (status, retry, body)
+    }
+
+    /// Also returns the response `x-request-id`, and sends `id` when given.
+    async fn send_with_id(
+        router: &Router,
+        path: &str,
+        id: Option<&str>,
+    ) -> (
+        StatusCode,
+        Option<String>,
+        Option<String>,
+        serde_json::Value,
+    ) {
+        let mut request = Request::builder().uri(path);
+        if let Some(id) = id {
+            request = request.header("x-request-id", id);
+        }
+        let response = router
+            .clone()
+            .call(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
         let status = response.status();
-        let retry = response
-            .headers()
-            .get(header::RETRY_AFTER)
-            .map(|value| value.to_str().unwrap().to_string());
+        let header_text = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .map(|value| value.to_str().unwrap().to_string())
+        };
+        let retry = header_text("retry-after");
+        let request_id = header_text("x-request-id");
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
             .await
             .unwrap();
-        (status, retry, serde_json::from_slice(&bytes).unwrap())
+        (
+            status,
+            retry,
+            request_id,
+            serde_json::from_slice(&bytes).unwrap(),
+        )
     }
 
     #[tokio::test]
@@ -161,10 +201,19 @@ mod tests {
         assert_eq!(retry.as_deref(), Some("1"));
         assert_eq!(body["code"], "server.starting");
 
+        // Starting answers carry `x-request-id`: the client's, else a UUID.
+        let (_, _, id, _) = send_with_id(&served, "/health", Some("client-id-1")).await;
+        assert_eq!(id.as_deref(), Some("client-id-1"));
+        let (_, _, id, _) = send_with_id(&served, "/v1/collections", None).await;
+        assert!(uuid::Uuid::parse_str(&id.expect("generated id")).is_ok());
+
         gate.open(Router::new().route("/health", get(|| async { Json(json!({"status":"ok"})) })));
         let (status, retry, body) = send(&served, "/health").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(retry, None);
         assert_eq!(body["status"], "ok");
+        // The real router adds its own id layer; the gate adds none on top.
+        let (_, _, id, _) = send_with_id(&served, "/health", Some("client-id-2")).await;
+        assert_eq!(id, None);
     }
 }

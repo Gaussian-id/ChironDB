@@ -41,28 +41,27 @@ pub struct CollectionConfig {
     /// Range: `0.5..=1.0`. `None` disables monitoring (default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recall_sla: Option<f32>,
-    /// RT-20 — optional upper bound on the L2 norm of every dense vector
-    /// (default and named) written to this collection. Under the DOT metric
-    /// an unbounded norm lets a single point (e.g. norm ~1e6) dominate the
-    /// top-k of every query. Unbounded norms are legal in other engines too,
-    /// so this is an opt-in policy knob: `None` = unbounded (previous
-    /// behavior). Whether a default bound should apply is a pending policy
-    /// decision. When set it must be finite and `> 0`.
+    /// Upper bound on the L2 norm of every dense vector (default and
+    /// named) written to this collection. Under the DOT metric an unbounded
+    /// norm lets a single point (e.g. norm ~1e6) dominate the top-k of every
+    /// query. Unset at create takes `DEFAULT_MAX_VECTOR_NORM` on `dot`
+    /// collections (other metrics stay unbounded); `0` at create disables it.
+    /// A stored `None` (disabled, or created before the default existed) is
+    /// unbounded. Otherwise it must be finite and `> 0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_vector_norm: Option<f32>,
-    /// RT-21 — optional upper bound on the number of non-zero entries of a
-    /// written sparse vector. One document with hundreds of heavy terms can
-    /// otherwise dominate hybrid retrieval. Applies to the write/upsert path
-    /// only, never to query sparse vectors. `None` = unbounded (previous
-    /// behavior); defaults are a pending policy decision. When set it must be
-    /// `> 0`.
+    /// Upper bound on the number of non-zero entries of a written
+    /// sparse vector. One document with hundreds of heavy terms can otherwise
+    /// dominate hybrid retrieval. Applies to the write/upsert path only, never
+    /// to query sparse vectors. Unset at create takes
+    /// `DEFAULT_MAX_SPARSE_NNZ`; `0` disables it; a stored `None` is unbounded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_sparse_nnz: Option<u32>,
-    /// RT-21 — optional upper bound on the absolute value of every weight of
-    /// a written sparse vector. Applies to the write/upsert path only, never
-    /// to query sparse vectors. `None` = unbounded (previous behavior);
-    /// defaults are a pending policy decision. When set it must be finite and
-    /// `> 0`.
+    /// Upper bound on the absolute value of every weight of a written
+    /// sparse vector. Applies to the write/upsert path only, never to query
+    /// sparse vectors. Unset at create takes `DEFAULT_MAX_SPARSE_WEIGHT`; `0`
+    /// disables it; a stored `None` is unbounded. Otherwise it must be finite
+    /// and `> 0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_sparse_weight: Option<f32>,
     /// P4 — persisted dense index family. LS-VEC is the sole supported value
@@ -121,6 +120,22 @@ fn default_streamer_max_bytes() -> usize {
     DEFAULT_STREAMER_MAX_BYTES
 }
 
+/// Default `max_vector_norm` for `dot` collections. Unit-normalised
+/// embeddings have norm 1 and raw embedding-model outputs stay below ~100
+/// (typical raw norms are ~12); SIFT-style descriptors reach ~512.
+/// A norm of 1e6 would dominate every query. 1e4 leaves 100x headroom over real data.
+pub const DEFAULT_MAX_VECTOR_NORM: f32 = 1.0e4;
+/// Default `max_sparse_nnz`. SPLADE documents carry a few hundred
+/// non-zeros; BGE-M3 lexical weights and BM25 vectors carry one entry per
+/// unique token, which reaches 1,000-2,500 for 8K-token documents. 4,096
+/// clears those while refusing vocabulary-scale stuffing.
+pub const DEFAULT_MAX_SPARSE_NNZ: u32 = 4096;
+/// Default `max_sparse_weight` (absolute value). SPLADE weights stay
+/// below ~5, BGE-M3 below ~1, and BM25 term weights (idf x saturated tf,
+/// k1 = 1.5 as in `encode_bm25`) below ~52 even at a billion documents. A
+/// weight of 1000 is far beyond that.
+pub const DEFAULT_MAX_SPARSE_WEIGHT: f32 = 100.0;
+
 /// Dimension threshold at which `CollectionConfig::normalize` auto-picks SQ8
 /// quantization when the caller leaves it unset. Empirically high-dim
 /// collections (e.g. OpenAI ada-002 = 1536 dims) win the most from the 4×
@@ -159,6 +174,26 @@ impl CollectionConfig {
         if self.quantization.is_none() && self.vector_dim >= SQ8_AUTO_DIM_THRESHOLD {
             self.quantization = Some("sq8".to_string());
         }
+        // Unset write bounds take the safe default, 0 disables.
+        // Under L2 or cosine a large norm cannot win the ranking, so the norm
+        // default only applies to `dot`.
+        let norm_default = (self.vector_dim > 0 && self.metric == DistanceMetric::Dot)
+            .then_some(DEFAULT_MAX_VECTOR_NORM);
+        self.max_vector_norm = match self.max_vector_norm {
+            None => norm_default,
+            Some(0.0) => None,
+            limit => limit,
+        };
+        self.max_sparse_nnz = match self.max_sparse_nnz {
+            None => Some(DEFAULT_MAX_SPARSE_NNZ),
+            Some(0) => None,
+            limit => limit,
+        };
+        self.max_sparse_weight = match self.max_sparse_weight {
+            None => Some(DEFAULT_MAX_SPARSE_WEIGHT),
+            Some(0.0) => None,
+            limit => limit,
+        };
         self
     }
 }

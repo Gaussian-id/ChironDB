@@ -230,8 +230,10 @@ pub struct GrpcServerOptions {
     pub storage_policy: StoragePolicy,
 }
 
-fn protected_server_builder(protected: bool) -> Server {
-    let server = Server::builder();
+fn protected_server_builder(
+    protected: bool,
+) -> Server<tower_layer::Stack<crate::request_id::RequestIdLayer, tower_layer::Identity>> {
+    let server = Server::builder().layer(crate::request_id::RequestIdLayer);
     if protected {
         server
             .max_concurrent_streams(32)
@@ -674,6 +676,7 @@ fn grpc_web_cors(
             HeaderName::from_static("grpc-status"),
             HeaderName::from_static("grpc-message"),
             HeaderName::from_static("grpc-status-details-bin"),
+            HeaderName::from_static("x-request-id"),
         ]))
 }
 

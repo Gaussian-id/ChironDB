@@ -1,6 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     env,
+    io::IsTerminal,
     sync::OnceLock,
     time::Instant,
 };
@@ -10,9 +11,10 @@ use opentelemetry::trace::TracerProvider;
 use opentelemetry_otlp::{Protocol, WithExportConfig};
 use opentelemetry_sdk::{Resource, propagation::TraceContextPropagator, trace::SdkTracerProvider};
 use tracing_subscriber::{
-    EnvFilter,
+    EnvFilter, Layer,
     fmt::writer::BoxMakeWriter,
     layer::SubscriberExt,
+    registry::LookupSpan,
     util::{SubscriberInitExt, TryInitError},
 };
 
@@ -217,19 +219,68 @@ pub enum LogTarget {
     Stderr,
 }
 
+/// Shape of each log line: `text` (human-readable, the default) or `json`
+/// (one JSON object per line, for log collectors).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+impl std::str::FromStr for LogFormat {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.to_ascii_lowercase().as_str() {
+            "text" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            _ => Err(format!("invalid log format {raw:?}: expected text or json")),
+        }
+    }
+}
+
+/// The line formatter for `format`. `ansi` colours text lines; JSON lines
+/// never carry colour codes.
+pub fn log_layer<S>(
+    format: LogFormat,
+    writer: BoxMakeWriter,
+    ansi: bool,
+) -> Box<dyn Layer<S> + Send + Sync>
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+{
+    let layer = tracing_subscriber::fmt::layer().with_writer(writer);
+    match format {
+        LogFormat::Text => layer.with_ansi(ansi).boxed(),
+        LogFormat::Json => layer.json().with_ansi(false).boxed(),
+    }
+}
+
 pub fn init_tracing() -> Result<TracingGuard, Box<dyn std::error::Error + Send + Sync>> {
-    init_tracing_to(LogTarget::default())
+    init_tracing_to(LogTarget::default(), LogFormat::default())
 }
 
 pub fn init_tracing_to(
     target: LogTarget,
+    format: LogFormat,
 ) -> Result<TracingGuard, Box<dyn std::error::Error + Send + Sync>> {
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let writer = match target {
-        LogTarget::Stdout => BoxMakeWriter::new(std::io::stdout),
-        LogTarget::Stderr => BoxMakeWriter::new(std::io::stderr),
+    let (writer, terminal) = match target {
+        LogTarget::Stdout => (
+            BoxMakeWriter::new(std::io::stdout),
+            std::io::stdout().is_terminal(),
+        ),
+        LogTarget::Stderr => (
+            BoxMakeWriter::new(std::io::stderr),
+            std::io::stderr().is_terminal(),
+        ),
     };
-    let fmt_layer = tracing_subscriber::fmt::layer().with_writer(writer);
+    // Colour only for a terminal, so files and log collectors get plain
+    // text; NO_COLOR still wins, as tracing-subscriber's own default honours it.
+    let ansi = terminal && env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
+    let fmt_layer = log_layer(format, writer, ansi);
 
     if otel_enabled_from_env() {
         let exporter = opentelemetry_otlp::SpanExporter::builder()
