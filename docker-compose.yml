@@ -2,7 +2,7 @@ name: chirondb
 
 services:
   chirondb:
-    image: kevinchiputra/chirondb:0.8.0
+    image: kevinchiputra/chirondb:0.8.2
     # Builds this checkout when the image is not available locally, so
     # `docker compose up` works before an image is published.
     build: .

@@ -10,8 +10,13 @@ from pathlib import Path
 import uuid
 
 
-def canonicalize(path: Path, epoch: int, tested_sha: str, target: str) -> None:
-    document = json.loads(path.read_text())
+def canonicalize(path: Path, root: Path, epoch: int, tested_sha: str, target: str) -> None:
+    # Path dependencies carry the build folder in their bom-ref; use the name the rustc remap uses.
+    source = root.resolve().as_posix()
+    text = path.read_text().replace(f"file://{source}/", "file:///workspace/")
+    if source in text:
+        raise SystemExit(f"{path}: build folder {source} is still present after canonicalization")
+    document = json.loads(text)
     timestamp = dt.datetime.fromtimestamp(epoch, tz=dt.timezone.utc).isoformat().replace("+00:00", "Z")
     component = document.get("metadata", {}).get("component", {})
     identity = f"{tested_sha}:{target}:{component.get('name', path.name)}:{component.get('version', '')}"
@@ -46,7 +51,7 @@ def main() -> None:
     if not paths:
         raise SystemExit(f"no CycloneDX JSON files found under {args.root}")
     for path in paths:
-        canonicalize(path, args.epoch, args.tested_sha, args.target)
+        canonicalize(path, args.root, args.epoch, args.tested_sha, args.target)
     print(f"canonicalized {len(paths)} CycloneDX files")
 
 
