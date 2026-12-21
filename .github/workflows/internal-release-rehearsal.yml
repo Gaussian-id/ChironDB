@@ -136,7 +136,21 @@ jobs:
           }
           build_once a
           build_once b
-          cmp "${RUNNER_TEMP}/repro-dist/archive-a.tar.gz" "${RUNNER_TEMP}/repro-dist/archive-b.tar.gz"
+          if ! cmp "${RUNNER_TEMP}/repro-dist/archive-a.tar.gz" "${RUNNER_TEMP}/repro-dist/archive-b.tar.gz"; then
+            # Name the differing files and their differing strings, so a failure says what to fix.
+            for label in a b; do
+              (cd "${RUNNER_TEMP}/stage-${label}" && find . -type f -exec sha256sum {} + | sort -k2) > "${RUNNER_TEMP}/stage-${label}.sha256"
+            done
+            diff "${RUNNER_TEMP}/stage-a.sha256" "${RUNNER_TEMP}/stage-b.sha256" || true
+            join -1 2 -2 2 -o 0 <(sort -k2 "${RUNNER_TEMP}/stage-a.sha256") <(sort -k2 "${RUNNER_TEMP}/stage-b.sha256") | while read -r file; do
+              if ! cmp -s "${RUNNER_TEMP}/stage-a/$file" "${RUNNER_TEMP}/stage-b/$file"; then
+                echo "::group::strings that differ in $file"
+                diff <(strings -n 8 "${RUNNER_TEMP}/stage-a/$file") <(strings -n 8 "${RUNNER_TEMP}/stage-b/$file") | head -n 60 || true
+                echo "::endgroup::"
+              fi
+            done
+            exit 1
+          fi
           archive="${RUNNER_TEMP}/repro-dist/chirondb-security-${TESTED_SHA}-${TARGET}.tar.gz"
           cp "${RUNNER_TEMP}/repro-dist/archive-a.tar.gz" "$archive"
           python3 - "$archive" "${RUNNER_TEMP}/repro-dist/evidence.json" <<'PY'
