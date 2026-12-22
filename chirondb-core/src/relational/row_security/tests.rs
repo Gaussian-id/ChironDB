@@ -1087,6 +1087,8 @@ fn native_column_read_query_write_are_separate_before_index_and_cte_evaluation()
         "SELECT secret AS s FROM docs ORDER BY s LIMIT 1",
         "SELECT secret AS s FROM docs ORDER BY 1 LIMIT 1",
         "SELECT DISTINCT secret FROM docs",
+        "SELECT DISTINCT ON (secret) id FROM docs",
+        "WITH a AS (SELECT id,secret AS s FROM docs) SELECT DISTINCT ON (s) id FROM a",
         "SELECT COUNT(secret) FROM docs",
         "SELECT secret FROM docs GROUP BY secret",
         "WITH a AS (SELECT id,secret AS s FROM docs) SELECT id FROM a WHERE s='hidden'",
@@ -1139,6 +1141,7 @@ fn native_column_read_query_write_are_separate_before_index_and_cte_evaluation()
         ],
     );
     for query in [
+        "SELECT DISTINCT ON (secret) id FROM docs",
         "SELECT id FROM docs WHERE secret IN ('changed')",
         "SELECT id FROM docs WHERE secret IN (SELECT secret FROM docs)",
         "SELECT id FROM docs WHERE id IN (SELECT id FROM docs WHERE secret='changed')",
