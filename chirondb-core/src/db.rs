@@ -3174,21 +3174,47 @@ impl Db {
             name: collection_name.to_string(),
         };
         let transaction = match (claim, decision_started) {
-            (Some((claim, response)), started) => response.consume(|response| match started {
-                Some(started) => {
-                    claim.commit_with_decision(target, mutation.clone(), audit, response, started)
+            (Some((claim, response)), started) => {
+                // A claim is consumed by its commit, so drain before it rather than retry.
+                if crate::relational::wal_decode::storage_under_pressure() {
+                    self.drain_deferred_markers_for_storage()?;
                 }
-                None => claim.commit(target, mutation.clone(), audit, response),
-            }),
-            (None, Some(started)) => self.transaction_journal.commit_with_decision(
-                target,
-                mutation.clone(),
-                audit,
-                started,
-            ),
-            (None, None) => self
-                .transaction_journal
-                .commit(target, mutation.clone(), audit),
+                response.consume(|response| match started {
+                    Some(started) => claim.commit_with_decision(
+                        target,
+                        mutation.clone(),
+                        audit,
+                        response,
+                        started,
+                    ),
+                    None => claim.commit(target, mutation.clone(), audit, response),
+                })
+            }
+            (None, started) => {
+                let local = AtomicBool::new(false);
+                let started = started.unwrap_or(&local);
+                let commit = || {
+                    self.transaction_journal.commit_with_decision(
+                        target.clone(),
+                        mutation.clone(),
+                        audit.clone(),
+                        started,
+                    )
+                };
+                match commit() {
+                    // PREPAREs stay charged to the storage pool until their deferred
+                    // markers are durable; a refusal before the decision wrote nothing.
+                    Err(GaussError::ResourceExhausted(message))
+                        if message == crate::error::messages::SQL_MEMORY_BUDGET_EXHAUSTED
+                            && !started.load(Ordering::Acquire)
+                            && self.transaction_journal.defers_markers() =>
+                    {
+                        self.drain_deferred_markers_for_storage()?;
+                        commit()
+                    }
+                    result => result,
+                }
+            }
         }
         .inspect_err(|error| {
             if matches!(
@@ -3291,6 +3317,16 @@ impl Db {
             }
         };
         Ok((transaction, lsn, projected))
+    }
+
+    /// Release the storage pool held by commits whose markers are deferred. A
+    /// failed sync degrades durability, as it does for the background flusher.
+    fn drain_deferred_markers_for_storage(&self) -> Result<()> {
+        if !self.transaction_journal.defers_markers() {
+            return Ok(());
+        }
+        self.persist_deferred_projections()
+            .inspect_err(|error| self.mark_durability_degraded("storage_pressure_drain", error))
     }
 
     /// Make every deferred commit decision and projection marker durable now
@@ -15185,6 +15221,51 @@ mod tests {
         assert!(report.fallback_required, "{report:?}");
         assert!(started.elapsed() < Duration::from_millis(250));
         drop(task);
+    }
+
+    #[test]
+    fn bulk_upsert_drains_deferred_markers_instead_of_exhausting_storage() {
+        // The PREPARE preflight charges this thread's pool; 64 MiB fills in a few batches.
+        crate::relational::wal_decode::with_test_storage_pool(64 * 1024 * 1024, |used| {
+            let temp = TempDir::new().unwrap();
+            let db = Db::open(temp.path()).unwrap();
+            db.create_collection(ls_vec_config("bulk")).unwrap();
+            // With no flusher, only the writer can release the retained PREPAREs.
+            db.wal_flusher.shutdown();
+            for batch in 0..20_usize {
+                let points = (batch * 10_000..(batch + 1) * 10_000)
+                    .map(|i| ls_vec_point(&format!("p{i:07}"), i as f32, "v"))
+                    .collect();
+                db.upsert("bulk", points)
+                    .unwrap_or_else(|error| panic!("batch {batch}: {error}"));
+            }
+            db.persist_deferred_projections().unwrap();
+            assert!(
+                used() < 16 * 1024 * 1024,
+                "retained PREPAREs must be released: {} bytes",
+                used()
+            );
+        });
+    }
+
+    #[test]
+    fn failed_storage_pressure_drain_degrades_durability() {
+        crate::relational::wal_decode::with_test_storage_pool(64 * 1024 * 1024, |_| {
+            let temp = TempDir::new().unwrap();
+            let db = Db::open(temp.path()).unwrap();
+            db.create_collection(ls_vec_config("bulk")).unwrap();
+            db.wal_flusher.shutdown();
+            let batch = |b: usize| {
+                (b * 10_000..(b + 1) * 10_000)
+                    .map(|i| ls_vec_point(&format!("p{i:07}"), i as f32, "v"))
+                    .collect::<Vec<_>>()
+            };
+            db.upsert("bulk", batch(0)).unwrap();
+            // The second batch is refused, and the drain it triggers cannot sync.
+            db.transaction_journal.inject_sync_failure();
+            assert!(db.upsert("bulk", batch(1)).is_err());
+            assert!(db.durability_degraded.load(Ordering::Acquire));
+        });
     }
 
     #[test]
