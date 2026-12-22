@@ -629,6 +629,11 @@ fn query_columns(
     if let Some(expr) = &select.selection {
         expression(state, expr, &columns, &ctes, PropertyAction::Query, deps)?;
     }
+    if let Some(Distinct::On(expressions)) = &select.distinct {
+        for expr in expressions {
+            expression(state, expr, &columns, &ctes, PropertyAction::Query, deps)?;
+        }
+    }
     if let GroupByExpr::Expressions(expressions, _) = &select.group_by {
         for expr in expressions {
             expression(state, expr, &columns, &ctes, PropertyAction::Query, deps)?;
