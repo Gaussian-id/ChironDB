@@ -2907,6 +2907,11 @@ fn extend_statement_authorization(
         authorization.bind_row_policy(state, name)?;
     }
     let mut requirements = BTreeSet::new();
+    requirements.extend(
+        write_subquery_tables(statement)?
+            .into_iter()
+            .map(|table| (table, SecurityAction::Read)),
+    );
     match analysis.kind {
         SqlStatementKind::Select | SqlStatementKind::Explain => {
             requirements.extend(
@@ -2999,6 +3004,7 @@ fn ensure_statement_tenant(
 ) -> Result<()> {
     let analysis = analyze_parsed_statement(statement)?;
     let mut tables = analysis.tables.into_iter().collect::<BTreeSet<_>>();
+    tables.extend(write_subquery_tables(statement)?);
     if analysis.kind == SqlStatementKind::DropIndex {
         for index in analysis.indexes {
             for (table_name, table) in state.tables.iter() {
@@ -13148,6 +13154,27 @@ fn analyze_parsed_statement(statement: &Statement) -> Result<SqlStatementAnalysi
         indexes,
         declares_vector,
     })
+}
+
+/// The tables an UPDATE or DELETE reads through its subqueries. The statement
+/// analysis lists only the table it changes.
+fn write_subquery_tables(statement: &Statement) -> Result<Vec<String>> {
+    let expressions: Vec<&Expr> = match statement {
+        Statement::Explain { statement, .. } => return write_subquery_tables(statement),
+        Statement::Update(update) => update
+            .assignments
+            .iter()
+            .map(|assignment| &assignment.value)
+            .chain(&update.selection)
+            .collect(),
+        Statement::Delete(delete) => delete.selection.iter().collect(),
+        _ => Vec::new(),
+    };
+    let mut tables = Vec::new();
+    for expression in expressions {
+        tables.extend(expression_base_tables(expression, &HashSet::new())?);
+    }
+    Ok(tables)
 }
 
 fn query_base_tables(query: &Query, inherited_ctes: &HashSet<String>) -> Result<Vec<String>> {

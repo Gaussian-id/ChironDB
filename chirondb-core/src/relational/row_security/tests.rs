@@ -1525,6 +1525,14 @@ fn native_sql_rows_and_schema_are_bound_to_the_caller_tenant() {
         run_batch(&mut state, &bob, "globex", &[sql])
             .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
     }
+    // A subquery in a write to the caller's own table reads the other table.
+    for sql in [
+        "UPDATE ledger SET id=(SELECT id FROM docs) RETURNING id",
+        "UPDATE ledger SET id=2 WHERE id IN (SELECT id FROM docs)",
+        "DELETE FROM ledger WHERE NOT EXISTS (SELECT 1 FROM docs WHERE secret='x')",
+    ] {
+        hidden(&mut state, &bob, "globex", sql);
+    }
     for sql in [
         "SELECT id FROM ledger",
         "INSERT INTO ledger VALUES (2) RETURNING id",
@@ -1594,4 +1602,71 @@ fn update_assignment_reading_a_column_requires_read_on_that_column() {
         "UPDATE docs SET copy = 'blind' WHERE id=1",
     )
     .unwrap();
+}
+
+#[test]
+fn subquery_in_update_or_delete_requires_read_on_its_table() {
+    let (_root, _authority, alice, mut state) = fixture();
+    for sql in [
+        "CREATE TABLE docs (id BIGINT PRIMARY KEY, secret TEXT)",
+        "CREATE TABLE child (id BIGINT PRIMARY KEY, note TEXT)",
+        "INSERT INTO docs VALUES (1,'acme-secret')",
+        "INSERT INTO child VALUES (1,'a'),(2,'b')",
+    ] {
+        run(&mut state, &alice, sql).unwrap();
+    }
+    // The same principal, so rows stay visible; this key has no grant on `docs`.
+    let other = tempfile::tempdir().unwrap();
+    let key = IdentityAuthority::bootstrap(
+        other.path(),
+        PrincipalRecord {
+            id: "alice".into(),
+            tenant: "acme".into(),
+            enabled: true,
+            attributes: SubjectAttributes {
+                department: "Security".into(),
+                clearance: Classification::Restricted,
+            },
+            grants: vec![ScopeGrant {
+                tenants: BTreeSet::from(["acme".into()]),
+                collections: BTreeSet::from(["child".into()]),
+                actions: BTreeSet::from([Action::Read, Action::Update, Action::Delete]),
+            }],
+            installation_actions: BTreeSet::from([Action::IdentityManage]),
+            delegation: vec![],
+        },
+    )
+    .unwrap();
+    let authority = IdentityAuthority::open(other.path()).unwrap().unwrap();
+    let limited = authority.authenticate(&key.secret).unwrap();
+    for sql in [
+        "SELECT secret FROM docs",
+        "UPDATE child SET note=(SELECT secret FROM docs) RETURNING note",
+        "UPDATE child SET note='x' WHERE id IN (SELECT id FROM docs)",
+        "UPDATE child SET note='x' WHERE EXISTS (SELECT 1 FROM docs WHERE secret='acme-secret')",
+        "UPDATE child SET note='x' WHERE id IN (SELECT id FROM child WHERE id IN (SELECT id FROM docs))",
+        "DELETE FROM child WHERE id IN (SELECT id FROM docs)",
+        "DELETE FROM child WHERE id = 1 AND NOT EXISTS (SELECT 1 FROM docs WHERE secret='x')",
+    ] {
+        denied(&mut state, &limited, sql);
+    }
+    // With the grant, and on a table the key may read, the same shapes work.
+    for (identity, sql) in [
+        (
+            &alice,
+            "UPDATE child SET note=(SELECT secret FROM docs) WHERE id IN (SELECT id FROM docs)",
+        ),
+        (
+            &limited,
+            "DELETE FROM child WHERE id IN (SELECT id FROM child WHERE note='acme-secret')",
+        ),
+    ] {
+        assert!(
+            matches!(
+                run(&mut state, identity, sql).unwrap()[0],
+                SqlResult::Mutation { affected_rows: 1 }
+            ),
+            "{sql}"
+        );
+    }
 }
