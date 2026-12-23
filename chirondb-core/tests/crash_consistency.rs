@@ -346,6 +346,30 @@ fn injected_fsync_errors_never_publish_unacknowledged_temp_data() {
     }
 }
 
+/// Folders whose own manifest lists their files.
+fn find_bundles(root: &Path, found: &mut Vec<PathBuf>) {
+    if root.join("manifest.gdx").exists() || root.join("wal.manifest.json").exists() {
+        found.push(root.to_path_buf());
+    }
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            find_bundles(&path, found);
+        }
+    }
+}
+
+/// The committed transactions, without the positions that encryption changes.
+fn journal_entries(data_dir: &Path) -> String {
+    let records = chirondb_core::wal::Wal::load(&data_dir.join("transactions/journal")).unwrap();
+    assert!(!records.is_empty());
+    let entries: Vec<_> = records
+        .iter()
+        .map(|record| (record.unix_ms, &record.entry))
+        .collect();
+    serde_json::to_string(&entries).unwrap()
+}
+
 #[test]
 fn encryption_migration_resumes_from_every_publication_boundary() {
     if child_mode("migration") {
@@ -358,6 +382,10 @@ fn encryption_migration_resumes_from_every_publication_boundary() {
         let data_dir = required_path("CHIRONDB_DATA_DIR");
         let keyring = Keyring::load(required_path("CHIRONDB_KEYRING")).unwrap();
         encryption::install_process_keyring(keyring, true).unwrap();
+        assert_eq!(
+            journal_entries(&data_dir),
+            fs::read_to_string(required_path("CHIRONDB_JOURNAL_ENTRIES")).unwrap()
+        );
         let db = Db::open(&data_dir).unwrap();
         let selected = db
             .execute_sql(SqlExecutionRequest {
@@ -417,6 +445,9 @@ fn encryption_migration_resumes_from_every_publication_boundary() {
         "migration.after_generation_publish",
         "migration.before_current_switch",
         "migration.after_current_switch",
+        "migration.after_journal_retired",
+        "migration.after_journal_publish",
+        "migration.before_journal_delete",
     ] {
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path().join("data");
@@ -481,9 +512,21 @@ fn encryption_migration_resumes_from_every_publication_boundary() {
         let keyring_path = temp.path().join("keyring.json");
         write_keyring(&keyring_path, "key-new1");
         let keyring = Keyring::load(&keyring_path).unwrap();
+        let entries_path = temp.path().join("journal-entries.json");
+        fs::write(&entries_path, journal_entries(&data_dir)).unwrap();
         let before = storage_layout::resolve(&data_dir).unwrap();
         let before_digest =
             encryption::logical_tree_digest(&before.active_root, Some(&keyring)).unwrap();
+        // Left by an earlier killed server; startup does not clean these folders.
+        let mut bundles = Vec::new();
+        find_bundles(&before.active_root, &mut bundles);
+        for dir in bundles {
+            fs::write(
+                dir.join(".old.gdx.00000000-0000-4000-8000-000000000002.tmp"),
+                b"half",
+            )
+            .unwrap();
+        }
 
         assert_crashed(run_child(
             "encryption_migration_resumes_from_every_publication_boundary",
@@ -496,7 +539,13 @@ fn encryption_migration_resumes_from_every_publication_boundary() {
         ));
 
         let interrupted = storage_layout::resolve(&data_dir).unwrap();
-        if boundary == "migration.after_current_switch" {
+        if matches!(
+            boundary,
+            "migration.after_current_switch"
+                | "migration.after_journal_retired"
+                | "migration.after_journal_publish"
+                | "migration.before_journal_delete"
+        ) {
             assert_ne!(interrupted.generation, before.generation, "{boundary}");
         } else {
             assert_eq!(interrupted.generation, before.generation, "{boundary}");
@@ -506,7 +555,41 @@ fn encryption_migration_resumes_from_every_publication_boundary() {
             before_digest,
             "active generation changed logically at {boundary}"
         );
-        let migration = storage_layout::migrate_encryption(&data_dir, &keyring).unwrap();
+        // What a kill inside an atomic write leaves, in the staged copy or, once
+        // that is active, in the previous generation.
+        let rewritten = match boundary {
+            "migration.after_copy" => fs::read_dir(data_dir.join(storage_layout::GENERATIONS_DIR))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.to_string_lossy().ends_with(".encryption-staging")),
+            "migration.after_current_switch" => Some(before.active_root.clone()),
+            _ => None,
+        };
+        if let Some(root) = rewritten {
+            let mut bundles = Vec::new();
+            find_bundles(&root, &mut bundles);
+            assert!(!bundles.is_empty(), "{boundary}");
+            for dir in bundles.iter().chain([&root]) {
+                fs::write(
+                    dir.join(".half.json.00000000-0000-4000-8000-000000000001.tmp"),
+                    b"CHIRENC1",
+                )
+                .unwrap();
+            }
+        }
+        if boundary == "migration.before_journal_delete" {
+            // A kill inside the delete leaves a copy that cannot be read.
+            let retired = fs::read_dir(data_dir.join("transactions"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.to_string_lossy().contains("/.journal-"))
+                .unwrap();
+            for segment in fs::read_dir(retired).unwrap() {
+                fs::write(segment.unwrap().path(), b"cut").unwrap();
+            }
+        }
+        let migration = storage_layout::migrate_encryption(&data_dir, &keyring)
+            .unwrap_or_else(|error| panic!("{boundary}: {error}"));
         assert_eq!(
             storage_layout::resolve(&data_dir)
                 .unwrap()
@@ -518,11 +601,22 @@ fn encryption_migration_resumes_from_every_publication_boundary() {
         assert_eq!(report.plaintext_files, 0, "boundary {boundary}");
         assert!(report.encrypted_files > 0, "boundary {boundary}");
         assert!(!data_dir.join(".generation-migration.json").exists());
+        assert!(
+            fs::read_dir(data_dir.join("transactions"))
+                .unwrap()
+                .all(|entry| !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".journal-")),
+            "journal copy left behind at {boundary}"
+        );
         assert_succeeded(run_child(
             "encryption_migration_resumes_from_every_publication_boundary",
             "migration-verify",
             "none",
             &[
+                ("CHIRONDB_JOURNAL_ENTRIES", &entries_path),
                 ("CHIRONDB_DATA_DIR", &data_dir),
                 ("CHIRONDB_KEYRING", &keyring_path),
             ],
@@ -707,6 +801,116 @@ fn restore_restart_observes_only_complete_old_or_new_generation() {
         assert_eq!(points[0].id, expected_id, "boundary {boundary}");
         let layout = storage_layout::resolve(&data_dir).unwrap();
         assert!(layout.active_root.join("catalog.json").is_file());
+    }
+}
+
+#[test]
+fn restore_rollback_killed_while_deleting_keeps_the_previous_generation() {
+    const TEST: &str = "restore_rollback_killed_while_deleting_keeps_the_previous_generation";
+    if std::env::var_os(CHILD_MODE).is_some() {
+        let db = Db::open(required_path("CHIRONDB_DATA_DIR")).unwrap();
+        if child_mode("rollback-restore") {
+            let _ = db.restore(required_path("CHIRONDB_SNAPSHOT_DIR"));
+        }
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("live");
+    let snapshot = temp.path().join("snapshot");
+    prepare_database(&data, "old-point");
+    Db::open(&data).unwrap().snapshot(&snapshot).unwrap();
+    let previous = storage_layout::resolve(&data).unwrap().active_root;
+    let paths = [
+        ("CHIRONDB_DATA_DIR", data.as_path()),
+        ("CHIRONDB_SNAPSHOT_DIR", &snapshot),
+    ];
+    let switched = "restore.after_current_switch";
+    assert_crashed(run_child(TEST, "rollback-restore", switched, &paths));
+    let installed = storage_layout::resolve(&data).unwrap().active_root;
+    assert_ne!(installed, previous);
+    fs::write(installed.join("collections/docs/segments.json"), "damaged").unwrap();
+
+    // Startup returns to the previous generation and is killed while it
+    // deletes the damaged one, whose catalog is already gone.
+    let deleting = "restore.before_rollback_delete";
+    assert_crashed(run_child(TEST, "rollback-open", deleting, &paths));
+    let abandoned = fs::read_dir(data.join("generations"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| *path != previous)
+        .unwrap();
+    fs::remove_file(abandoned.join("catalog.json")).unwrap();
+
+    let db = Db::open(&data).unwrap();
+    let points = db.get_points("docs", &["old-point".into()]).unwrap();
+    assert_eq!(points.len(), 1);
+    assert_eq!(
+        storage_layout::resolve(&data).unwrap().active_root,
+        previous
+    );
+    assert!(!abandoned.exists());
+    assert!(!data.join(".chirondb-restore.journal").exists());
+}
+
+#[test]
+fn encrypted_database_reopens_after_a_restore_killed_while_copying() {
+    const TEST: &str = "encrypted_database_reopens_after_a_restore_killed_while_copying";
+    if std::env::var_os(CHILD_MODE).is_some() {
+        let data = required_path("CHIRONDB_DATA_DIR");
+        let keys = Keyring::load(required_path("CHIRONDB_KEYRING")).unwrap();
+        encryption::install_process_keyring(keys, true).unwrap();
+        if child_mode("encrypted-restore") {
+            let snapshot = required_path("CHIRONDB_SNAPSHOT_DIR");
+            prepare_database(&data, "old-point");
+            let db = Db::open(&data).unwrap();
+            db.snapshot(&snapshot).unwrap();
+            let _ = db.restore(&snapshot);
+        } else {
+            let db = Db::open(&data).unwrap();
+            let points = db.get_points("docs", &["old-point".into()]).unwrap();
+            assert_eq!(points.len(), 1);
+        }
+        return;
+    }
+
+    for boundary in [
+        "restore.after_copy_journal",
+        "restore.after_snapshot_copy",
+        "restore.after_generation_sync",
+        "restore.after_current_switch",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("live");
+        let snapshot = temp.path().join("snapshot");
+        let keyring = temp.path().join("keyring.json");
+        write_keyring(&keyring, "key-new1");
+        let paths = [
+            ("CHIRONDB_DATA_DIR", data.as_path()),
+            ("CHIRONDB_SNAPSHOT_DIR", &snapshot),
+            ("CHIRONDB_KEYRING", &keyring),
+        ];
+        assert_crashed(run_child(TEST, "encrypted-restore", boundary, &paths));
+        assert!(data.join(".chirondb-restore.journal").is_file());
+        if boundary == "restore.after_snapshot_copy" {
+            // A kill during the copy leaves a staged file only half written.
+            let staging = fs::read_dir(data.join("generations"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.to_string_lossy().ends_with(".restore-staging"))
+                .unwrap();
+            let copied = fs::File::options()
+                .write(true)
+                .open(staging.join("catalog.json"))
+                .unwrap();
+            let length = copied.metadata().unwrap().len();
+            copied.set_len(length / 2).unwrap();
+        }
+        assert_succeeded(run_child(TEST, "encrypted-reopen", "none", &paths));
+        assert!(!data.join(".chirondb-restore.journal").exists());
+        assert_eq!(fs::read_dir(data.join("generations")).unwrap().count(), 1);
+        let keys = Keyring::load(&keyring).unwrap();
+        encryption::verify_tree(&keys, &data).unwrap();
     }
 }
 

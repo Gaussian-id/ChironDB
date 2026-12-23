@@ -119,6 +119,48 @@ fn restore_refuses_active_interactive_transactions_without_changing_sql_root() {
     }
 }
 
+/// The next start installs a restore that failed after its copy was published,
+/// so a write in between must be refused, not acknowledged and then dropped.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn failed_restore_that_startup_will_finish_refuses_later_writes() {
+    for boundary in [
+        "restore.after_generation_sync",
+        "restore.after_current_switch",
+        "restore.before_journal_remove",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("live");
+        let db = live(&data, true);
+        let snapshot = temp.path().join("snapshot");
+        db.snapshot(&snapshot).unwrap();
+        {
+            let _env = crate::failpoint::test_env(
+                &format!("error:{boundary}"),
+                &temp.path().join("marker"),
+                &temp.path().join("release"),
+            );
+            assert!(db.restore(&snapshot).is_err(), "{boundary}");
+        }
+        let insert = || {
+            db.execute_sql(
+                serde_json::from_value(serde_json::json!({
+                    "statements": [{"sql": "INSERT INTO documents (id) VALUES (2)"}],
+                }))
+                .unwrap(),
+            )
+        };
+        assert!(insert().is_err(), "{boundary}");
+        // A write that passed the maintenance check just before the failure.
+        db.maintenance.store(false, Ordering::Release);
+        assert!(insert().is_err(), "{boundary}: late write");
+        drop(db);
+        let db = Db::open(&data).unwrap();
+        assert_eq!(ids(&db), [1], "{boundary}");
+        sql(&db, "INSERT INTO documents (id) VALUES (3)");
+    }
+}
+
 #[cfg(feature = "fault-injection")]
 #[test]
 fn restore_sql_refusal_and_publication_failure_keep_old_root_writable() {

@@ -147,6 +147,9 @@ pub fn migrate_encryption(data_dir: &Path, keyring: &Keyring) -> Result<Encrypti
     let layout = resolve(data_dir)?;
     let resumed = read_migration_journal(data_dir)?
         .filter(|journal| journal.operation == "encryption_migration");
+    // A killed write can leave a temporary file that no generation owns. Every
+    // run must remove the same ones, or the digest below differs on a resume.
+    crate::fs_util::cleanup_atomic_temps(data_dir, true)?;
     let previous_generation = resumed
         .as_ref()
         .and_then(|journal| journal.previous_generation.clone())
@@ -181,27 +184,23 @@ pub fn migrate_encryption(data_dir: &Path, keyring: &Keyring) -> Result<Encrypti
     let mut rebuilt_archive_manifests = 0_usize;
     let mut rebuilt_cold_indexes = 0_usize;
     if !destination.exists() {
-        if resumed
-            .as_ref()
-            .is_none_or(|journal| journal.phase == "copying")
-        {
-            write_encryption_journal(
-                data_dir,
-                &generation,
-                "copying",
-                &previous_generation,
-                keyring.active_key_id(),
-                &logical_digest,
-            )?;
-            crate::failpoint::check("migration.after_copy_journal")?;
-            durable_create_dir(&staging)?;
-            copy_entry(&generations.join(&previous_generation), &staging)?;
-            crate::failpoint::check("migration.after_copy")?;
-        } else if !staging.is_dir() {
-            return Err(invalid(
-                "encryption migration journal points to missing staging data",
-            ));
+        // The previous generation stays untouched until the switch, so make a
+        // killed copy again instead of trusting its half-written files.
+        if staging.exists() {
+            crate::fs_util::durable_remove_dir_all(&staging)?;
         }
+        write_encryption_journal(
+            data_dir,
+            &generation,
+            "copying",
+            &previous_generation,
+            keyring.active_key_id(),
+            &logical_digest,
+        )?;
+        crate::failpoint::check("migration.after_copy_journal")?;
+        durable_create_dir(&staging)?;
+        copy_entry(&generations.join(&previous_generation), &staging)?;
+        crate::failpoint::check("migration.after_copy")?;
         write_encryption_journal(
             data_dir,
             &generation,
@@ -293,6 +292,7 @@ pub fn migrate_encryption(data_dir: &Path, keyring: &Keyring) -> Result<Encrypti
             "encryption migration retained non-active local key references: {referenced:?}"
         )));
     }
+    crate::failpoint::check("migration.before_finish")?;
     durable_remove_file(&data_dir.join(MIGRATION_JOURNAL))?;
     Ok(EncryptionMigration {
         previous_generation,
@@ -427,6 +427,13 @@ fn write_encryption_journal(
         logical_digest: Some(logical_digest),
     })?;
     atomic_write(&data_dir.join(MIGRATION_JOURNAL), &bytes)
+}
+
+/// Whether a killed `migrate_encryption` still has to be finished. Its data can
+/// be half encrypted, so only `migrate_encryption` itself may touch it.
+pub fn encryption_migration_pending(data_dir: &Path) -> Result<bool> {
+    Ok(read_migration_journal(data_dir)?
+        .is_some_and(|journal| journal.operation == "encryption_migration"))
 }
 
 fn read_migration_journal(data_dir: &Path) -> Result<Option<OwnedMigrationJournal>> {

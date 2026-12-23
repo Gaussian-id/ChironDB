@@ -1124,24 +1124,28 @@ fn run_security_command(command: &SecurityCommand) -> anyhow::Result<()> {
             if !storage_layout::is_generation_layout(data_dir) {
                 storage_layout::migrate_legacy(data_dir)?;
             }
-            let before = encryption::inspect_tree(data_dir)?;
-            if before.plaintext_files == 0 {
-                let report = encryption::verify_tree(&keyring, data_dir)?;
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "status": "already_encrypted",
-                        "active_generation": storage_layout::resolve(data_dir)?.generation,
-                        "verification": report,
-                    }))?
-                );
-                return Ok(());
-            }
-            {
-                let db = Db::open(data_dir)
-                    .context("failed to open plaintext data for offline encryption preparation")?;
-                db.prepare_encryption_migration()
-                    .context("failed to prepare unified graph/vector state before encryption")?;
+            if !storage_layout::encryption_migration_pending(data_dir)? {
+                let before = encryption::inspect_tree(data_dir)?;
+                if before.plaintext_files == 0 {
+                    let report = encryption::verify_tree(&keyring, data_dir)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "status": "already_encrypted",
+                            "active_generation": storage_layout::resolve(data_dir)?.generation,
+                            "verification": report,
+                        }))?
+                    );
+                    return Ok(());
+                }
+                {
+                    let db = Db::open(data_dir).context(
+                        "failed to open plaintext data for offline encryption preparation",
+                    )?;
+                    db.prepare_encryption_migration().context(
+                        "failed to prepare unified graph/vector state before encryption",
+                    )?;
+                }
             }
             let migration = storage_layout::migrate_encryption(data_dir, &keyring)?;
             encryption::install_process_keyring(keyring, false)?;

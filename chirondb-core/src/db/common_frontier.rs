@@ -207,7 +207,7 @@ fn inventory(
 }
 // Offline/open holds the installation lease. Remove only our unpublished
 // UUID-named staging directories; selected and completed roots remain retained.
-fn cleanup_staging(data: &Path) -> Result<()> {
+pub(super) fn cleanup_staging(data: &Path) -> Result<()> {
     for (directory, suffix, generation) in [
         (data.join(DIRECTORY), ".staging", false),
         (

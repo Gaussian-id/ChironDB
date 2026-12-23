@@ -273,6 +273,20 @@ pub(crate) fn verify_process_tree(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// For rebuildable files only.
+pub(crate) fn remove_plaintext_files(root: &Path) -> Result<()> {
+    walk_files(root, &mut |path| {
+        let mut prefix = Vec::with_capacity(MAGIC.len());
+        File::open(path)?
+            .take(MAGIC.len() as u64)
+            .read_to_end(&mut prefix)?;
+        if !is_encrypted(&prefix) {
+            crate::fs_util::durable_remove_file(path)?;
+        }
+        Ok(())
+    })
+}
+
 /// Bind rebuildable verified-byte caches to the complete decryption context.
 /// Changing or removing a historical key must force normal authenticated reads.
 pub(crate) fn recovery_context_fingerprint() -> Result<[u8; 32]> {
@@ -1100,11 +1114,13 @@ pub(crate) fn decode_persistent_bounded(bytes: &[u8], limit: usize) -> Result<Co
     decode_persistent(bytes)
 }
 
+/// Whether `bytes` is a genuine but incomplete `file_type` envelope. Anything
+/// else, including a complete envelope with bytes after it, is not a torn append.
 /// Audit recovery may discard only a structurally incomplete final envelope.
 /// A complete header authenticates before any body-length decision; complete
 /// chunks authenticate before truncation is reported. Missing keys never
 /// become permission to truncate data. The caller admits input/decrypt overlap.
-pub(crate) fn audit_frame_is_truncated(bytes: &[u8], limit: usize) -> Result<bool> {
+pub(crate) fn frame_is_truncated(bytes: &[u8], file_type: FileType, limit: usize) -> Result<bool> {
     let keyring = PROCESS_KEYRING.get().ok_or_else(|| {
         GaussError::InvalidRequest("encrypted bytes require an encryption keyring".into())
     })?;
@@ -1121,8 +1137,8 @@ pub(crate) fn audit_frame_is_truncated(bytes: &[u8], limit: usize) -> Result<boo
     if bytes.len() > 8 && bytes[8] != 1 {
         return Err(corruption("unsupported encrypted envelope version"));
     }
-    if bytes.len() > 9 && FileType::try_from(bytes[9])? != FileType::Audit {
-        return Err(corruption("encrypted audit frame has another file type"));
+    if bytes.len() > 9 && FileType::try_from(bytes[9])? != file_type {
+        return Err(corruption("encrypted frame has another file type"));
     }
     if bytes.len() < FIXED_HEADER_LEN {
         return Ok(true);
@@ -2132,6 +2148,9 @@ fn is_bootstrap_file(path: &Path) -> bool {
                     | ".generation-migration.json"
                     | ".key-rotation.json"
                     | ".protected-installation"
+                    | ".chirondb-restore.journal"
+                    | ".chirondb-restore.journal.tmp"
+                    | ".chirondb-restore.journal.previous"
             )
         })
 }

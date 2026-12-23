@@ -383,6 +383,8 @@ pub struct TransactionJournal {
     /// background batch that may hold its target's markers.
     marker_gate: Mutex<()>,
     defer_markers: std::sync::atomic::AtomicBool,
+    /// Set while the next start may drop the content root commits go to.
+    commits_refused: std::sync::atomic::AtomicBool,
     /// Bumped when a root swap installs another journal WAL.
     sync_epoch: std::sync::atomic::AtomicU64,
     // Embedded relational handles can outlive Db. Keep exclusive startup from
@@ -480,6 +482,7 @@ impl TransactionJournal {
             durable_end: Mutex::new((0, 0)),
             marker_gate: Mutex::new(()),
             defer_markers: std::sync::atomic::AtomicBool::new(false),
+            commits_refused: std::sync::atomic::AtomicBool::new(false),
             sync_epoch: std::sync::atomic::AtomicU64::new(0),
             _root_lease: root_lease,
             _memory: memory,
@@ -503,6 +506,13 @@ impl TransactionJournal {
         decision_started: &std::sync::atomic::AtomicBool,
     ) -> Result<CommittedTransaction> {
         self.commit_inner(target, mutation, audit, None, None, Some(decision_started))
+    }
+
+    /// Writers check for maintenance before they wait for a running restore, so
+    /// a restore that fails must also stop them here, at the commit itself.
+    pub(crate) fn refuse_commits(&self, refuse: bool) {
+        self.commits_refused
+            .store(refuse, std::sync::atomic::Ordering::Release);
     }
 
     fn commit_inner(
@@ -622,6 +632,14 @@ impl TransactionJournal {
         if inner.wal.is_poisoned() {
             return Err(GaussError::WalUnavailable(
                 "transaction journal requires recovery after a WAL failure".into(),
+            ));
+        }
+        if self
+            .commits_refused
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(GaussError::WalUnavailable(
+                "a restore did not finish; mutations are read-only until restart".into(),
             ));
         }
         let transaction_id = reserved_id.unwrap_or_default();
