@@ -482,6 +482,14 @@ fn primary_key_range_walk_hides_rows_the_identity_cannot_read() {
         assert_eq!(actual, expected, "{sql}");
         assert!(actual.iter().all(|id| readable.contains(id)), "{sql}");
     }
+    // Neither side of a join reveals a hidden row, matched or preserved.
+    for sql in [
+        "SELECT p.id FROM docs p LEFT JOIN docs q ON p.id = q.id + 100",
+        "SELECT q.id FROM docs p RIGHT JOIN docs q ON p.id = q.id + 100",
+        "SELECT COALESCE(p.id, q.id) FROM docs p FULL JOIN docs q ON p.id = q.id",
+    ] {
+        assert_eq!(ids(&mut state, sql), readable, "{sql}");
+    }
 }
 
 #[test]
@@ -630,6 +638,49 @@ fn native_check_constraints_require_query_authority_before_value_validation() {
         Err(GaussError::Sql(error)) if error.kind == crate::error::SqlErrorKind::CheckViolation
     ));
     assert_eq!(state.sequence, before);
+}
+
+#[test]
+fn native_cast_and_date_expressions_require_authority_on_their_columns() {
+    let (_root, _authority, identity, mut state) = fixture();
+    run(
+        &mut state,
+        &identity,
+        "CREATE TABLE docs(id BIGINT PRIMARY KEY, secret TEXT)",
+    )
+    .unwrap();
+    run(&mut state, &identity, "INSERT INTO docs VALUES(1,'2026')").unwrap();
+    let reads = [
+        "secret::INTEGER",
+        "CEIL(secret::FLOAT)",
+        "FLOOR(secret::FLOAT)",
+        "POSITION('2' IN secret)",
+        "EXTRACT(YEAR FROM (secret || '-01-01')::DATE)",
+        "DATE_PART('year', (secret || '-01-01')::DATE + INTERVAL '1 day')",
+    ];
+    restrict(&mut state, &[PropertyAction::Read]);
+    for read in reads {
+        denied(
+            &mut state,
+            &identity,
+            &format!("SELECT id FROM docs WHERE {read} = 1"),
+        );
+    }
+    restrict(&mut state, &[PropertyAction::Query]);
+    for read in reads {
+        run(
+            &mut state,
+            &identity,
+            &format!("SELECT id FROM docs WHERE {read} = 1"),
+        )
+        .unwrap_or_else(|error| panic!("{read}: {error}"));
+        denied(&mut state, &identity, &format!("SELECT {read} FROM docs"));
+        denied(
+            &mut state,
+            &identity,
+            &format!("UPDATE docs SET id = {read} WHERE id = 1"),
+        );
+    }
 }
 
 #[test]
@@ -1094,6 +1145,9 @@ fn native_column_read_query_write_are_separate_before_index_and_cte_evaluation()
         "WITH a AS (SELECT id,secret AS s FROM docs) SELECT id FROM a WHERE s='hidden'",
         "WITH a(k,s) AS (SELECT id,secret FROM docs), b AS (SELECT k,s FROM a) SELECT k FROM b WHERE s='not-present'",
         "SELECT p.id FROM docs p JOIN docs q ON p.secret=q.secret",
+        "SELECT p.id FROM docs p JOIN docs q ON p.id=q.id AND q.secret='hidden'",
+        "SELECT p.id FROM docs p FULL JOIN docs q ON COALESCE(p.secret,'')=COALESCE(q.secret,'')",
+        "SELECT COUNT(*) FROM docs p RIGHT JOIN docs q ON p.id=q.id AND (p.secret IS NULL)=(q.secret IS NULL)",
         "UPDATE docs SET id=2 WHERE secret='hidden'",
         "DELETE FROM docs WHERE secret='not-present'",
         "UPDATE docs SET secret='hidden' WHERE id=1",
@@ -1650,6 +1704,24 @@ fn subquery_in_update_or_delete_requires_read_on_its_table() {
     ] {
         denied(&mut state, &limited, sql);
     }
+    // Expressions, joins, windows and derived tables do not hide the read.
+    for sql in [
+        "SELECT COALESCE((SELECT secret FROM docs), '') FROM child",
+        "SELECT id FROM child WHERE CASE WHEN EXISTS (SELECT 1 FROM docs) THEN 1 ELSE 0 END = 1",
+        "SELECT id FROM child WHERE note LIKE (SELECT secret FROM docs)",
+        "SELECT SUM(CASE WHEN id IN (SELECT id FROM docs) THEN 1 ELSE 0 END) FROM child",
+        "SELECT id FROM child ORDER BY COALESCE((SELECT secret FROM docs), '')",
+        "SELECT RANK() OVER (ORDER BY (SELECT secret FROM docs)) FROM child",
+        "SELECT x.s FROM (SELECT secret AS s FROM docs) x",
+        "SELECT c.id FROM child c JOIN child d ON c.id = d.id AND EXISTS (SELECT 1 FROM docs)",
+        "SELECT id FROM child GROUP BY id HAVING COUNT(*) IN (SELECT id FROM docs)",
+        "UPDATE child SET note=COALESCE((SELECT secret FROM docs),'') RETURNING note",
+        "UPDATE child SET note=CASE WHEN EXISTS (SELECT 1 FROM docs) THEN 'yes' ELSE 'no' END RETURNING note",
+        "UPDATE child SET note='x' WHERE CASE WHEN EXISTS (SELECT 1 FROM docs) THEN 1 ELSE 0 END = 1",
+        "UPDATE child SET note='x' WHERE note LIKE (SELECT secret FROM docs)",
+    ] {
+        denied(&mut state, &limited, sql);
+    }
     // With the grant, and on a table the key may read, the same shapes work.
     for (identity, sql) in [
         (
@@ -1667,6 +1739,59 @@ fn subquery_in_update_or_delete_requires_read_on_its_table() {
                 SqlResult::Mutation { affected_rows: 1 }
             ),
             "{sql}"
+        );
+    }
+}
+
+#[test]
+fn native_columns_inside_derived_tables_and_windows_keep_their_authority() {
+    let (_root, _authority, identity, mut state) = fixture();
+    for sql in [
+        "CREATE TABLE docs (id BIGINT PRIMARY KEY, secret TEXT)",
+        "INSERT INTO docs VALUES (1,'hidden')",
+    ] {
+        run(&mut state, &identity, sql).unwrap();
+    }
+    let read = "SELECT d.s FROM (SELECT secret AS s FROM docs) d";
+    let queries = [
+        "SELECT d.id FROM (SELECT id, secret FROM docs) d WHERE d.secret='hidden'",
+        "SELECT d.k FROM (SELECT id, secret FROM docs) AS d (k, s) WHERE d.s='hidden'",
+        "SELECT d.id FROM (SELECT id FROM docs WHERE secret='hidden') d",
+        "SELECT b.id FROM (SELECT a.id FROM (SELECT id, secret AS s FROM docs) a WHERE a.s='hidden') b",
+        "SELECT p.id FROM docs p JOIN (SELECT secret AS s FROM docs) q ON p.secret=q.s",
+        "SELECT DISTINCT ON (secret) id FROM docs ORDER BY secret",
+        "SELECT DISTINCT ON (secret) id FROM docs",
+        "SELECT id, RANK() OVER (PARTITION BY secret) FROM docs",
+        "SELECT id, RANK() OVER (ORDER BY secret) FROM docs",
+        "SELECT id, RANK() OVER w FROM docs WINDOW w AS (ORDER BY secret)",
+        "SELECT id FROM docs ORDER BY RANK() OVER (ORDER BY secret)",
+        // The output called `secret` is not what the window sorts by.
+        "SELECT id AS secret FROM docs ORDER BY RANK() OVER (ORDER BY secret)",
+        "SELECT d.id, RANK() OVER (ORDER BY d.s) FROM (SELECT id, secret AS s FROM docs) d",
+    ];
+    restrict(&mut state, &[PropertyAction::Read]);
+    assert!(run(&mut state, &identity, read).is_ok());
+    for query in queries {
+        denied(&mut state, &identity, query);
+    }
+    denied(
+        &mut state,
+        &identity,
+        "SELECT id, LAG(secret) OVER (ORDER BY id) FROM docs",
+    );
+    restrict(&mut state, &[PropertyAction::Query]);
+    denied(&mut state, &identity, read);
+    denied(
+        &mut state,
+        &identity,
+        "SELECT id, FIRST_VALUE(secret) OVER (ORDER BY id) FROM docs",
+    );
+    restrict(&mut state, &[PropertyAction::Read, PropertyAction::Query]);
+    for query in queries {
+        let result = run(&mut state, &identity, query).unwrap();
+        assert!(
+            matches!(&result[0], SqlResult::Rows { rows, .. } if rows.len() == 1),
+            "{query}"
         );
     }
 }

@@ -257,6 +257,22 @@ fn source(
     ctes: &BTreeMap<String, Vec<Column>>,
     deps: &mut Dependencies,
 ) -> Result<Vec<Column>> {
+    if let TableFactor::Derived {
+        lateral: false,
+        subquery,
+        alias: Some(alias),
+        ..
+    } = factor
+    {
+        let mut columns = query_columns(state, subquery, ctes, deps)?;
+        rename_columns(&mut columns, alias, "derived table")?;
+        let qualifier = normalize_ident(&alias.name.value);
+        deps.grow(columns.len() as u64 * (256 + qualifier.len() as u64 * 2))?;
+        for column in &mut columns {
+            column.qualifier = qualifier.clone();
+        }
+        return Ok(columns);
+    }
     let TableFactor::Table {
         name, alias, args, ..
     } = factor
@@ -286,6 +302,23 @@ fn source(
         column.qualifier = qualifier.clone();
     }
     Ok(columns)
+}
+/// Applies the column names of `alias(a, b)` to the columns it covers.
+fn rename_columns(
+    columns: &mut [Column],
+    alias: &sqlparser::ast::TableAlias,
+    kind: &str,
+) -> Result<()> {
+    if alias.columns.is_empty() {
+        return Ok(());
+    }
+    if alias.columns.len() != columns.len() {
+        return Err(invalid(format!("{kind} column count mismatch")));
+    }
+    for (column, alias) in columns.iter_mut().zip(&alias.columns) {
+        column.name = normalize_ident(&alias.name.value);
+    }
+    Ok(())
 }
 fn resolve(expr: &Expr, columns: &[Column], deps: &mut Dependencies) -> Result<Origins> {
     deps.grow(512 + columns.len() as u64 * 32)?;
@@ -350,7 +383,18 @@ fn expression(
         | Expr::Nested(expr)
         | Expr::IsNull(expr)
         | Expr::IsNotNull(expr)
-        | Expr::Cast { expr, .. } => expression(state, expr, columns, ctes, action, deps)?,
+        | Expr::Cast { expr, .. }
+        | Expr::Extract { expr, .. }
+        | Expr::Ceil { expr, .. }
+        | Expr::Floor { expr, .. } => expression(state, expr, columns, ctes, action, deps)?,
+        Expr::Interval(interval) => {
+            expression(state, &interval.value, columns, ctes, action, deps)?
+        }
+        Expr::Position { expr, r#in } => {
+            let mut origins = expression(state, expr, columns, ctes, action, deps)?;
+            origins.extend(expression(state, r#in, columns, ctes, action, deps)?);
+            origins
+        }
         Expr::Between {
             expr, low, high, ..
         } => {
@@ -480,8 +524,10 @@ fn expression(
                     "protected function arguments are outside relational profile",
                 ));
             }
-            if let Some(filter) = &function.filter {
-                expression(state, filter, columns, ctes, PropertyAction::Query, deps)?;
+            // FILTER, PARTITION BY and ORDER BY decide the result as WHERE and
+            // GROUP BY do, so they need the same authority.
+            for clause in window::clauses(function) {
+                expression(state, clause, columns, ctes, PropertyAction::Query, deps)?;
             }
             origins
         }
@@ -568,14 +614,7 @@ fn query_columns(
         }
         for cte in &with.cte_tables {
             let mut columns = query_columns(state, &cte.query, &ctes, deps)?;
-            if !cte.alias.columns.is_empty() {
-                if cte.alias.columns.len() != columns.len() {
-                    return Err(invalid("CTE column count mismatch"));
-                }
-                for (column, alias) in columns.iter_mut().zip(&cte.alias.columns) {
-                    column.name = normalize_ident(&alias.name.value);
-                }
-            }
+            rename_columns(&mut columns, &cte.alias, "CTE")?;
             ctes.insert(normalize_ident(&cte.alias.name.value), columns);
         }
     }
@@ -626,6 +665,9 @@ fn query_columns(
             }
         }
     }
+    for expr in window::named_window_expressions(select) {
+        expression(state, expr, &columns, &ctes, PropertyAction::Query, deps)?;
+    }
     if let Some(expr) = &select.selection {
         expression(state, expr, &columns, &ctes, PropertyAction::Query, deps)?;
     }
@@ -660,14 +702,14 @@ fn query_columns(
             if let Some(index) = order_by_ordinal(&item.expr, output.len())? {
                 deps.require(&output[index].origins, PropertyAction::Query)?;
             } else {
-                expression(
-                    state,
-                    &item.expr,
-                    &aliases,
-                    &ctes,
-                    PropertyAction::Query,
-                    deps,
-                )?;
+                // Only a bare name can mean an output column; names inside an
+                // expression are source columns, whatever the output is called.
+                let scope = if matches!(item.expr, Expr::Identifier(_)) {
+                    &aliases
+                } else {
+                    &columns
+                };
+                expression(state, &item.expr, scope, &ctes, PropertyAction::Query, deps)?;
             }
         }
     }

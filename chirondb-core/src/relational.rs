@@ -8,11 +8,16 @@ mod catalog;
 mod catalog_view;
 pub use catalog_view::RelationalCatalogSnapshot;
 mod checkpoint;
+mod decimal;
 mod delete;
+mod derived;
 pub(crate) mod disk_map;
 mod history;
 mod indexes;
 mod intents;
+mod join;
+#[cfg(test)]
+mod join_tests;
 #[cfg_attr(
     not(test),
     allow(
@@ -26,6 +31,8 @@ mod memory;
 pub(crate) use memory::publish_pool_gauges;
 #[cfg(all(test, feature = "fault-injection"))]
 mod checkpoint_overlay_tests;
+#[cfg(test)]
+mod decimal_tests;
 #[cfg(test)]
 mod error_detail_tests;
 mod ml_source;
@@ -44,6 +51,9 @@ mod row_chain;
 mod row_security;
 pub use row_security::SqlPublication;
 mod aggregate_stream;
+mod calendar;
+#[cfg(test)]
+mod calendar_tests;
 mod rows;
 mod runs;
 mod scalar;
@@ -54,6 +64,9 @@ mod table_authority;
 mod value_decode;
 mod values;
 pub(crate) mod wal_decode;
+mod window;
+#[cfg(test)]
+mod window_tests;
 
 use std::{
     cell::RefCell,
@@ -721,8 +734,9 @@ struct QueryProjection {
 
 #[derive(Clone, Copy, Debug)]
 struct QueryOrderKey {
+    /// `None` for a computed output, which `output_index` then names.
     source_index: Option<usize>,
-    projected: bool,
+    output_index: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -5765,9 +5779,12 @@ fn upsert_expression_value(
         Expr::Nested(expression) => upsert_expression_value(
             expression, expected, definition, existing, excluded, parameters,
         )?,
-        // Functions, CASE, SUBSTRING and TRIM; arithmetic keeps the arm below.
+        // Functions, CASE, SUBSTRING, TRIM, casts and interval arithmetic;
+        // other arithmetic keeps the arm below.
         expression
-            if scalar::is_computed(expression) && !matches!(expression, Expr::BinaryOp { .. }) =>
+            if scalar::is_computed(expression)
+                && (!matches!(expression, Expr::BinaryOp { .. })
+                    || calendar::is_interval_arithmetic(expression)) =>
         {
             scalar::assign(
                 scalar::value(
@@ -5939,8 +5956,11 @@ fn upsert_binary_value(
             left.push_str(&right);
             Ok(RelationalValue::Text(left))
         }
+        (RelationalValue::Decimal(left), operator, RelationalValue::Decimal(right)) => {
+            decimal::arithmetic(&left, operator, &right).map(RelationalValue::Decimal)
+        }
         _ => Err(unsupported(
-            "ON CONFLICT arithmetic requires matching integer, float, or text operands",
+            "arithmetic requires matching integer, float, numeric, or text operands",
         )),
     }
 }
@@ -6393,7 +6413,10 @@ fn expression_references_columns(expression: &Expr) -> bool {
                 || expression_references_columns(low)
                 || expression_references_columns(high)
         }
-        _ => false,
+        // Row security trusts this answer, so no kind may be left out.
+        _ => scalar::children(expression)
+            .into_iter()
+            .any(expression_references_columns),
     }
 }
 
@@ -6996,6 +7019,8 @@ fn execute_query(
     query: &Query,
     parameters: &[RelationalValue],
 ) -> Result<SqlResult> {
+    let lifted = derived::rewrite(query)?;
+    let query = lifted.as_ref().unwrap_or(query);
     let cte_state = query
         .with
         .as_ref()
@@ -7008,6 +7033,26 @@ fn execute_query(
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Err(unsupported("set operations are outside relational v1"));
     };
+    if window::is_windowed(query, select) {
+        return window::execute(state, snapshot, query, select, parameters);
+    }
+    if let Some(inner) = with_hidden_aggregates(query, select) {
+        let mut result = execute_query(state, snapshot, &inner, parameters)?;
+        if let SqlResult::Rows {
+            columns,
+            column_types,
+            rows,
+        } = &mut result
+        {
+            let width = select.projection.len();
+            columns.truncate(width);
+            column_types.truncate(width);
+            for row in rows {
+                row.truncate(width);
+            }
+        }
+        return Ok(result);
+    }
     if select.from.len() != 1 {
         return Err(unsupported("SELECT requires exactly one FROM source"));
     }
@@ -7123,33 +7168,24 @@ fn execute_query(
         )?,
         _ => None,
     };
-    let mut relation = match streamed_distinct_on {
+    // Both sources have already applied WHERE.
+    let relation = match streamed_distinct_on {
         Some(relation) => relation,
-        None => query_relation_with_row_ids(
+        None => join::JoinPlan::new(
             state,
             snapshot,
-            &select.from[0].relation,
-            indexed_probe.as_ref(),
-        )?,
-    };
-    for join in &select.from[0].joins {
-        relation = apply_join(state, snapshot, relation, join)?;
-    }
-    let mut selected = Vec::<(usize, RowValues)>::new();
-    for (row_id, row) in relation.rows.into_iter().enumerate() {
-        check_sql_cancelled()?;
-        if query_selection_matches(
-            state,
-            snapshot,
-            select.selection.as_ref(),
-            indexed_probe.as_ref(),
-            &relation.columns,
-            &row,
+            query,
+            select,
             parameters,
-        )? {
-            selected.push((row_id, row));
-        }
-    }
+            indexed_probe.as_ref(),
+        )?
+        .collect()?,
+    };
+    let mut selected = relation
+        .rows
+        .into_iter()
+        .enumerate()
+        .collect::<Vec<(usize, RowValues)>>();
     if query_uses_aggregation(select)? {
         return execute_aggregate_query(&relation.columns, &selected, select, query, parameters);
     }
@@ -7164,26 +7200,13 @@ fn execute_query(
         validate_distinct_order_by(&projection, query.order_by.as_ref(), &relation.columns)?;
     }
     if let Some(order_by) = &query.order_by {
-        if order_by.interpolate.is_some() {
-            return Err(unsupported("ORDER BY INTERPOLATE is outside relational v1"));
+        let (ordering, computed) = query_ordering(&relation.columns, &projection, order_by)?;
+        if !computed.is_empty() {
+            for (_, row) in &mut selected {
+                check_sql_cancelled()?;
+                *row = with_sort_keys(row, &computed)?;
+            }
         }
-        let OrderByKind::Expressions(expressions) = &order_by.kind else {
-            return Err(unsupported("ORDER BY ALL is outside relational v1"));
-        };
-        let ordering = expressions
-            .iter()
-            .map(|expression| {
-                if expression.with_fill.is_some() {
-                    return Err(unsupported("ORDER BY WITH FILL is outside relational v1"));
-                }
-                let key = query_order_key(&relation.columns, &projection, &expression.expr)?;
-                Ok(QueryOrderSpec {
-                    index: key.source_index,
-                    ascending: order_ascending(&expression.options)?,
-                    nulls_first: expression.options.nulls_first,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
         selected.sort_by(|left, right| {
             compare_query_order(&left.1, left.0, &right.1, right.0, &ordering)
         });
@@ -7942,25 +7965,7 @@ fn execute_topk_query(
         &select.projection,
         parameters,
     )?;
-    if order_by.interpolate.is_some() {
-        return Err(unsupported("ORDER BY INTERPOLATE is outside relational v1"));
-    }
-    let OrderByKind::Expressions(expressions) = &order_by.kind else {
-        return Err(unsupported("ORDER BY ALL is outside relational v1"));
-    };
-    let ordering = expressions
-        .iter()
-        .map(|expression| {
-            if expression.with_fill.is_some() {
-                return Err(unsupported("ORDER BY WITH FILL is outside relational v1"));
-            }
-            Ok(QueryOrderSpec {
-                index: query_order_key(&columns, &projection, &expression.expr)?.source_index,
-                ascending: order_ascending(&expression.options)?,
-                nulls_first: expression.options.nulls_first,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let (ordering, computed) = query_ordering(&columns, &projection, order_by)?;
     if limit == 0 {
         for row in query_source_rows(table, snapshot, row_ids, state.request_identity.as_deref())? {
             check_sql_cancelled()?;
@@ -8003,6 +8008,11 @@ fn execute_topk_query(
         )? {
             continue;
         }
+        let row = if computed.is_empty() {
+            row
+        } else {
+            with_sort_keys(&row, &computed)?
+        };
         if heap.len() == window
             && compare_query_order(
                 &row,
@@ -8283,7 +8293,7 @@ fn validate_distinct_order_by(
     };
     for expression in expressions {
         let key = query_order_key(source_columns, projection, &expression.expr)?;
-        if !key.projected
+        if key.output_index.is_none()
             && !projection.iter().any(|item| {
                 matches!(item.source, QueryProjectionSource::Column(index) if Some(index) == key.source_index)
             })
@@ -8312,6 +8322,46 @@ fn order_by_ordinal(expression: &Expr, output_len: usize) -> Result<Option<usize
     Ok(Some(ordinal as usize - 1))
 }
 
+/// The ORDER BY of a query without aggregates, over its source columns. A sort
+/// key that is a computed output has no source column: its projection is
+/// returned too, and [`with_sort_keys`] puts its value behind the row's columns.
+fn query_ordering(
+    columns: &[QueryColumn],
+    projection: &[QueryProjection],
+    order_by: &sqlparser::ast::OrderBy,
+) -> Result<(Vec<QueryOrderSpec>, Vec<QueryProjection>)> {
+    if order_by.interpolate.is_some() {
+        return Err(unsupported("ORDER BY INTERPOLATE is outside relational v1"));
+    }
+    let OrderByKind::Expressions(expressions) = &order_by.kind else {
+        return Err(unsupported("ORDER BY ALL is outside relational v1"));
+    };
+    let mut computed = Vec::new();
+    let ordering = expressions
+        .iter()
+        .map(|expression| {
+            if expression.with_fill.is_some() {
+                return Err(unsupported("ORDER BY WITH FILL is outside relational v1"));
+            }
+            let key = query_order_key(columns, projection, &expression.expr)?;
+            let index = key.source_index.or_else(|| {
+                computed.push(projection[key.output_index?].clone());
+                Some(columns.len() + computed.len() - 1)
+            });
+            Ok(QueryOrderSpec {
+                index,
+                ascending: order_ascending(&expression.options)?,
+                nulls_first: expression.options.nulls_first,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((ordering, computed))
+}
+
+fn with_sort_keys(row: &RowValues, computed: &[QueryProjection]) -> Result<RowValues> {
+    RowValues::concat(row, &project_query_row(row, computed)?)
+}
+
 fn query_order_key(
     columns: &[QueryColumn],
     projection: &[QueryProjection],
@@ -8320,20 +8370,21 @@ fn query_order_key(
     if let Some(index) = order_by_ordinal(expression, projection.len())? {
         return Ok(QueryOrderKey {
             source_index: projection_source_index(&projection[index]),
-            projected: true,
+            output_index: Some(index),
         });
     }
     if let Expr::Identifier(identifier) = expression {
         let name = normalize_ident(&identifier.value);
         let matches = projection
             .iter()
-            .filter(|item| item.name == name)
+            .enumerate()
+            .filter(|(_, item)| item.name == name)
             .collect::<Vec<_>>();
         match matches.as_slice() {
-            [item] => {
+            &[(index, item)] => {
                 return Ok(QueryOrderKey {
                     source_index: projection_source_index(item),
-                    projected: true,
+                    output_index: Some(index),
                 });
             }
             [] => {}
@@ -8342,7 +8393,7 @@ fn query_order_key(
     }
     Ok(QueryOrderKey {
         source_index: Some(query_column_index(columns, expression)?),
-        projected: false,
+        output_index: None,
     })
 }
 
@@ -8413,8 +8464,8 @@ fn materialize_ctes(
         } else {
             if cte.alias.columns.len() != columns.len() {
                 return Err(invalid(format!(
-                    "CTE {} declares {} columns but query returns {}",
-                    cte.alias.name,
+                    "{} declares {} columns but query returns {}",
+                    derived::relation_label(&cte.alias.name.value),
                     cte.alias.columns.len(),
                     columns.len()
                 )));
@@ -8428,8 +8479,8 @@ fn materialize_ctes(
         let mut unique = HashSet::with_capacity(column_names.len());
         if column_names.iter().any(|column| !unique.insert(column)) {
             return Err(invalid(format!(
-                "CTE {} has duplicate output column names",
-                cte.alias.name
+                "{} has duplicate output column names",
+                derived::relation_label(&cte.alias.name.value)
             )));
         }
         let table_name = normalize_ident(&cte.alias.name.value);
@@ -8466,7 +8517,8 @@ fn materialize_ctes(
         for values in rows {
             if values.len() != table.definition.columns.len() {
                 return Err(invalid(format!(
-                    "CTE {table_name} row width does not match its output columns"
+                    "{} row width does not match its output columns",
+                    derived::relation_label(&table_name)
                 )));
             }
             let row_id = table.next_row_id;
@@ -8567,12 +8619,15 @@ fn group_by_expressions<'a>(
 }
 
 /// True when an aggregate call appears anywhere in `expression`
-/// (`COALESCE(SUM(n), 0)` aggregates as much as `SUM(n)` does).
+/// (`COALESCE(SUM(n), 0)` aggregates as much as `SUM(n)` does). A window call
+/// is no aggregate itself, but its arguments and OVER clause may hold some.
 fn contains_aggregate(expression: &Expr) -> bool {
     is_aggregate_expression(expression)
         || scalar::children(expression)
             .into_iter()
             .any(contains_aggregate)
+        || matches!(expression, Expr::Function(function)
+            if window::clauses(function).into_iter().any(contains_aggregate))
 }
 
 /// The aggregate calls of `expression`, outermost first, without descending
@@ -8693,7 +8748,7 @@ impl scalar::ScalarRow for AggregateScalarRow<'_> {
 }
 
 fn is_aggregate_expression(expression: &Expr) -> bool {
-    matches!(expression, Expr::Function(function) if matches!(
+    matches!(expression, Expr::Function(function) if function.over.is_none() && matches!(
         function.name.to_string().to_ascii_lowercase().as_str(),
         "count" | "sum" | "avg" | "min" | "max"
     ))
@@ -9126,8 +9181,9 @@ fn parse_aggregate_projection(
                         | RelationalType::BigInt
                         | RelationalType::Real
                         | RelationalType::Float
+                        | RelationalType::Decimal { .. }
                 ) {
-                    return Err(invalid("SUM requires an integer or floating-point column"));
+                    return Err(invalid("SUM requires a numeric column"));
                 }
                 AggregateSource::Sum(index)
             }
@@ -9139,8 +9195,9 @@ fn parse_aggregate_projection(
                         | RelationalType::BigInt
                         | RelationalType::Real
                         | RelationalType::Float
+                        | RelationalType::Decimal { .. }
                 ) {
-                    return Err(invalid("AVG requires an integer or floating-point column"));
+                    return Err(invalid("AVG requires a numeric column"));
                 }
                 AggregateSource::Avg(index)
             }
@@ -9158,9 +9215,19 @@ fn parse_aggregate_projection(
                 RelationalType::SmallInt | RelationalType::Integer | RelationalType::BigInt => {
                     RelationalType::BigInt
                 }
+                RelationalType::Decimal { scale, .. } => RelationalType::Decimal {
+                    precision: decimal::MAX_DIGITS,
+                    scale: *scale,
+                },
                 _ => RelationalType::Float,
             },
-            AggregateSource::Avg(_) => RelationalType::Float,
+            AggregateSource::Avg(_) => match input_type {
+                RelationalType::Decimal { scale, .. } => RelationalType::Decimal {
+                    precision: decimal::MAX_DIGITS,
+                    scale: (*scale).max(decimal::QUOTIENT_SCALE),
+                },
+                _ => RelationalType::Float,
+            },
             AggregateSource::Min(_) | AggregateSource::Max(_) => input_type.clone(),
             _ => unreachable!("handled separately"),
         };
@@ -9247,66 +9314,25 @@ fn aggregate_value(
 }
 
 fn aggregate_sum(rows: &[&Vec<RelationalValue>], index: usize) -> Result<RelationalValue> {
-    let mut integer = 0_i64;
-    let mut floating = 0_f64;
-    let mut kind = None;
+    let mut total = decimal::Total::default();
     for value in rows.iter().map(|row| &row[index]) {
-        match value {
-            RelationalValue::Null => {}
-            RelationalValue::Integer(value) => {
-                if kind == Some(false) {
-                    return Err(invalid("SUM input types changed within a column"));
-                }
-                kind = Some(true);
-                integer = integer
-                    .checked_add(*value)
-                    .ok_or_else(|| invalid("SUM integer overflow"))?;
-            }
-            RelationalValue::Float(value) => {
-                if kind == Some(true) {
-                    return Err(invalid("SUM input types changed within a column"));
-                }
-                kind = Some(false);
-                floating += value;
-                if !floating.is_finite() {
-                    return Err(invalid("SUM floating-point overflow"));
-                }
-            }
-            _ => return Err(invalid("SUM requires numeric values")),
+        if !matches!(value, RelationalValue::Null) {
+            total.add(value)?;
         }
     }
-    Ok(match kind {
-        Some(true) => RelationalValue::Integer(integer),
-        Some(false) => RelationalValue::Float(floating),
-        None => RelationalValue::Null,
-    })
+    Ok(total.sum())
 }
 
 fn aggregate_avg(rows: &[&Vec<RelationalValue>], index: usize) -> Result<RelationalValue> {
-    let mut sum = 0_f64;
+    let mut total = decimal::Total::default();
     let mut count = 0_u64;
     for value in rows.iter().map(|row| &row[index]) {
-        match value {
-            RelationalValue::Null => {}
-            RelationalValue::Integer(value) => {
-                sum += *value as f64;
-                count += 1;
-            }
-            RelationalValue::Float(value) => {
-                sum += value;
-                count += 1;
-            }
-            _ => return Err(invalid("AVG requires numeric values")),
-        }
-        if !sum.is_finite() {
-            return Err(invalid("AVG floating-point overflow"));
+        if !matches!(value, RelationalValue::Null) {
+            total.add_for_average(value)?;
+            count += 1;
         }
     }
-    if count == 0 {
-        Ok(RelationalValue::Null)
-    } else {
-        Ok(RelationalValue::Float(sum / count as f64))
-    }
+    total.average(count)
 }
 
 fn aggregate_extreme(
@@ -9332,6 +9358,73 @@ fn aggregate_extreme(
         }
     }
     Ok(selected.unwrap_or(RelationalValue::Null))
+}
+
+/// `query` with the aggregates that only its HAVING and ORDER BY name added
+/// behind its select list, or `None` when there are none. DISTINCT compares
+/// the select list as written, so such a query is left as it is.
+fn with_hidden_aggregates(query: &Query, select: &sqlparser::ast::Select) -> Option<Query> {
+    fn operands<'e>(expression: &'e Expr, output: &mut Vec<&'e Expr>) {
+        match expression {
+            Expr::Nested(inner)
+            | Expr::UnaryOp {
+                op: sqlparser::ast::UnaryOperator::Not,
+                expr: inner,
+            } => operands(inner, output),
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::And | BinaryOperator::Or,
+                right,
+            } => {
+                operands(left, output);
+                operands(right, output);
+            }
+            Expr::BinaryOp { left, right, .. } => output.extend([left.as_ref(), right.as_ref()]),
+            Expr::IsNull(inner) | Expr::IsNotNull(inner) => output.push(inner),
+            _ => {}
+        }
+    }
+    if !matches!(select.distinct, None | Some(Distinct::All)) {
+        return None;
+    }
+    let mut named = Vec::new();
+    if let Some(having) = &select.having {
+        operands(having, &mut named);
+    }
+    if let Some(OrderByKind::Expressions(items)) = query.order_by.as_ref().map(|by| &by.kind) {
+        named.extend(items.iter().map(|item| &item.expr));
+    }
+    let mut known = select
+        .projection
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                Some(canonical_expression(expr))
+            }
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+    let hidden = named
+        .into_iter()
+        .filter(|expression| {
+            contains_aggregate(expression) && known.insert(canonical_expression(expression))
+        })
+        .enumerate()
+        .map(|(index, expression)| SelectItem::ExprWithAlias {
+            expr: expression.clone(),
+            alias: sqlparser::ast::Ident::new(format!("\0hidden{index}")),
+        })
+        .collect::<Vec<_>>();
+    if hidden.is_empty() {
+        return None;
+    }
+    let mut query = query.clone();
+    // The caller has materialized the CTEs.
+    query.with = None;
+    if let SetExpr::Select(select) = query.body.as_mut() {
+        select.projection.extend(hidden);
+    }
+    Some(query)
 }
 
 fn aggregate_having_matches(
@@ -9367,7 +9460,7 @@ fn aggregate_having_matches(
                     let mut cursor = 0;
                     (
                         row[left].clone(),
-                        expression_value(
+                        calendar::comparison_value(
                             right,
                             &projection[left].data_type,
                             parameters,
@@ -9378,7 +9471,7 @@ fn aggregate_having_matches(
                 (None, Some(right)) => {
                     let mut cursor = 0;
                     (
-                        expression_value(
+                        calendar::comparison_value(
                             left,
                             &projection[right].data_type,
                             parameters,
@@ -9434,8 +9527,22 @@ fn aggregate_order_output_index(
     aggregate_output_index(projection, expression)
 }
 
+/// The text that identifies `expression` within a query: names in lower case,
+/// string literals as written (`'A'` and `'a'` are different values).
 fn canonical_expression(expression: &Expr) -> String {
-    expression.to_string().to_ascii_lowercase()
+    let mut quoted = false;
+    expression
+        .to_string()
+        .chars()
+        .map(|character| {
+            quoted ^= character == '\'';
+            if quoted {
+                character
+            } else {
+                character.to_ascii_lowercase()
+            }
+        })
+        .collect()
 }
 
 fn aggregate_limit_offset(limit_clause: &Option<LimitClause>) -> Result<(Option<usize>, usize)> {
@@ -9474,32 +9581,6 @@ fn aggregate_limit_offset(limit_clause: &Option<LimitClause>) -> Result<(Option<
             "dialect-specific LIMIT is outside relational v1",
         )),
     }
-}
-
-fn query_relation(
-    state: &RelationalState,
-    snapshot: u64,
-    factor: &TableFactor,
-) -> Result<QueryRelation> {
-    query_relation_with_row_ids(state, snapshot, factor, None)
-}
-
-fn query_relation_with_row_ids(
-    state: &RelationalState,
-    snapshot: u64,
-    factor: &TableFactor,
-    row_ids: Option<&IndexedSelectionProbe>,
-) -> Result<QueryRelation> {
-    let (table, columns) = query_source(state, factor)?;
-    let mut rows = Vec::new();
-    let mut charged = 0;
-    for row in query_source_rows(table, snapshot, row_ids, state.request_identity.as_deref())? {
-        check_sql_cancelled()?;
-        let row = row?;
-        charge_query_operator_row(&mut charged, &row)?;
-        rows.push(row);
-    }
-    Ok(QueryRelation { columns, rows })
 }
 
 fn charge_query_operator_row(charged: &mut usize, row: &[RelationalValue]) -> Result<()> {
@@ -9747,6 +9828,16 @@ fn indexed_selection_probe<'e>(
         .ok_or_else(|| invalid(format!("table {table_name} does not exist")))?;
     let mut conjuncts = Vec::new();
     split_conjuncts(selection, &mut conjuncts);
+    conjunct_probe(table, conjuncts, parameters)
+}
+
+/// The probe that decides one of `conjuncts`, all of them conditions on rows
+/// of `table`.
+fn conjunct_probe<'e>(
+    table: &TableState,
+    mut conjuncts: Vec<&'e Expr>,
+    parameters: &[RelationalValue],
+) -> Result<Option<IndexedSelectionProbe<'e>>> {
     let Some(term) = probe_term(table, &conjuncts) else {
         return Ok(None);
     };
@@ -9762,7 +9853,10 @@ fn indexed_selection_probe<'e>(
         .map_err(|_| sql_overloaded())?;
     for operand in term.operands {
         check_sql_cancelled()?;
-        let value = expression_value(operand, data_type, parameters, &mut 0)?;
+        let value = calendar::comparison_value(operand, data_type, parameters, &mut 0)?;
+        let Some(value) = calendar::probe_value(value, data_type)? else {
+            continue;
+        };
         if let Some(key) = index.key(&[&value])? {
             keys.push((key, value));
         }
@@ -9776,94 +9870,6 @@ fn indexed_selection_probe<'e>(
         keys,
         residual: conjuncts,
     }))
-}
-
-fn apply_join(
-    state: &RelationalState,
-    snapshot: u64,
-    left: QueryRelation,
-    join: &sqlparser::ast::Join,
-) -> Result<QueryRelation> {
-    let right = query_relation(state, snapshot, &join.relation)?;
-    let (constraint, preserve_left) = match &join.join_operator {
-        JoinOperator::Join(constraint) | JoinOperator::Inner(constraint) => (constraint, false),
-        JoinOperator::Left(constraint) | JoinOperator::LeftOuter(constraint) => (constraint, true),
-        _ => return Err(unsupported("only INNER and LEFT JOIN are supported")),
-    };
-    let JoinConstraint::On(expression) = constraint else {
-        return Err(unsupported("JOIN requires an ON equijoin condition"));
-    };
-    let mut columns = left.columns.clone();
-    columns.extend(right.columns.clone());
-    let Expr::BinaryOp {
-        left: join_left,
-        op: BinaryOperator::Eq,
-        right: join_right,
-    } = expression
-    else {
-        return Err(unsupported(
-            "JOIN ON requires equality between a left and right column",
-        ));
-    };
-    let left_index = query_column_index(&columns, join_left)?;
-    let right_index = query_column_index(&columns, join_right)?;
-    let left_width = left.columns.len();
-    if (left_index < left_width) == (right_index < left_width) {
-        return Err(unsupported(
-            "JOIN ON must compare one column from each relation",
-        ));
-    }
-    if columns[left_index].data_type != columns[right_index].data_type {
-        return Err(invalid("JOIN columns must have the same type"));
-    }
-    let (left_key_index, right_key_index) = if left_index < left_width {
-        (left_index, right_index - left_width)
-    } else {
-        (right_index, left_index - left_width)
-    };
-    let mut right_by_key = HashMap::<String, Vec<&Vec<RelationalValue>>>::new();
-    for row in &right.rows {
-        check_sql_cancelled()?;
-        if !matches!(row[right_key_index], RelationalValue::Null) {
-            right_by_key
-                .entry(value_key(&row[right_key_index]))
-                .or_default()
-                .push(row);
-        }
-    }
-    let right_nulls = vec![RelationalValue::Null; right.columns.len()];
-    let mut rows = Vec::new();
-    let mut charged = 0;
-    for left_row in left.rows {
-        check_sql_cancelled()?;
-        let matches = if matches!(left_row[left_key_index], RelationalValue::Null) {
-            None
-        } else {
-            right_by_key.get(&value_key(&left_row[left_key_index]))
-        };
-        let matched = matches.is_some_and(|matches| !matches.is_empty());
-        for right_row in matches.into_iter().flatten() {
-            let combined = RowValues::concat(&left_row, right_row)?;
-            charge_query_operator_row(&mut charged, &combined)?;
-            rows.push(combined);
-            if rows.len() > MAX_ROWS_PER_RESULT {
-                return Err(GaussError::SqlLimitExceeded(format!(
-                    "join produced more than {MAX_ROWS_PER_RESULT} rows; add selective predicates"
-                )));
-            }
-        }
-        if preserve_left && !matched {
-            let combined = RowValues::concat(&left_row, &right_nulls)?;
-            charge_query_operator_row(&mut charged, &combined)?;
-            rows.push(combined);
-            if rows.len() > MAX_ROWS_PER_RESULT {
-                return Err(GaussError::SqlLimitExceeded(format!(
-                    "join produced more than {MAX_ROWS_PER_RESULT} rows; add selective predicates"
-                )));
-            }
-        }
-    }
-    Ok(QueryRelation { columns, rows })
 }
 
 fn query_column_index(columns: &[QueryColumn], expression: &Expr) -> Result<usize> {
@@ -10045,7 +10051,9 @@ fn query_predicate_result(
             let index = query_column_index(columns, expr)?;
             let values = list
                 .iter()
-                .map(|value| expression_value(value, &columns[index].data_type, parameters, cursor))
+                .map(|value| {
+                    calendar::comparison_value(value, &columns[index].data_type, parameters, cursor)
+                })
                 .collect::<Result<Vec<_>>>()?;
             Ok(in_list_predicate(&row[index], &values, *negated))
         }
@@ -10056,8 +10064,10 @@ fn query_predicate_result(
             high,
         } => {
             let index = query_column_index(columns, expr)?;
-            let low = expression_value(low, &columns[index].data_type, parameters, cursor)?;
-            let high = expression_value(high, &columns[index].data_type, parameters, cursor)?;
+            let low =
+                calendar::comparison_value(low, &columns[index].data_type, parameters, cursor)?;
+            let high =
+                calendar::comparison_value(high, &columns[index].data_type, parameters, cursor)?;
             Ok(between_predicate(&row[index], &low, &high, *negated))
         }
         Expr::BinaryOp { left, op, right } => {
@@ -10067,11 +10077,20 @@ fn query_predicate_result(
                 (Some(left), Some(right)) => (&row[left], row[right].clone()),
                 (Some(left), None) => (
                     &row[left],
-                    expression_value(right, &columns[left].data_type, parameters, cursor)?,
+                    calendar::comparison_value(
+                        right,
+                        &columns[left].data_type,
+                        parameters,
+                        cursor,
+                    )?,
                 ),
                 (None, Some(right)) => {
-                    let value =
-                        expression_value(left, &columns[right].data_type, parameters, cursor)?;
+                    let value = calendar::comparison_value(
+                        left,
+                        &columns[right].data_type,
+                        parameters,
+                        cursor,
+                    )?;
                     return if matches!(value, RelationalValue::Null)
                         || matches!(row[right], RelationalValue::Null)
                     {
@@ -10080,8 +10099,16 @@ fn query_predicate_result(
                         compare_predicate(&value, &row[right], op).map(Some)
                     };
                 }
+                // Neither side is a bare column: `(a.x IS NULL) = (b.x IS NULL)`.
                 (None, None) => {
-                    return Err(unsupported("predicate must compare at least one column"));
+                    return scalar::predicate(
+                        expression,
+                        &scalar::QueryScalarRow {
+                            columns,
+                            row: Some(row),
+                        },
+                        parameters,
+                    );
                 }
             };
             if matches!(left_value, RelationalValue::Null)
@@ -10388,6 +10415,13 @@ fn projection_default_name(expression: &Expr) -> String {
         Expr::Case { .. } => "case".to_string(),
         Expr::Substring { .. } => "substring".to_string(),
         Expr::Trim { .. } => "btrim".to_string(),
+        Expr::Extract { .. } => "extract".to_string(),
+        Expr::Ceil { .. } => "ceil".to_string(),
+        Expr::Floor { .. } => "floor".to_string(),
+        Expr::Position { .. } => "position".to_string(),
+        Expr::Cast { expr, .. } => {
+            expression_column_name(expr).unwrap_or_else(|_| projection_default_name(expr))
+        }
         _ => "?column?".to_string(),
     }
 }
@@ -11013,25 +11047,25 @@ fn expression_value(
                 _ => return Err(invalid("unary minus requires a numeric value")),
             }
         }
-        Expr::Cast {
-            kind,
-            expr,
-            data_type,
-            format,
-        } => {
-            if !matches!(kind, CastKind::Cast | CastKind::DoubleColon) || format.is_some() {
-                return Err(unsupported(
-                    "only CAST(expr AS type) and expr::type are supported",
-                ));
-            }
-            let target = relational_type(data_type)?;
-            let value = expression_value(expr, &target, parameters, _parameter_cursor)?;
-            if !cast_storage_compatible(&target, expected) {
+        Expr::Cast { .. } => {
+            let (_, target) = scalar::cast_parts(expression)?;
+            let value = scalar::cast_value(
+                expression,
+                &scalar::QueryScalarRow {
+                    columns: &[],
+                    row: None,
+                },
+                parameters,
+            )?;
+            if target == RelationalType::Date && *expected == RelationalType::TimestampUtc {
+                scalar::assign(value, expected)?
+            } else if cast_storage_compatible(&target, expected) {
+                value
+            } else {
                 return Err(unsupported(format!(
                     "cast from {target:?} cannot be assigned to {expected:?}"
                 )));
             }
-            value
         }
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
             return Err(unsupported(format!(
@@ -11067,6 +11101,8 @@ fn cast_storage_compatible(source: &RelationalType, target: &RelationalType) -> 
             target,
             RelationalType::Text | RelationalType::Varchar { .. }
         ))
+        || (matches!(source, RelationalType::Decimal { .. })
+            && matches!(target, RelationalType::Decimal { .. }))
 }
 
 fn coerce_parameter(value: RelationalValue, expected: &RelationalType) -> Result<RelationalValue> {
@@ -11353,7 +11389,7 @@ fn predicate_result(
             let values = list
                 .iter()
                 .map(|value| {
-                    expression_value(
+                    calendar::comparison_value(
                         value,
                         &definition.columns[index].data_type,
                         parameters,
@@ -11370,13 +11406,13 @@ fn predicate_result(
             high,
         } => {
             let index = column_index(definition, &expression_column_name(expr)?)?;
-            let low = expression_value(
+            let low = calendar::comparison_value(
                 low,
                 &definition.columns[index].data_type,
                 parameters,
                 cursor,
             )?;
-            let high = expression_value(
+            let high = calendar::comparison_value(
                 high,
                 &definition.columns[index].data_type,
                 parameters,
@@ -11401,7 +11437,7 @@ fn predicate_result(
             let name = expression_column_name(column_expression)?;
             let index = column_index(definition, &name)?;
             let expected = &definition.columns[index].data_type;
-            let value = expression_value(value_expression, expected, parameters, cursor)?;
+            let value = calendar::comparison_value(value_expression, expected, parameters, cursor)?;
             let ordering = compare_values(&row[index], &value);
             let op = if reverse {
                 reverse_operator(op)
@@ -11635,6 +11671,11 @@ fn compare_values(left: &RelationalValue, right: &RelationalValue) -> Option<Ord
                 .ok()?
                 .partial_cmp(&chrono::DateTime::parse_from_rfc3339(right).ok()?)
         }
+        // A date is its midnight, as in PostgreSQL.
+        (RelationalValue::Date(_), RelationalValue::TimestampUtc(_))
+        | (RelationalValue::TimestampUtc(_), RelationalValue::Date(_)) => calendar::moment(left)
+            .ok()??
+            .partial_cmp(&calendar::moment(right).ok()??),
         (RelationalValue::Uuid(left), RelationalValue::Uuid(right)) => left.partial_cmp(right),
         (RelationalValue::Json(left), RelationalValue::Json(right)) => serde_json::to_string(left)
             .ok()?
@@ -13193,16 +13234,28 @@ fn query_base_tables(query: &Query, inherited_ctes: &HashSet<String>) -> Result<
         return Err(unsupported("set operations are outside relational v1"));
     };
     for from in &select.from {
-        let name = table_factor_name(&from.relation)?;
-        if !visible_ctes.contains(&name) {
-            tables.push(name);
-        }
+        tables.extend(factor_base_tables(&from.relation, &visible_ctes)?);
         for join in &from.joins {
-            let name = table_factor_name(&join.relation)?;
-            if !visible_ctes.contains(&name) {
-                tables.push(name);
+            tables.extend(factor_base_tables(&join.relation, &visible_ctes)?);
+            if let JoinOperator::Join(JoinConstraint::On(expression))
+            | JoinOperator::Inner(JoinConstraint::On(expression))
+            | JoinOperator::Left(JoinConstraint::On(expression))
+            | JoinOperator::LeftOuter(JoinConstraint::On(expression))
+            | JoinOperator::Right(JoinConstraint::On(expression))
+            | JoinOperator::RightOuter(JoinConstraint::On(expression))
+            | JoinOperator::FullOuter(JoinConstraint::On(expression)) = &join.join_operator
+            {
+                tables.extend(expression_base_tables(expression, &visible_ctes)?);
             }
         }
+    }
+    if let Some(Distinct::On(expressions)) = &select.distinct {
+        for expression in expressions {
+            tables.extend(expression_base_tables(expression, &visible_ctes)?);
+        }
+    }
+    for expression in window::named_window_expressions(select) {
+        tables.extend(expression_base_tables(expression, &visible_ctes)?);
     }
     for item in &select.projection {
         if let SelectItem::UnnamedExpr(expression)
@@ -13232,6 +13285,23 @@ fn query_base_tables(query: &Query, inherited_ctes: &HashSet<String>) -> Result<
         }
     }
     Ok(tables)
+}
+
+fn factor_base_tables(factor: &TableFactor, visible_ctes: &HashSet<String>) -> Result<Vec<String>> {
+    if let TableFactor::Derived {
+        lateral: false,
+        subquery,
+        ..
+    } = factor
+    {
+        return query_base_tables(subquery, visible_ctes);
+    }
+    let name = table_factor_name(factor)?;
+    Ok(if visible_ctes.contains(&name) {
+        Vec::new()
+    } else {
+        vec![name]
+    })
 }
 
 fn expression_base_tables(
@@ -13283,10 +13353,16 @@ fn expression_base_tables(
             tables.extend(expression_base_tables(low, visible_ctes)?);
             tables.extend(expression_base_tables(high, visible_ctes)?);
         }
-        Expr::Cast { expr, .. } => {
-            tables.extend(expression_base_tables(expr, visible_ctes)?);
+        _ => {
+            for child in scalar::children(expression) {
+                tables.extend(expression_base_tables(child, visible_ctes)?);
+            }
+            if let Expr::Function(function) = expression {
+                for clause in window::clauses(function) {
+                    tables.extend(expression_base_tables(clause, visible_ctes)?);
+                }
+            }
         }
-        _ => {}
     }
     Ok(tables)
 }
@@ -14425,7 +14501,10 @@ fn query_uses_scalar_index(state: &RelationalState, query: &Query) -> Result<boo
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Ok(false);
     };
-    if select.from.len() != 1 || !select.from[0].joins.is_empty() {
+    if select.from.len() != 1
+        || !select.from[0].joins.is_empty()
+        || matches!(select.from[0].relation, TableFactor::Derived { .. })
+    {
         return Ok(false);
     }
     let Some(selection) = select.selection.as_ref() else {
@@ -15419,6 +15498,9 @@ mod tests {
             "SELECT id, score FROM ranking ORDER BY score DESC NULLS LAST, id ASC",
             "SELECT id, score AS score_alias FROM ranking ORDER BY score_alias, id",
             "SELECT id, score FROM ranking ORDER BY 2 DESC, 1 ASC",
+            "SELECT id, 0 - score AS flipped FROM ranking ORDER BY flipped, id",
+            "SELECT id, 0 - score FROM ranking ORDER BY 2 DESC NULLS LAST, 1",
+            "SELECT DISTINCT score + 1 AS next FROM ranking ORDER BY next DESC",
         ] {
             let full = engine.execute(request(query)).unwrap().response;
             let page = engine
@@ -15432,6 +15514,23 @@ mod tests {
                 panic!("SELECT must produce rows");
             };
             assert_eq!(page, &full[1..3], "{query}");
+        }
+        for (query, expected) in [
+            (
+                "SELECT id, 0 - score AS flipped FROM ranking ORDER BY flipped, id",
+                [6, 2, 3, 4, 1, 5],
+            ),
+            (
+                "SELECT id, 0 - score FROM ranking ORDER BY 2 DESC NULLS LAST, 1",
+                [4, 2, 3, 6, 1, 5],
+            ),
+        ] {
+            let result = engine.execute(request(query)).unwrap().response;
+            let SqlResult::Rows { rows, .. } = &result.results[0] else {
+                panic!("SELECT must produce rows");
+            };
+            let ids = rows.iter().map(|row| row[0].clone()).collect::<Vec<_>>();
+            assert_eq!(ids, expected.map(RelationalValue::Integer), "{query}");
         }
         let invalid_then_write = SqlExecutionRequest {
             statements: [
@@ -16507,13 +16606,17 @@ mod tests {
                     ],
                 ]
         ));
-        assert!(
-            engine
-                .execute(request(
-                    "SELECT d.title FROM documents d INNER JOIN owners o ON d.id = d.owner_id",
-                ))
-                .is_err()
-        );
+        // A condition on one side only is a filter, not a missing join key.
+        let one_sided = engine
+            .execute(request(
+                "SELECT d.title FROM documents d INNER JOIN owners o ON d.id = d.owner_id",
+            ))
+            .unwrap()
+            .response;
+        assert!(matches!(
+            &one_sided.results[0],
+            SqlResult::Rows { rows, .. } if rows.is_empty()
+        ));
     }
 
     #[test]
@@ -18731,15 +18834,17 @@ mod tests {
         );
         // Buckets align to TimescaleDB's origin, Monday 2000-01-03.
         assert_eq!(
-            scalar::time_bucket("7 days", "2000-01-02T23:59:59Z").unwrap(),
-            "1999-12-27T00:00:00Z"
+            rows("SELECT time_bucket('7 days', '2000-01-02T23:59:59Z') FROM cpu LIMIT 1"),
+            [vec![time("1999-12-27T00:00:00Z")]]
         );
         assert_eq!(
-            scalar::time_bucket("1 hour 30 minutes", "2016-01-01T01:40:00Z").unwrap(),
-            "2016-01-01T01:30:00Z"
+            rows(
+                "SELECT time_bucket('1 hour 30 minutes', '2016-01-01T01:40:00Z') FROM cpu LIMIT 1"
+            ),
+            [vec![time("2016-01-01T01:30:00Z")]]
         );
         for sql in [
-            "SELECT time_bucket('1 month', time) AS m, count(*) FROM cpu GROUP BY m",
+            "SELECT time_bucket('1 month 1 day', time) AS m, count(*) FROM cpu GROUP BY m",
             "SELECT time_bucket('0 seconds', time) AS m, count(*) FROM cpu GROUP BY m",
             "SELECT hostname, count(*) FROM cpu GROUP BY 3",
             "SELECT hostname, count(*) FROM cpu GROUP BY missing",

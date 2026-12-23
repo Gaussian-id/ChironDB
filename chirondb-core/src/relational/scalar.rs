@@ -6,7 +6,8 @@
 //! Each caller supplies a [`ScalarRow`] that resolves the leaves it owns
 //! (columns, or finished aggregates); everything above the leaves lives here.
 use super::*;
-use sqlparser::ast::{CaseWhen, TrimWhereField, UnaryOperator};
+use decimal::Rounding;
+use sqlparser::ast::{CaseWhen, CeilFloorKind, DateTimeField, TrimWhereField, UnaryOperator};
 
 /// Resolves the leaf expressions one evaluation context owns.
 pub(super) trait ScalarRow {
@@ -114,8 +115,9 @@ fn is_comparison(operator: &BinaryOperator) -> bool {
 }
 
 /// True when `expression` computes a value rather than naming a column, a
-/// literal or a parameter: a scalar function, `CASE`, `SUBSTRING`, `TRIM` or
-/// arithmetic. Aggregates and `RECORD_REF` keep their own paths.
+/// literal or a parameter: a scalar function, `CASE`, `SUBSTRING`, `TRIM`, a
+/// cast or arithmetic. Aggregates and `RECORD_REF` keep their own paths, and a
+/// cast literal stays a literal so that it can still probe an index.
 pub(super) fn is_computed(expression: &Expr) -> bool {
     match expression {
         Expr::Function(function) => {
@@ -125,11 +127,34 @@ pub(super) fn is_computed(expression: &Expr) -> bool {
                 "record_ref" | "count" | "sum" | "avg" | "min" | "max"
             )
         }
-        Expr::Case { .. } | Expr::Substring { .. } | Expr::Trim { .. } => true,
+        Expr::Case { .. }
+        | Expr::Substring { .. }
+        | Expr::Trim { .. }
+        | Expr::Extract { .. }
+        | Expr::Ceil { .. }
+        | Expr::Floor { .. }
+        | Expr::Position { .. } => true,
+        Expr::Cast { expr, .. } => !is_constant(expr),
         Expr::BinaryOp { op, .. } => is_arithmetic(op),
         Expr::Nested(inner) => is_computed(inner),
         _ => false,
     }
+}
+
+/// A literal or parameter, with any signs and casts around it.
+fn is_constant(expression: &Expr) -> bool {
+    match expression {
+        Expr::Value(_) => true,
+        Expr::Nested(inner)
+        | Expr::UnaryOp { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. } => is_constant(inner),
+        _ => false,
+    }
+}
+
+/// A bare string literal takes its type from the operands around it.
+fn is_string_literal(expression: &Expr) -> bool {
+    matches!(expression, Expr::Value(value) if matches!(value.value, Value::SingleQuotedString(_)))
 }
 
 /// True when a predicate needs the scalar evaluator: one of its direct
@@ -184,17 +209,15 @@ pub(super) fn predicate(
 
 /// Assigns a computed value to a column of type `expected`.
 pub(super) fn assign(value: RelationalValue, expected: &RelationalType) -> Result<RelationalValue> {
-    let value = match (value, expected) {
-        (RelationalValue::Integer(value), RelationalType::Real | RelationalType::Float) => {
-            RelationalValue::Float(value as f64)
-        }
-        (value, _) => value,
-    };
+    let value = promote(value, Some(expected))?;
     validate_value(expected, &value)?;
     Ok(value)
 }
 
-fn parameter(placeholder: &str, parameters: &[RelationalValue]) -> Result<Option<RelationalValue>> {
+pub(super) fn parameter(
+    placeholder: &str,
+    parameters: &[RelationalValue],
+) -> Result<Option<RelationalValue>> {
     let Some(number) = placeholder.strip_prefix('$') else {
         return Ok(None);
     };
@@ -206,7 +229,7 @@ fn parameter(placeholder: &str, parameters: &[RelationalValue]) -> Result<Option
         .cloned())
 }
 
-fn value_type(value: &RelationalValue) -> Option<RelationalType> {
+pub(super) fn value_type(value: &RelationalValue) -> Option<RelationalType> {
     Some(match value {
         RelationalValue::Null => return None,
         RelationalValue::Boolean(_) => RelationalType::Boolean,
@@ -218,9 +241,10 @@ fn value_type(value: &RelationalValue) -> Option<RelationalType> {
         RelationalValue::TimestampUtc(_) => RelationalType::TimestampUtc,
         RelationalValue::Uuid(_) => RelationalType::Uuid,
         RelationalValue::Json(_) => RelationalType::Jsonb,
-        RelationalValue::Decimal(_)
-        | RelationalValue::Vector(_)
-        | RelationalValue::RecordRef(_) => return None,
+        RelationalValue::Decimal(value) => {
+            decimal_type(decimal::Decimal::parse(value).ok()?.scale())
+        }
+        RelationalValue::Vector(_) | RelationalValue::RecordRef(_) => return None,
     })
 }
 
@@ -233,6 +257,65 @@ fn is_integer_type(data_type: &RelationalType) -> bool {
 
 fn is_float_type(data_type: &RelationalType) -> bool {
     matches!(data_type, RelationalType::Real | RelationalType::Float)
+}
+
+fn decimal_type(scale: u8) -> RelationalType {
+    RelationalType::Decimal {
+        precision: decimal::MAX_DIGITS,
+        scale,
+    }
+}
+
+/// Fractional digits of an exact numeric type.
+fn numeric_scale(data_type: &RelationalType) -> Option<u8> {
+    match data_type {
+        RelationalType::Decimal { scale, .. } => Some(*scale),
+        _ if is_integer_type(data_type) => Some(0),
+        _ => None,
+    }
+}
+
+/// The scale of a number written with a decimal point (`1.00`), which joins
+/// NUMERIC operands exactly and is a float among other operands.
+fn literal_scale(expression: &Expr) -> Option<u8> {
+    match expression {
+        Expr::Nested(inner)
+        | Expr::UnaryOp {
+            op: UnaryOperator::Minus | UnaryOperator::Plus,
+            expr: inner,
+        } => literal_scale(inner),
+        Expr::Value(value) => match &value.value {
+            Value::Number(number, _) => decimal::Decimal::parse(number).ok().map(|n| n.scale()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `value` in the wider type its context settled on: numbers as PostgreSQL
+/// promotes them, or a DATE among timestamps.
+fn promote(value: RelationalValue, data_type: Option<&RelationalType>) -> Result<RelationalValue> {
+    Ok(match (value, data_type) {
+        (RelationalValue::Integer(value), Some(data_type)) if is_float_type(data_type) => {
+            RelationalValue::Float(value as f64)
+        }
+        (RelationalValue::Integer(value), Some(RelationalType::Decimal { .. })) => {
+            RelationalValue::Decimal(value.to_string())
+        }
+        (RelationalValue::Decimal(value), Some(data_type)) if is_float_type(data_type) => {
+            RelationalValue::Float(decimal_float(&value)?)
+        }
+        (value @ RelationalValue::Date(_), Some(RelationalType::TimestampUtc)) => {
+            cast(value, &RelationalType::TimestampUtc)?
+        }
+        (value, _) => value,
+    })
+}
+
+fn decimal_float(value: &str) -> Result<f64> {
+    value
+        .parse()
+        .map_err(|_| invalid(format!("{value} is not a valid NUMERIC")))
 }
 
 fn function_name(function: &sqlparser::ast::Function) -> String {
@@ -288,22 +371,54 @@ fn require_arity(name: &str, arguments: &[&Expr], low: usize, high: usize) -> Re
     }
 }
 
-/// The first known type among `expressions`.
+/// The first known type among `expressions`. Numbers of several kinds settle
+/// on float, then NUMERIC, then integer, as PostgreSQL promotes them; a string
+/// literal decides the type only when nothing else does.
 fn common_type<'a>(
     expressions: impl IntoIterator<Item = &'a Expr>,
     row: &dyn ScalarRow,
     parameters: &[RelationalValue],
 ) -> Result<Option<RelationalType>> {
-    let mut floating = false;
     let mut found = None;
+    let mut floating = false;
+    let mut literal = false;
+    let mut exact = false;
+    let mut string = false;
+    let mut instant = false;
+    let mut scale = 0;
     for expression in expressions {
-        if let Some(data_type) = scalar_type(expression, row, parameters)? {
-            floating |= is_float_type(&data_type);
+        if is_string_literal(expression) {
+            string = true;
+        } else if let Some(data_type) = scalar_type(expression, row, parameters)? {
+            instant |= data_type == RelationalType::TimestampUtc;
+            if is_float_type(&data_type) {
+                match literal_scale(expression) {
+                    Some(digits) => {
+                        literal = true;
+                        scale = scale.max(digits);
+                    }
+                    None => floating = true,
+                }
+            } else if let Some(digits) = numeric_scale(&data_type) {
+                exact |= matches!(data_type, RelationalType::Decimal { .. });
+                scale = scale.max(digits);
+            }
             found.get_or_insert(data_type);
         }
     }
     Ok(match found {
-        Some(data_type) if floating && is_integer_type(&data_type) => Some(RelationalType::Float),
+        Some(data_type) if numeric_scale(&data_type).is_some() || is_float_type(&data_type) => {
+            Some(if floating || (literal && !exact) {
+                RelationalType::Float
+            } else if exact {
+                decimal_type(scale)
+            } else {
+                data_type
+            })
+        }
+        Some(RelationalType::Date) if instant => Some(RelationalType::TimestampUtc),
+        // The literal may be longer than the column it stands beside.
+        None | Some(RelationalType::Varchar { .. }) if string => Some(RelationalType::Text),
         other => other,
     })
 }
@@ -360,9 +475,28 @@ pub(super) fn scalar_type(
             op: BinaryOperator::StringConcat,
             ..
         } => Some(RelationalType::Text),
+        expression if calendar::is_interval_arithmetic(expression) => {
+            Some(RelationalType::TimestampUtc)
+        }
         Expr::BinaryOp { left, op, right } if is_arithmetic(op) => {
             match common_type([&**left, &**right], row, parameters)? {
                 Some(data_type) if is_integer_type(&data_type) => Some(RelationalType::BigInt),
+                Some(RelationalType::Decimal { scale, .. }) => {
+                    let digits = |operand: &Expr| -> Result<u8> {
+                        Ok(match literal_scale(operand) {
+                            Some(digits) => digits,
+                            None => scalar_type(operand, row, parameters)?
+                                .as_ref()
+                                .and_then(numeric_scale)
+                                .unwrap_or(scale),
+                        })
+                    };
+                    Some(decimal_type(decimal::result_scale(
+                        op,
+                        digits(left)?,
+                        digits(right)?,
+                    )))
+                }
                 other => other,
             }
         }
@@ -379,19 +513,42 @@ pub(super) fn scalar_type(
             parameters,
         )?,
         Expr::Substring { .. } | Expr::Trim { .. } => Some(RelationalType::Text),
+        Expr::Cast { .. } => Some(cast_parts(expression)?.1),
+        Expr::Extract { field, .. } => Some(calendar::part_type(&field.to_string())),
+        Expr::Position { .. } => Some(RelationalType::BigInt),
+        Expr::Ceil { expr, .. } | Expr::Floor { expr, .. } => {
+            rounded_type(scalar_type(expr, row, parameters)?)
+        }
         Expr::Function(function) => {
             let name = function_name(function);
             let arguments = function_arguments(function)?;
             match name.as_str() {
                 "lower" | "upper" | "btrim" | "ltrim" | "rtrim" | "trim" | "substr"
-                | "substring" | "replace" | "concat" | "left" | "right" => {
+                | "substring" | "replace" | "concat" | "left" | "right" | "reverse" | "to_char" => {
                     Some(RelationalType::Text)
                 }
-                "length" | "char_length" | "character_length" | "octet_length" => {
+                "length" | "char_length" | "character_length" | "octet_length" | "strpos" => {
                     Some(RelationalType::BigInt)
                 }
+                "date_part" => Some(calendar::part_type(date_part_field(&arguments)?)),
                 "abs" => common_type(arguments.iter().copied().take(1), row, parameters)?,
-                "time_bucket" => Some(RelationalType::TimestampUtc),
+                "round" | "ceiling" => {
+                    let operand = common_type(arguments.iter().copied().take(1), row, parameters)?;
+                    match (operand, arguments.get(1)) {
+                        // ROUND(x, 4) has four digits whatever `x` declares.
+                        (Some(RelationalType::Decimal { scale, .. }), Some(digits)) => {
+                            Some(decimal_type(
+                                integer_literal(digits)
+                                    .ok()
+                                    .and_then(|digits| u8::try_from(digits).ok())
+                                    .map_or(decimal::MAX_DIGITS, |digits| digits.max(scale))
+                                    .min(decimal::MAX_DIGITS),
+                            ))
+                        }
+                        (operand, _) => rounded_type(operand),
+                    }
+                }
+                "time_bucket" | "date_trunc" => Some(RelationalType::TimestampUtc),
                 "coalesce" | "nullif" | "greatest" | "least" => {
                     common_type(arguments.iter().copied(), row, parameters)?
                 }
@@ -453,6 +610,9 @@ pub(super) fn value(
                     .map(RelationalValue::Integer)
                     .ok_or_else(|| invalid("integer negation overflow")),
                 RelationalValue::Float(value) => Ok(RelationalValue::Float(-value)),
+                RelationalValue::Decimal(value) => Ok(RelationalValue::Decimal(
+                    decimal::Decimal::parse(&value)?.negate().to_string(),
+                )),
                 _ => Err(invalid("unary minus requires a number")),
             },
             _ => Err(unsupported("unary operator is outside relational v1")),
@@ -465,6 +625,21 @@ pub(super) fn value(
             value(inner, None, row, parameters)?,
             RelationalValue::Null
         ))),
+        Expr::BinaryOp { left, op, right }
+            if calendar::is_interval(left) || calendar::is_interval(right) =>
+        {
+            let (at, interval, subtract) = match op {
+                BinaryOperator::Plus if calendar::is_interval(right) => (left, right, false),
+                BinaryOperator::Plus => (right, left, false),
+                BinaryOperator::Minus if calendar::is_interval(right) => (left, right, true),
+                _ => return Err(interval_misuse()),
+            };
+            let interval = calendar::interval(interval)?;
+            match calendar::moment(&moment_value(at, row, parameters)?)? {
+                Some(at) => calendar::timestamp(calendar::shift(at, interval, subtract)?),
+                None => Ok(RelationalValue::Null),
+            }
+        }
         Expr::BinaryOp { left, op, right } => match op {
             BinaryOperator::And | BinaryOperator::Or => {
                 let left = truth(value(left, None, row, parameters)?)?;
@@ -480,7 +655,7 @@ pub(super) fn value(
                 if matches!(left, RelationalValue::Null) || matches!(right, RelationalValue::Null) {
                     return Ok(RelationalValue::Null);
                 }
-                let (left, right) = widen(left, right);
+                let (left, right) = widen(left, right)?;
                 compare_predicate(&left, &right, op).map(RelationalValue::Boolean)
             }
             BinaryOperator::StringConcat => {
@@ -493,7 +668,7 @@ pub(super) fn value(
             }
             op if is_arithmetic(op) => {
                 let (left, right) = operands(left, right, row, parameters)?;
-                let (left, right) = widen(left, right);
+                let (left, right) = widen(left, right)?;
                 upsert_binary_value(left, op, right)
             }
             _ => Err(unsupported("binary operator is outside relational v1")),
@@ -539,7 +714,7 @@ pub(super) fn value(
                 .iter()
                 .map(|candidate| value(candidate, data_type.as_ref(), row, parameters))
                 .collect::<Result<Vec<_>>>()?;
-            let (subject, candidates) = widen_list(subject, candidates);
+            let (subject, candidates) = widen_list(subject, candidates)?;
             Ok(boolean(in_list_predicate(&subject, &candidates, *negated)))
         }
         Expr::Between {
@@ -552,7 +727,7 @@ pub(super) fn value(
             let subject = value(expr, data_type.as_ref(), row, parameters)?;
             let low = value(low, data_type.as_ref(), row, parameters)?;
             let high = value(high, data_type.as_ref(), row, parameters)?;
-            let (subject, bounds) = widen_list(subject, vec![low, high]);
+            let (subject, bounds) = widen_list(subject, vec![low, high])?;
             Ok(boolean(between_predicate(
                 &subject, &bounds[0], &bounds[1], *negated,
             )))
@@ -608,11 +783,298 @@ pub(super) fn value(
                 trim_where.as_ref().unwrap_or(&TrimWhereField::Both),
             )
         }
+        expression if calendar::is_interval(expression) => Err(interval_misuse()),
+        Expr::Cast { .. } => cast_value(expression, row, parameters),
+        Expr::Extract { field, expr, .. } => {
+            match calendar::moment(&moment_value(expr, row, parameters)?)? {
+                Some(at) => calendar::part(&field.to_string(), at),
+                None => Ok(RelationalValue::Null),
+            }
+        }
+        Expr::Ceil { expr, field } | Expr::Floor { expr, field } => {
+            if !matches!(
+                field,
+                CeilFloorKind::DateTimeField(DateTimeField::NoDateTime)
+            ) {
+                return Err(unsupported(
+                    "CEIL and FLOOR take one argument in relational v1",
+                ));
+            }
+            round(
+                value(expr, hint, row, parameters)?,
+                None,
+                if matches!(expression, Expr::Ceil { .. }) {
+                    Rounding::Up
+                } else {
+                    Rounding::Down
+                },
+            )
+        }
+        Expr::Position { expr, r#in } => position(
+            text(value(r#in, Some(&RelationalType::Text), row, parameters)?)?,
+            text(value(expr, Some(&RelationalType::Text), row, parameters)?)?,
+        ),
         Expr::Function(function) => function_value(function, hint, row, parameters),
         _ => Err(unsupported(
             "expression is outside the scalar relational v1 subset",
         )),
     }
+}
+
+fn interval_misuse() -> GaussError {
+    unsupported("an interval can only be added to or subtracted from a date or timestamp")
+}
+
+/// An operand that must be a DATE or TIMESTAMPTZ.
+fn moment_value(
+    expression: &Expr,
+    row: &dyn ScalarRow,
+    parameters: &[RelationalValue],
+) -> Result<RelationalValue> {
+    value(
+        expression,
+        Some(&RelationalType::TimestampUtc),
+        row,
+        parameters,
+    )
+}
+
+/// The operand and target type of a cast; an unsized VARCHAR is TEXT.
+pub(super) fn cast_parts(expression: &Expr) -> Result<(&Expr, RelationalType)> {
+    let Expr::Cast {
+        kind,
+        expr,
+        data_type,
+        format,
+    } = expression
+    else {
+        return Err(invalid("expected a cast"));
+    };
+    if !matches!(kind, CastKind::Cast | CastKind::DoubleColon) || format.is_some() {
+        return Err(unsupported(
+            "only CAST(expr AS type) and expr::type are supported",
+        ));
+    }
+    let target = match data_type {
+        DataType::Varchar(None) | DataType::CharacterVarying(None) => RelationalType::Text,
+        data_type => relational_type(data_type)?,
+    };
+    Ok((expr, target))
+}
+
+/// The digits of a signed number literal.
+fn number_literal(expression: &Expr) -> Option<String> {
+    match expression {
+        Expr::Nested(inner) => number_literal(inner),
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => number_literal(expr)
+            .filter(|number| !number.starts_with('-'))
+            .map(|number| format!("-{number}")),
+        Expr::Value(value) => match &value.value {
+            Value::Number(number, _) => Some(number.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Evaluates `CAST(expr AS type)`. A literal is read as the target type first,
+/// so that every literal form the type accepts keeps working. A number with a
+/// fraction is NUMERIC, as in PostgreSQL: it keeps its digits and rounds half
+/// away from zero.
+pub(super) fn cast_value(
+    expression: &Expr,
+    row: &dyn ScalarRow,
+    parameters: &[RelationalValue],
+) -> Result<RelationalValue> {
+    let (operand, target) = cast_parts(expression)?;
+    if matches!(operand, Expr::Value(_))
+        && let Ok(value) = expression_value(operand, &target, parameters, &mut 0)
+    {
+        return Ok(value);
+    }
+    if let Some(number) = number_literal(operand)
+        && number.parse::<i64>().is_err()
+    {
+        return cast(RelationalValue::Decimal(number), &target);
+    }
+    cast(value(operand, None, row, parameters)?, &target)
+}
+
+/// PostgreSQL's explicit conversion of `value` to `target`.
+fn cast(value: RelationalValue, target: &RelationalType) -> Result<RelationalValue> {
+    use RelationalType as Type;
+    use RelationalValue as Value;
+    let not_valid = |text: &str| invalid(format!("{text:?} is not a valid {target:?}"));
+    let output = match (target, value) {
+        (_, Value::Null) => return Ok(Value::Null),
+        (Type::Text | Type::Varchar { .. }, value) => {
+            let output = match calendar_text(&value)? {
+                Some(output) => output,
+                None => text(value)?.unwrap_or_default(),
+            };
+            Value::Text(match target {
+                Type::Varchar { length } => output.chars().take(*length).collect(),
+                _ => output,
+            })
+        }
+        (Type::Boolean, Value::Integer(value)) => Value::Boolean(value != 0),
+        (Type::Boolean, Value::Text(value)) => {
+            Value::Boolean(match value.trim().to_ascii_lowercase().as_str() {
+                "true" | "t" | "yes" | "y" | "on" | "1" => true,
+                "false" | "f" | "no" | "n" | "off" | "0" => false,
+                _ => return Err(not_valid(&value)),
+            })
+        }
+        (target, value) if is_integer_type(target) => Value::Integer(match value {
+            Value::Integer(value) => value,
+            Value::Boolean(value) => i64::from(value),
+            Value::Float(value) => {
+                let rounded = value.round_ties_even();
+                // 2^63 is exact in f64 and is the first value past BIGINT.
+                if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&rounded) {
+                    return Err(invalid("BIGINT value is out of range"));
+                }
+                rounded as i64
+            }
+            Value::Decimal(value) => decimal::Decimal::parse(&value)?
+                .round(0, Rounding::Nearest)?
+                .to_string()
+                .parse()
+                .map_err(|_| invalid("BIGINT value is out of range"))?,
+            Value::Text(value) => value.trim().parse().map_err(|_| not_valid(&value))?,
+            _ => return Err(cast_unsupported(target)),
+        }),
+        (target, value) if is_float_type(target) => Value::Float(match value {
+            Value::Float(value) => value,
+            Value::Integer(value) => value as f64,
+            Value::Decimal(value) | Value::Text(value) => {
+                value.trim().parse().map_err(|_| not_valid(&value))?
+            }
+            _ => return Err(cast_unsupported(target)),
+        }),
+        (Type::Decimal { scale, .. }, value) => {
+            let digits = match value {
+                Value::Integer(value) => value.to_string(),
+                Value::Float(value) => value.to_string(),
+                Value::Decimal(value) => value,
+                Value::Text(value) => value.trim().to_string(),
+                _ => return Err(cast_unsupported(target)),
+            };
+            let number = decimal::Decimal::parse(&digits).map_err(|_| not_valid(&digits))?;
+            // Fewer digits than the type allows stay as they are.
+            let scale = number.scale().min(*scale);
+            Value::Decimal(number.round(scale, Rounding::Nearest)?.to_string())
+        }
+        (Type::Date | Type::TimestampUtc, value) => {
+            let at = match &value {
+                Value::Text(value) => calendar::parse_moment(value)?,
+                Value::Date(_) | Value::TimestampUtc(_) => calendar::moment(&value)?
+                    .ok_or_else(|| invalid("a DATE or TIMESTAMPTZ value is required"))?,
+                _ => return Err(cast_unsupported(target)),
+            };
+            if *target == Type::Date {
+                calendar::date(at)?
+            } else {
+                calendar::timestamp(at)?
+            }
+        }
+        (target, Value::Text(value)) => string_value(&value, target)?,
+        (target, value) => {
+            validate_value(target, &value).map_err(|_| cast_unsupported(target))?;
+            value
+        }
+    };
+    validate_value(target, &output)?;
+    Ok(output)
+}
+
+fn cast_unsupported(target: &RelationalType) -> GaussError {
+    unsupported(format!("this cast to {target:?} is outside relational v1"))
+}
+
+/// A timestamp prints as PostgreSQL prints it, not as it is stored.
+fn calendar_text(value: &RelationalValue) -> Result<Option<String>> {
+    match value {
+        RelationalValue::TimestampUtc(_) => {
+            Ok(calendar::moment(value)?.map(calendar::timestamp_as_text))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Rounding can carry into one more digit: `ROUND(9.99::NUMERIC(3,2))` is 10.
+fn rounded_type(data_type: Option<RelationalType>) -> Option<RelationalType> {
+    match data_type {
+        Some(RelationalType::Decimal { precision, scale }) => Some(RelationalType::Decimal {
+            precision: precision.saturating_add(1).min(38),
+            scale,
+        }),
+        other => other,
+    }
+}
+
+/// `ROUND`, `CEIL` and `FLOOR`. A float rounds half to even without a scale,
+/// as PostgreSQL does, and half away from zero with one.
+fn round(
+    value: RelationalValue,
+    scale: Option<usize>,
+    rounding: Rounding,
+) -> Result<RelationalValue> {
+    Ok(match value {
+        RelationalValue::Null | RelationalValue::Integer(_) => value,
+        RelationalValue::Decimal(value) => {
+            let scale = u8::try_from(scale.unwrap_or(0))
+                .map_err(|_| invalid("ROUND scale is out of range"))?;
+            RelationalValue::Decimal(
+                decimal::Decimal::parse(&value)?
+                    .round(scale, rounding)?
+                    .to_string(),
+            )
+        }
+        RelationalValue::Float(value) => RelationalValue::Float(match (scale, rounding) {
+            (Some(scale), _) => {
+                let factor = 10_f64.powi(i32::try_from(scale).unwrap_or(i32::MAX));
+                let scaled = value * factor;
+                // Too many digits asked for: nothing is left to round.
+                if scaled.is_finite() {
+                    scaled.round() / factor
+                } else {
+                    value
+                }
+            }
+            (None, Rounding::Nearest) => value.round_ties_even(),
+            (None, Rounding::Up) => value.ceil(),
+            (None, Rounding::Down) => value.floor(),
+        }),
+        _ => return Err(invalid("rounding requires a number")),
+    })
+}
+
+/// The 1-based character position of `needle`, or 0 when it is absent.
+fn position(subject: Option<String>, needle: Option<String>) -> Result<RelationalValue> {
+    let (Some(subject), Some(needle)) = (subject, needle) else {
+        return Ok(RelationalValue::Null);
+    };
+    Ok(RelationalValue::Integer(
+        subject
+            .find(&needle)
+            .map_or(0, |byte| subject[..byte].chars().count() as i64 + 1),
+    ))
+}
+
+/// `DATE_PART`'s field, which decides the result type before any row is read.
+fn date_part_field<'a>(arguments: &[&'a Expr]) -> Result<&'a str> {
+    if let [Expr::Value(field), _] = arguments
+        && let Value::SingleQuotedString(field) = &field.value
+    {
+        return Ok(field);
+    }
+    Err(unsupported(
+        "date_part requires a literal field name and a date or timestamp",
+    ))
 }
 
 fn boolean(value: Option<bool>) -> RelationalValue {
@@ -656,50 +1118,77 @@ fn operands(
     row: &dyn ScalarRow,
     parameters: &[RelationalValue],
 ) -> Result<(RelationalValue, RelationalValue)> {
-    let left_type = scalar_type(left, row, parameters)?;
-    let right_type = scalar_type(right, row, parameters)?;
-    let left_hint = left_type.clone().or_else(|| right_type.clone());
-    let right_hint = right_type.or(left_type);
+    // `None` for a string literal: the other side types it.
+    let operand_type = |operand: &Expr| {
+        if is_string_literal(operand) {
+            Ok(None)
+        } else {
+            scalar_type(operand, row, parameters)
+        }
+    };
+    let left_type = operand_type(left)?;
+    let right_type = operand_type(right)?;
+    // A number beside a NUMERIC operand is read as NUMERIC, not as a float.
+    let exact = match (&left_type, &right_type) {
+        (Some(RelationalType::Decimal { .. }), _) | (_, Some(RelationalType::Decimal { .. })) => {
+            common_type([left, right], row, parameters)?
+                .filter(|data_type| matches!(data_type, RelationalType::Decimal { .. }))
+        }
+        _ => None,
+    };
+    let hint = |expression: &Expr, own: &Option<RelationalType>, other: &Option<RelationalType>| {
+        exact
+            .clone()
+            .filter(|_| literal_scale(expression).is_some())
+            .or_else(|| own.clone())
+            .or_else(|| other.clone())
+    };
+    let left_hint = hint(left, &left_type, &right_type);
+    let right_hint = hint(right, &right_type, &left_type);
     Ok((
         value(left, left_hint.as_ref(), row, parameters)?,
         value(right, right_hint.as_ref(), row, parameters)?,
     ))
 }
 
-/// Integer meets float as float, like PostgreSQL's numeric promotion.
-fn widen(left: RelationalValue, right: RelationalValue) -> (RelationalValue, RelationalValue) {
-    match (left, right) {
-        (RelationalValue::Integer(left), RelationalValue::Float(right)) => (
-            RelationalValue::Float(left as f64),
-            RelationalValue::Float(right),
-        ),
-        (RelationalValue::Float(left), RelationalValue::Integer(right)) => (
-            RelationalValue::Float(left),
-            RelationalValue::Float(right as f64),
-        ),
-        pair => pair,
+/// Mixed numbers meet as float, else as NUMERIC, like PostgreSQL's promotion.
+fn widen(
+    left: RelationalValue,
+    right: RelationalValue,
+) -> Result<(RelationalValue, RelationalValue)> {
+    let target = numeric_target([&left, &right]);
+    Ok((
+        promote(left, target.as_ref())?,
+        promote(right, target.as_ref())?,
+    ))
+}
+
+fn numeric_target<'a>(
+    values: impl IntoIterator<Item = &'a RelationalValue>,
+) -> Option<RelationalType> {
+    let mut target = None;
+    for value in values {
+        match value {
+            RelationalValue::Float(_) => return Some(RelationalType::Float),
+            RelationalValue::Decimal(_) => target = Some(decimal_type(decimal::MAX_DIGITS)),
+            _ => {}
+        }
     }
+    target
 }
 
 fn widen_list(
     subject: RelationalValue,
     candidates: Vec<RelationalValue>,
-) -> (RelationalValue, Vec<RelationalValue>) {
-    let floating = matches!(subject, RelationalValue::Float(_))
-        || candidates
-            .iter()
-            .any(|candidate| matches!(candidate, RelationalValue::Float(_)));
-    if !floating {
-        return (subject, candidates);
-    }
-    let promote = |value: RelationalValue| match value {
-        RelationalValue::Integer(value) => RelationalValue::Float(value as f64),
-        other => other,
-    };
-    (
-        promote(subject),
-        candidates.into_iter().map(promote).collect(),
-    )
+) -> Result<(RelationalValue, Vec<RelationalValue>)> {
+    let target = numeric_target(std::iter::once(&subject).chain(&candidates));
+    Ok((
+        promote(subject, target.as_ref())?,
+        candidates
+            .into_iter()
+            .map(|value| promote(value, target.as_ref()))
+            .collect::<Result<_>>()?,
+    ))
 }
 
 fn case_value(
@@ -737,7 +1226,7 @@ fn case_value(
         let matched = match &subject {
             Some((subject, data_type)) => {
                 let candidate = value(&when.condition, data_type.as_ref(), row, parameters)?;
-                let (subject, candidate) = widen(subject.clone(), candidate);
+                let (subject, candidate) = widen(subject.clone(), candidate)?;
                 compare_values(&subject, &candidate) == Some(Ordering::Equal)
             }
             None => {
@@ -766,13 +1255,7 @@ fn result(
     row: &dyn ScalarRow,
     parameters: &[RelationalValue],
 ) -> Result<RelationalValue> {
-    let output = value(expression, data_type, row, parameters)?;
-    Ok(match (output, data_type) {
-        (RelationalValue::Integer(value), Some(data_type)) if is_float_type(data_type) => {
-            RelationalValue::Float(value as f64)
-        }
-        (output, _) => output,
-    })
+    promote(value(expression, data_type, row, parameters)?, data_type)
 }
 
 /// PostgreSQL `substring(text, start [, count])`: 1-based, and a start
@@ -967,25 +1450,79 @@ fn function_value(
                     .map(RelationalValue::Integer)
                     .ok_or_else(|| invalid("integer absolute value overflow")),
                 RelationalValue::Float(value) => Ok(RelationalValue::Float(value.abs())),
+                RelationalValue::Decimal(value) => Ok(RelationalValue::Decimal(
+                    value.trim_start_matches(['-', '+']).to_string(),
+                )),
                 _ => Err(invalid("abs requires a number")),
             }
         }
         "time_bucket" => {
             require_arity(&name, &arguments, 2, 2)?;
-            let width = text_argument(0)?;
-            let timestamp = value(
-                arguments[1],
-                Some(&RelationalType::TimestampUtc),
-                row,
-                parameters,
-            )?;
-            match (width, timestamp) {
-                (None, _) | (_, RelationalValue::Null) => Ok(RelationalValue::Null),
-                (Some(width), RelationalValue::TimestampUtc(timestamp)) => {
-                    time_bucket(&width, &timestamp).map(RelationalValue::TimestampUtc)
-                }
-                _ => Err(invalid("time_bucket requires a timestamp")),
+            let width = if calendar::is_interval(arguments[0]) {
+                Some(calendar::interval(arguments[0])?)
+            } else {
+                text_argument(0)?
+                    .as_deref()
+                    .map(calendar::parse_interval)
+                    .transpose()?
+            };
+            let at = calendar::moment(&moment_value(arguments[1], row, parameters)?)?;
+            match (width, at) {
+                (Some(width), Some(at)) => calendar::timestamp(calendar::time_bucket(width, at)?),
+                _ => Ok(RelationalValue::Null),
             }
+        }
+        "date_trunc" | "to_char" => {
+            require_arity(&name, &arguments, 2, 2)?;
+            let (at, format) = if name == "to_char" { (0, 1) } else { (1, 0) };
+            let format = text_argument(format)?;
+            let at = calendar::moment(&moment_value(arguments[at], row, parameters)?)?;
+            match (format, at) {
+                (Some(format), Some(at)) if name == "to_char" => {
+                    calendar::to_char(at, &format).map(RelationalValue::Text)
+                }
+                (Some(unit), Some(at)) => calendar::timestamp(calendar::date_trunc(&unit, at)?),
+                _ => Ok(RelationalValue::Null),
+            }
+        }
+        "date_part" => {
+            let field = date_part_field(&arguments)?;
+            match calendar::moment(&moment_value(arguments[1], row, parameters)?)? {
+                Some(at) => calendar::part(field, at),
+                None => Ok(RelationalValue::Null),
+            }
+        }
+        "strpos" => {
+            require_arity(&name, &arguments, 2, 2)?;
+            position(text_argument(0)?, text_argument(1)?)
+        }
+        "reverse" => {
+            require_arity(&name, &arguments, 1, 1)?;
+            Ok(text_argument(0)?.map_or(RelationalValue::Null, |text| {
+                RelationalValue::Text(text.chars().rev().collect())
+            }))
+        }
+        "ceiling" => {
+            require_arity(&name, &arguments, 1, 1)?;
+            round(
+                value(arguments[0], hint, row, parameters)?,
+                None,
+                Rounding::Up,
+            )
+        }
+        "round" => {
+            require_arity(&name, &arguments, 1, 2)?;
+            let subject = value(arguments[0], hint, row, parameters)?;
+            let scale = match arguments.get(1) {
+                None => None,
+                Some(_) => match integer(integer_argument(1)?, "round scale")? {
+                    None => return Ok(RelationalValue::Null),
+                    Some(scale) => Some(usize::try_from(scale).map_err(|_| {
+                        unsupported("round with a negative scale is outside relational v1")
+                    })?),
+                },
+            };
+            round(subject, scale, Rounding::Nearest)
         }
         "coalesce" | "greatest" | "least" | "nullif" => {
             if name == "nullif" {
@@ -995,19 +1532,8 @@ fn function_value(
             }
             let data_type =
                 common_type(arguments.iter().copied(), row, parameters)?.or_else(|| hint.cloned());
-            let promote = |value: RelationalValue| match (value, data_type.as_ref()) {
-                (RelationalValue::Integer(value), Some(data_type)) if is_float_type(data_type) => {
-                    RelationalValue::Float(value as f64)
-                }
-                (value, _) => value,
-            };
             let evaluate = |index: usize| -> Result<RelationalValue> {
-                Ok(promote(value(
-                    arguments[index],
-                    data_type.as_ref(),
-                    row,
-                    parameters,
-                )?))
+                result(arguments[index], data_type.as_ref(), row, parameters)
             };
             match name.as_str() {
                 "coalesce" => {
@@ -1065,57 +1591,18 @@ fn function_value(
     }
 }
 
-/// TimescaleDB's `time_bucket(width, ts)`: the start of the `width`-wide
-/// bucket containing `ts`, with buckets aligned to TimescaleDB's default
-/// origin, Monday 2000-01-03 00:00 UTC.
-// ponytail: fixed-width units only; month/year widths need calendar math.
-pub(super) fn time_bucket(width: &str, timestamp: &str) -> Result<String> {
-    const ORIGIN_NANOS: i128 = 946_857_600 * 1_000_000_000;
-    let mut tokens = width.split_whitespace();
-    let mut width_nanos = 0_i128;
-    while let Some(amount) = tokens.next() {
-        let amount = amount
-            .parse::<i64>()
-            .map_err(|_| invalid(format!("time_bucket width {width:?} is invalid")))?;
-        let unit = match tokens.next().map(str::to_ascii_lowercase).as_deref() {
-            Some("microsecond" | "microseconds" | "us") => 1_000,
-            Some("millisecond" | "milliseconds" | "ms") => 1_000_000,
-            Some("second" | "seconds" | "sec" | "secs" | "s") => 1_000_000_000,
-            Some("minute" | "minutes" | "min" | "mins") => 60_000_000_000,
-            Some("hour" | "hours" | "h") => 3_600_000_000_000,
-            Some("day" | "days" | "d") => 86_400_000_000_000,
-            Some("week" | "weeks" | "w") => 604_800_000_000_000,
-            _ => {
-                return Err(unsupported(format!(
-                    "time_bucket width {width:?} must use fixed units (microseconds through weeks)"
-                )));
-            }
-        };
-        width_nanos += i128::from(amount) * unit;
-    }
-    if width_nanos <= 0 {
-        return Err(invalid("time_bucket width must be positive"));
-    }
-    let parsed = chrono::DateTime::parse_from_rfc3339(timestamp)
-        .map_err(|_| invalid("timestamp must be valid RFC 3339"))?;
-    let nanos = i128::from(parsed.timestamp()) * 1_000_000_000
-        + i128::from(parsed.timestamp_subsec_nanos());
-    let bucket = ORIGIN_NANOS + (nanos - ORIGIN_NANOS).div_euclid(width_nanos) * width_nanos;
-    let seconds = i64::try_from(bucket.div_euclid(1_000_000_000))
-        .map_err(|_| invalid("time_bucket result is out of range"))?;
-    let subsecond = bucket.rem_euclid(1_000_000_000) as u32;
-    chrono::DateTime::from_timestamp(seconds, subsecond)
-        .map(|bucket| bucket.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
-        .ok_or_else(|| invalid("time_bucket result is out of range"))
-}
-
 /// The direct operands of an expression the scalar evaluator understands.
 pub(super) fn children(expression: &Expr) -> Vec<&Expr> {
     match expression {
         Expr::Nested(inner)
         | Expr::UnaryOp { expr: inner, .. }
         | Expr::IsNull(inner)
-        | Expr::IsNotNull(inner) => vec![inner],
+        | Expr::IsNotNull(inner)
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Extract { expr: inner, .. }
+        | Expr::Ceil { expr: inner, .. }
+        | Expr::Floor { expr: inner, .. } => vec![inner],
+        Expr::Position { expr, r#in } => vec![expr, r#in],
         Expr::BinaryOp { left, right, .. } => vec![left, right],
         Expr::Like {
             expr,
