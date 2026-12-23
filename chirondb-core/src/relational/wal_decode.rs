@@ -109,6 +109,11 @@ pub(crate) fn storage_available_bytes() -> u64 {
     memory::storage_available_bytes()
 }
 
+/// Whether a quarter of the storage pool is in use, the bound writers drain at.
+pub(crate) fn storage_under_pressure() -> bool {
+    memory::storage_under_checkpoint_pressure()
+}
+
 impl<T> std::ops::Deref for Owned<T> {
     type Target = T;
     fn deref(&self) -> &T {
