@@ -872,10 +872,38 @@ impl Wal {
         keyring: &crate::encryption::Keyring,
     ) -> Result<bool> {
         let dir = data_dir.join(crate::transaction_journal::TRANSACTION_JOURNAL_DIR);
+        let parent = dir.parent().ok_or_else(|| {
+            GaussError::InvalidRequest("transaction journal has no parent directory".into())
+        })?;
+        if !parent.exists() {
+            return Ok(false);
+        }
+        // A killed run leaves its unfinished copy, and the plaintext journal
+        // under its retired name: the only copy until the new one is in place.
+        for entry in fs::read_dir(parent)? {
+            let path = entry?.path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if name.starts_with(".journal-encrypted-") {
+                durable_remove_dir_all(&path)?;
+            } else if name.starts_with(".journal-plaintext-") {
+                if !dir.exists() {
+                    durable_rename(&path, &dir)?;
+                } else if encrypted_journal_continues(&path, &dir, keyring)? {
+                    let discarded =
+                        parent.join(format!(".journal-encrypted-{}", uuid::Uuid::new_v4()));
+                    durable_rename(&path, &discarded)?;
+                    durable_remove_dir_all(&discarded)?;
+                } else {
+                    return Err(wal_corruption(
+                        &path,
+                        "retired transaction journal is not part of the current journal",
+                    ));
+                }
+            }
+        }
         if !dir.exists() {
             return Ok(false);
         }
-        let records = Self::load(&dir)?;
         let contains_plaintext = wal_segments(&dir)?.into_iter().try_fold(
             false,
             |plaintext, segment| -> Result<bool> {
@@ -887,9 +915,7 @@ impl Wal {
             return Ok(false);
         }
 
-        let parent = dir.parent().ok_or_else(|| {
-            GaussError::InvalidRequest("transaction journal has no parent directory".into())
-        })?;
+        let records = Self::load(&dir)?;
         let staging = parent.join(format!(".journal-encrypted-{}", uuid::Uuid::new_v4()));
         let retired = parent.join(format!(".journal-plaintext-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&staging)?;
@@ -923,11 +949,16 @@ impl Wal {
             output.sync_all()?;
             sync_directory(&staging)?;
             durable_rename(&dir, &retired)?;
+            crate::failpoint::check("migration.after_journal_retired")?;
             if let Err(error) = durable_rename(&staging, &dir) {
                 let _ = durable_rename(&retired, &dir);
                 return Err(error);
             }
-            durable_remove_dir_all(&retired)
+            crate::failpoint::check("migration.after_journal_publish")?;
+            // Under this name a partly deleted copy is never read again.
+            durable_rename(&retired, &staging)?;
+            crate::failpoint::check("migration.before_journal_delete")?;
+            durable_remove_dir_all(&staging)
         })();
         if result.is_err() {
             let _ = durable_remove_dir_all(&staging);
@@ -970,6 +1001,51 @@ impl Wal {
         }
         if wal_segments(dir)?.is_empty() {
             return Err(wal_corruption(dir, "missing active WAL segment"));
+        }
+        Ok(())
+    }
+
+    /// Cut the incomplete last frame a killed append left behind, as recovery
+    /// would. A damaged log is left alone for the verification that follows:
+    /// a wrong length field must not cost the complete frames behind it.
+    pub(crate) fn repair_torn_tail(dir: &Path) -> Result<()> {
+        let segments = all_wal_segments(dir)?;
+        let Some(segment) = segments.last() else {
+            return Ok(());
+        };
+        let (_, length, encrypted_segment) = open_wal_reader(&segment.path)?;
+        if encrypted_segment {
+            return Ok(());
+        }
+        let mut file = std::io::BufReader::new(File::open(&segment.path)?);
+        let mut offset = 0_u64;
+        while offset < length {
+            let remaining = length - offset;
+            if remaining >= HEADER_LEN as u64 {
+                let mut header = [0_u8; HEADER_LEN];
+                file.read_exact(&mut header)?;
+                let len = u32::from_le_bytes(header[0..4].try_into().expect("length header"));
+                validate_payload_len(&segment.path, len as usize)?;
+                let record_bytes = HEADER_LEN as u64 + u64::from(len);
+                let mut payload = vec![0_u8; record_bytes.min(remaining) as usize - HEADER_LEN];
+                file.read_exact(&mut payload)?;
+                if remaining >= record_bytes {
+                    if checksum(&payload).to_le_bytes() != header[4..8] {
+                        return Ok(());
+                    }
+                    offset += record_bytes;
+                    continue;
+                }
+                if !encryption::frame_is_truncated(&payload, FileType::Wal, MAX_WAL_RECORD_BYTES)? {
+                    return Ok(());
+                }
+            }
+            tracing::warn!(
+                path = %segment.path.display(),
+                repaired_tail_bytes = remaining,
+                "repaired torn WAL tail before startup verification"
+            );
+            return cut_torn_tail(dir, &segment.path, offset);
         }
         Ok(())
     }
@@ -2392,10 +2468,7 @@ fn repair_or_reject_torn_tail(
         return Ok(stats);
     }
 
-    let file = OpenOptions::new().write(true).open(&segment.path)?;
-    file.set_len(last_good_segment_offset)?;
-    file.sync_all()?;
-    sync_directory(dir)?;
+    cut_torn_tail(dir, &segment.path, last_good_segment_offset)?;
     tracing::warn!(
         path = %segment.path.display(),
         repaired_tail_bytes = torn_bytes,
@@ -2404,8 +2477,16 @@ fn repair_or_reject_torn_tail(
     );
     stats.end_lsn = end_lsn;
     stats.repaired_tail_bytes = torn_bytes;
-    metrics::counter!("chirondb_wal_tail_repairs_total").increment(1);
     Ok(stats)
+}
+
+fn cut_torn_tail(dir: &Path, segment: &Path, last_good_offset: u64) -> Result<()> {
+    let file = OpenOptions::new().write(true).open(segment)?;
+    file.set_len(last_good_offset)?;
+    file.sync_all()?;
+    sync_directory(dir)?;
+    metrics::counter!("chirondb_wal_tail_repairs_total").increment(1);
+    Ok(())
 }
 
 fn validate_payload_len(path: &Path, payload_len: usize) -> Result<()> {
@@ -2983,6 +3064,39 @@ impl WalRangeReader {
             Self::Encrypted(file) => file.read_range_admitted(range),
         }
     }
+}
+
+/// Whether the encrypted journal `current` starts with every record of the
+/// plaintext journal `retired`. Positions differ: encryption changes sizes.
+fn encrypted_journal_continues(
+    retired: &Path,
+    current: &Path,
+    keyring: &crate::encryption::Keyring,
+) -> Result<bool> {
+    let identity = |record: &WalRecord| serde_json::to_value((record.unix_ms, &record.entry));
+    let mut expected = Wal::load(retired)?.into_iter();
+    for segment in wal_segments(current)? {
+        let bytes = fs::read(segment.path)?;
+        if encryption::inspect_wal_frames_for_migration(&bytes)?.is_none() {
+            return Ok(false);
+        }
+        let mut rest = bytes.as_slice();
+        while !rest.is_empty() {
+            let Some(old) = expected.next() else {
+                return Ok(true);
+            };
+            // The inspection above validated every frame length.
+            let len = u32::from_le_bytes(rest[..4].try_into().expect("WAL frame length"));
+            let (frame, next) = rest.split_at(HEADER_LEN + len as usize);
+            let (_, plaintext) = encryption::decrypt_bytes(keyring, &frame[HEADER_LEN..])?;
+            let new: WalRecord = serde_json::from_slice(&plaintext)?;
+            if identity(&old)? != identity(&new)? {
+                return Ok(false);
+            }
+            rest = next;
+        }
+    }
+    Ok(expected.next().is_none())
 }
 
 fn decode_record(path: &Path, record_lsn: u64, payload: &[u8]) -> Result<WalRecord> {
@@ -4651,6 +4765,64 @@ mod tests {
         file.write_all(&checksum(&payload).to_le_bytes()).unwrap();
         file.write_all(&payload).unwrap();
         lsn + super::HEADER_LEN as u64 + payload.len() as u64
+    }
+
+    #[test]
+    fn encryption_resume_deletes_a_retired_journal_only_when_its_records_are_kept() {
+        let temp = TempDir::new().unwrap();
+        let keyring_path = temp.path().join("keyring.json");
+        std::fs::write(
+            &keyring_path,
+            json!({
+                "version": 1,
+                "active_key_id": "key-new1",
+                "keys": [{
+                    "id": "key-new1",
+                    "key_base64": base64::engine::general_purpose::STANDARD.encode([7_u8; 32]),
+                }],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&keyring_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let keyring = crate::encryption::Keyring::load(&keyring_path).unwrap();
+        let journal = temp.path().join("transactions/journal");
+        let retired = temp.path().join("transactions/.journal-plaintext-old");
+        let write = |dir: &std::path::Path, ids: &[&str]| {
+            let mut wal = Wal::open(dir).unwrap();
+            for id in ids {
+                wal.append(&WalEntry::Delete { id: id.to_string() })
+                    .unwrap();
+            }
+        };
+        write(&journal, &["one", "two"]);
+        std::fs::create_dir(&retired).unwrap();
+        for file in std::fs::read_dir(&journal).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), retired.join(file.file_name())).unwrap();
+        }
+        let migrate = || Wal::migrate_transaction_journal_for_encryption(temp.path(), &keyring);
+
+        // The journal in place is still plaintext: keep both and stop.
+        assert!(migrate().is_err());
+        assert!(retired.exists() && journal.exists());
+
+        let kept = temp.path().join("transactions/kept");
+        std::fs::rename(&retired, &kept).unwrap();
+        assert!(migrate().unwrap());
+        std::fs::rename(&kept, &retired).unwrap();
+        assert!(!migrate().unwrap());
+        assert!(!retired.exists() && journal.exists());
+
+        // A record that the journal in place does not have.
+        write(&retired, &["three"]);
+        assert!(migrate().is_err());
+        assert_eq!(Wal::load(&retired).unwrap().len(), 1);
     }
 
     fn test_config(name: &str) -> CollectionConfig {

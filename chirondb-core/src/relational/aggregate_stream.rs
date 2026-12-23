@@ -1,11 +1,11 @@
-//! Streaming aggregation for single-table queries.
+//! Streaming aggregation over a table, a CTE or a join of them.
 //!
-//! The general aggregate path materializes every visible row before WHERE
-//! runs, so `SELECT SUM(chars) FROM chunk WHERE doc = $1` over a large table
-//! exceeds the SQL operator budget even when only a few rows match. Here rows
-//! are read lazily, filtered, and folded into one accumulator per projected
-//! aggregate and group: memory grows with the number of groups, not rows.
-//! Output (HAVING, ORDER BY, LIMIT) is shared with the general path, and each
+//! The general aggregate path retains every row that satisfies WHERE, so
+//! `SELECT SUM(chars) FROM chunk` over a large table exceeds the SQL operator
+//! budget. Here the rows of [`join::JoinPlan`] are folded as they arrive into
+//! one accumulator per projected aggregate and group: memory grows with the
+//! number of groups (and the joined sources' hash tables), not rows. Output
+//! (HAVING, ORDER BY, LIMIT) is shared with the general path, and each
 //! accumulator mirrors the corresponding `aggregate_*` function exactly.
 use super::*;
 
@@ -20,13 +20,11 @@ enum Accumulator {
     },
     Sum {
         index: usize,
-        integer: i64,
-        floating: f64,
-        kind: Option<bool>,
+        total: decimal::Total,
     },
     Avg {
         index: usize,
-        sum: f64,
+        total: decimal::Total,
         count: u64,
     },
     Extreme {
@@ -60,13 +58,11 @@ impl Accumulator {
             },
             AggregateSource::Sum(index) => Self::Sum {
                 index: *index,
-                integer: 0,
-                floating: 0.0,
-                kind: None,
+                total: decimal::Total::default(),
             },
             AggregateSource::Avg(index) => Self::Avg {
                 index: *index,
-                sum: 0.0,
+                total: decimal::Total::default(),
                 count: 0,
             },
             AggregateSource::Min(index) => Self::Extreme {
@@ -103,52 +99,20 @@ impl Accumulator {
                 }
                 Ok(0)
             }
-            Self::Sum {
-                index,
-                integer,
-                floating,
-                kind,
-            } => {
-                match &row[*index] {
-                    RelationalValue::Null => {}
-                    RelationalValue::Integer(value) => {
-                        if *kind == Some(false) {
-                            return Err(invalid("SUM input types changed within a column"));
-                        }
-                        *kind = Some(true);
-                        *integer = integer
-                            .checked_add(*value)
-                            .ok_or_else(|| invalid("SUM integer overflow"))?;
-                    }
-                    RelationalValue::Float(value) => {
-                        if *kind == Some(true) {
-                            return Err(invalid("SUM input types changed within a column"));
-                        }
-                        *kind = Some(false);
-                        *floating += value;
-                        if !floating.is_finite() {
-                            return Err(invalid("SUM floating-point overflow"));
-                        }
-                    }
-                    _ => return Err(invalid("SUM requires numeric values")),
+            Self::Sum { index, total } => {
+                if !matches!(row[*index], RelationalValue::Null) {
+                    total.add(&row[*index])?;
                 }
                 Ok(0)
             }
-            Self::Avg { index, sum, count } => {
-                match &row[*index] {
-                    RelationalValue::Null => {}
-                    RelationalValue::Integer(value) => {
-                        *sum += *value as f64;
-                        *count += 1;
-                    }
-                    RelationalValue::Float(value) => {
-                        *sum += value;
-                        *count += 1;
-                    }
-                    _ => return Err(invalid("AVG requires numeric values")),
-                }
-                if !sum.is_finite() {
-                    return Err(invalid("AVG floating-point overflow"));
+            Self::Avg {
+                index,
+                total,
+                count,
+            } => {
+                if !matches!(row[*index], RelationalValue::Null) {
+                    total.add_for_average(&row[*index])?;
+                    *count += 1;
                 }
                 Ok(0)
             }
@@ -203,23 +167,8 @@ impl Accumulator {
                     .ok_or_else(|| invalid("empty group cannot project a grouped column"))?
             }
             Self::CountStar(count) | Self::Count { count, .. } => RelationalValue::Integer(count),
-            Self::Sum {
-                integer,
-                floating,
-                kind,
-                ..
-            } => match kind {
-                Some(true) => RelationalValue::Integer(integer),
-                Some(false) => RelationalValue::Float(floating),
-                None => RelationalValue::Null,
-            },
-            Self::Avg { sum, count, .. } => {
-                if count == 0 {
-                    RelationalValue::Null
-                } else {
-                    RelationalValue::Float(sum / count as f64)
-                }
-            }
+            Self::Sum { total, .. } => total.sum(),
+            Self::Avg { total, count, .. } => total.average(count)?,
             Self::Extreme { selected, .. } => selected.unwrap_or(RelationalValue::Null),
             Self::Expression { parts } => {
                 let AggregateSource::Expression(aggregate) = &projection.source else {
@@ -247,8 +196,8 @@ impl Accumulator {
     }
 }
 
-/// Aggregate a single table without materializing its rows. `None` leaves
-/// the query to the general path (joins, DISTINCT, CTEs, DISTINCT aggregates).
+/// Aggregate without materializing the source or joined rows. `None` leaves
+/// the query to the general path (DISTINCT, DISTINCT aggregates).
 pub(super) fn execute_streaming_aggregate(
     state: &RelationalState,
     snapshot: u64,
@@ -257,10 +206,7 @@ pub(super) fn execute_streaming_aggregate(
     parameters: &[RelationalValue],
     row_ids: Option<&IndexedSelectionProbe>,
 ) -> Result<Option<SqlResult>> {
-    if query.with.is_some()
-        || !select.from[0].joins.is_empty()
-        || !matches!(select.distinct, None | Some(Distinct::All))
-    {
+    if !matches!(select.distinct, None | Some(Distinct::All)) {
         return Ok(None);
     }
     let GroupByExpr::Expressions(group_expressions, modifiers) = &select.group_by else {
@@ -269,12 +215,13 @@ pub(super) fn execute_streaming_aggregate(
     if !modifiers.is_empty() {
         return Ok(None);
     }
-    let (table, columns) = query_source(state, &select.from[0].relation)?;
-    let groups = group_by_expressions(group_expressions, select, &columns)?;
+    let plan = join::JoinPlan::new(state, snapshot, query, select, parameters, row_ids)?;
+    let columns = plan.columns.as_slice();
+    let groups = group_by_expressions(group_expressions, select, columns)?;
     let (computed, virtual_columns) =
-        aggregate_virtual_columns(&columns, select, &groups, parameters)?;
+        aggregate_virtual_columns(columns, select, &groups, parameters)?;
     let aggregate_columns: &[QueryColumn] = if computed.is_empty() {
-        &columns
+        columns
     } else {
         &virtual_columns
     };
@@ -313,24 +260,13 @@ pub(super) fn execute_streaming_aggregate(
             },
         );
     }
-    for row in query_source_rows(table, snapshot, row_ids, state.request_identity.as_deref())? {
-        check_sql_cancelled()?;
-        let row = row?;
-        if !query_selection_matches(
-            state,
-            snapshot,
-            select.selection.as_ref(),
-            row_ids,
-            &columns,
-            &row,
-            parameters,
-        )? {
-            continue;
-        }
+    plan.for_each(&mut |row| {
+        let extended;
         let row = if computed.is_empty() {
-            row.to_vec()
+            row
         } else {
-            extend_aggregate_row(&columns, &virtual_columns, &computed, &row, parameters)?
+            extended = extend_aggregate_row(columns, &virtual_columns, &computed, row, parameters)?;
+            extended.as_slice()
         };
         let mut key = String::new();
         for index in &group_columns {
@@ -355,16 +291,17 @@ pub(super) fn execute_streaming_aggregate(
             }
         };
         if group.first.is_none() {
-            charge_query_operator_row(&mut charged, &row)?;
-            group.first = Some(row.clone());
+            charge_query_operator_row(&mut charged, row)?;
+            group.first = Some(row.to_vec());
         }
         for accumulator in &mut group.accumulators {
-            let retained = accumulator.add(&row)?;
+            let retained = accumulator.add(row)?;
             if retained > 0 {
                 charge_query_operator_bytes(&mut charged, retained)?;
             }
         }
-    }
+        Ok(())
+    })?;
     let mut rows = Vec::with_capacity(groups.len());
     for group in groups.into_values() {
         check_sql_cancelled()?;

@@ -65,8 +65,65 @@ fn collection_was_dropped(
 }
 
 pub(super) fn cleanup_and_verify(data_dir: &Path) -> Result<()> {
-    crate::fs_util::cleanup_atomic_temps(data_dir)?;
+    crate::fs_util::cleanup_atomic_temps(data_dir, false)?;
+    if crate::encryption::encryption_enforced() {
+        // A killed restore or frontier install leaves an unpublished copy with
+        // half-written files. A common frontier refuses restores altogether.
+        if !crate::security::onboarding::has_common_frontier(data_dir)? {
+            super::roll_back_unpublished_generation_restore(data_dir)?;
+        }
+        super::common_frontier::cleanup_staging(data_dir)?;
+        let root = crate::storage_layout::resolve(data_dir)?.active_root;
+        let mut collections = Vec::new();
+        if collections_dir(&root).try_exists()? {
+            for entry in fs::read_dir(collections_dir(&root))? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    collections.push(entry.path());
+                }
+            }
+        }
+        repair_torn_tails(data_dir, &root, &collections)?;
+        for collection in &collections {
+            discard_unfinished_builds(&collection.join("searchers"))?;
+        }
+    }
     crate::encryption::verify_process_tree(data_dir)
+}
+
+/// The encrypted-tree check refuses incomplete frames, so what a killed append
+/// left in a live log must go before it. Recovery would cut the same bytes.
+fn repair_torn_tails(data_dir: &Path, root: &Path, collections: &[PathBuf]) -> Result<()> {
+    Wal::repair_torn_tail(&data_dir.join(crate::transaction_journal::TRANSACTION_JOURNAL_DIR))?;
+    Wal::repair_torn_tail(&root.join(CATALOG_WAL_DIR))?;
+    Wal::repair_torn_tail(&root.join("relational/wal"))?;
+    for collection in collections {
+        Wal::repair_torn_tail(&collection.join("wal"))?;
+    }
+    crate::audit::repair_active_tail(data_dir)
+}
+
+/// Index builds write plaintext and encrypt each file when it is complete, so
+/// a killed build leaves plaintext. None of it is published: recovery drops
+/// staging directories, and a resumed build redoes files that are missing.
+fn discard_unfinished_builds(searchers: &Path) -> Result<()> {
+    if !fs::symlink_metadata(searchers).is_ok_and(|metadata| metadata.is_dir()) {
+        return Ok(());
+    }
+    for entry in fs::read_dir(searchers)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        if name.starts_with(".sg-") && name.contains(".tmp-") {
+            durable_remove_dir_all(&entry.path())?;
+        } else if name == crate::build_progress::BUILDS_DIR {
+            crate::encryption::remove_plaintext_files(&entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// A step of [`Db::open_with_cold_object_store_config_and_phases`], reported

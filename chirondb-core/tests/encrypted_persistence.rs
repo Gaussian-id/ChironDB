@@ -99,6 +99,7 @@ fn secure_generation_persists_ciphertext_and_reopens() {
         1
     );
     drop(reopened);
+    assert_torn_tails_reopen(&data_dir, &Keyring::load(&keyring_path).unwrap());
 
     let streaming_root = temp.path().join("streaming-verification");
     fs::create_dir(&streaming_root).unwrap();
@@ -148,6 +149,157 @@ fn secure_generation_persists_ciphertext_and_reopens() {
     assert_tree_excludes(&data_dir, b"TOP-SECRET-PAYLOAD");
     assert_tree_excludes(&snapshot, b"TOP-SECRET-PAYLOAD");
     assert_encrypted_audit_tail_recovery(temp.path());
+}
+
+/// A process killed inside an append leaves half a frame. Startup must repair
+/// it, while explicit verification and every other corruption stay strict.
+fn assert_torn_tails_reopen(data_dir: &Path, verifier: &Keyring) {
+    let append = |path: &Path, tail: &[u8]| {
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(tail).unwrap();
+    };
+    let point = |id: &str| Point {
+        id: id.to_string(),
+        vector: vec![3.0, 4.0],
+        vectors: HashMap::new(),
+        sparse_vector: None,
+        payload: json!({}),
+    };
+    // Only the logs hold this acknowledged write, so a repair must keep it.
+    let db = Db::open(data_dir).unwrap();
+    db.upsert("secure_docs", vec![point("document-2")]).unwrap();
+    drop(db);
+    let assert_repaired = |name: &str| {
+        assert!(verify_tree(verifier, data_dir).is_err(), "{name}");
+        let db = Db::open(data_dir).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let ids = ["document-1".to_string(), "document-2".to_string()];
+        let points = db.get_points("secure_docs", &ids).unwrap();
+        assert_eq!(points.len(), 2, "{name}");
+        drop(db);
+        verify_tree(verifier, data_dir).unwrap_or_else(|error| panic!("{name}: {error}"));
+    };
+    let assert_refused_as = |path: &Path, damaged: Vec<u8>| {
+        let before = fs::read(path).unwrap();
+        fs::write(path, &damaged).unwrap();
+        // Refused by the startup check itself, before any recovery ran.
+        let phases = std::cell::RefCell::new(Vec::new());
+        let opened = Db::open_with_cold_object_store_config_and_phases(data_dir, None, &|phase| {
+            phases.borrow_mut().push(phase.as_str())
+        });
+        assert!(opened.is_err(), "{}", path.display());
+        assert_eq!(phases.into_inner(), ["preflight"], "{}", path.display());
+        assert!(fs::read(path).unwrap() == damaged, "{}", path.display());
+        fs::write(path, before).unwrap();
+    };
+    let assert_refused = |path: &Path, tail: &[u8]| {
+        assert_refused_as(path, [&fs::read(path).unwrap()[..], tail].concat());
+    };
+
+    let root = storage_layout::resolve(data_dir).unwrap().active_root;
+    let partial_header = 64_u32.to_le_bytes();
+    let partial_payload = [&64_u32.to_le_bytes()[..], &[0; 4], b"CHIR"].concat();
+    let plaintext = [
+        &2_u32.to_le_bytes()[..],
+        &crc32fast::hash(b"{}").to_le_bytes(),
+        b"{}",
+    ]
+    .concat();
+    let oversized = [0xff; 8];
+    let bad_crc = [&4_u32.to_le_bytes()[..], &[0; 4], b"CHIR"].concat();
+    let mut damaged_lengths = 0;
+    for wal in [
+        data_dir.join("transactions/journal"),
+        root.join("catalog_wal"),
+        root.join("relational/wal"),
+        root.join("collections/secure_docs/wal"),
+    ] {
+        for tail in [&partial_header[..], &partial_payload] {
+            append(&last_segment(&wal), tail);
+            assert_repaired(&wal.display().to_string());
+        }
+        // A real frame cut anywhere is a crash tail, but a complete frame
+        // whose length field is damaged still holds acknowledged data.
+        let bytes = fs::read(last_segment(&wal)).unwrap();
+        if !bytes.is_empty() {
+            let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize + 8;
+            for cut in [9, 40, 100, len / 2, len - 1] {
+                append(&last_segment(&wal), &bytes[..cut]);
+                assert_repaired(&format!("{} cut {cut}", wal.display()));
+            }
+            damaged_lengths += 1;
+            let mut damaged = fs::read(last_segment(&wal)).unwrap();
+            let past_end = damaged.len() as u32;
+            damaged[..4].copy_from_slice(&past_end.to_le_bytes());
+            assert_refused_as(&last_segment(&wal), damaged);
+        }
+        assert_refused(&last_segment(&wal), &bad_crc);
+        assert_refused(&last_segment(&wal), &plaintext);
+        assert_refused(&last_segment(&wal), &oversized);
+    }
+
+    assert!(damaged_lengths >= 2, "journal and collection hold frames");
+
+    // The same torn bytes in a sealed segment are damage, not a crash tail.
+    let sealed = last_segment(&root.join("collections/secure_docs/wal"));
+    let index: u64 = sealed
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let successor = sealed.with_file_name(format!("{:06}.gdwal", index + 1));
+    fs::write(&successor, []).unwrap();
+    assert_refused(&sealed, &partial_header);
+    fs::remove_file(successor).unwrap();
+
+    // An index build writes plaintext files and encrypts each one when done.
+    let searchers = root.join("collections/secure_docs/searchers");
+    let candidate = searchers.join(".builds/sg-v6-9/candidate");
+    let finished = candidate.join("finished");
+    let staging = searchers.join(".sg-v6-9.tmp-1");
+    for directory in [&candidate, &staging] {
+        fs::create_dir_all(directory).unwrap();
+        fs::write(directory.join("vectors"), b"unfinished").unwrap();
+    }
+    atomic_write_persistent(&finished, FileType::Segment, b"done").unwrap();
+    assert_repaired("index build");
+    assert!(
+        finished.exists(),
+        "a resumable build keeps its finished files"
+    );
+    fs::remove_dir_all(searchers.join(".builds")).unwrap();
+    let installed = fs::read_dir(&searchers)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .unwrap();
+    let foreign = installed.join("foreign");
+    fs::write(&foreign, b"").unwrap();
+    assert_refused(&foreign, b"plaintext in an installed segment");
+    fs::remove_file(foreign).unwrap();
+
+    let audit = chirondb_core::audit::audit_log_path(data_dir);
+    let line = fs::read_to_string(&audit).unwrap();
+    let line = line.lines().last().unwrap().as_bytes().to_vec();
+    for cut in [4, line.len() / 2] {
+        append(&audit, &line[..cut]);
+        assert_repaired("audit log");
+    }
+    assert_refused(&audit, b"CHIRENC1:not base64");
+    chirondb_core::audit::verify_hash_chain(data_dir).unwrap();
+}
+
+fn last_segment(wal: &Path) -> std::path::PathBuf {
+    fs::read_dir(wal)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "gdwal")
+        })
+        .max()
+        .unwrap()
 }
 
 fn assert_encrypted_audit_tail_recovery(parent: &Path) {

@@ -159,7 +159,11 @@ pub(super) fn encrypted_tail_is_truncated(line: &str) -> Result<bool> {
         && line.len() < ENCRYPTED_AUDIT_PREFIX.len()
         && ENCRYPTED_AUDIT_PREFIX.starts_with(line)
     {
-        return encryption::audit_frame_is_truncated(&[], crate::wal::MAX_WAL_RECORD_BYTES);
+        return encryption::frame_is_truncated(
+            &[],
+            FileType::Audit,
+            crate::wal::MAX_WAL_RECORD_BYTES,
+        );
     }
     let Some(envelope) = line.strip_prefix(ENCRYPTED_AUDIT_PREFIX) else {
         return Ok(false);
@@ -192,5 +196,5 @@ pub(super) fn encrypted_tail_is_truncated(line: &str) -> Result<bool> {
             )));
         }
     };
-    encryption::audit_frame_is_truncated(&bytes, crate::wal::MAX_WAL_RECORD_BYTES)
+    encryption::frame_is_truncated(&bytes, FileType::Audit, crate::wal::MAX_WAL_RECORD_BYTES)
 }

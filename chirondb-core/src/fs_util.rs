@@ -11,21 +11,23 @@ use crate::error::Result;
 
 /// Only the reserved sibling names emitted by `temporary_sibling` and the WAL
 /// base publisher are disposable. Callers must hold the data-directory lease.
-pub(crate) fn cleanup_atomic_temps(root: &Path) -> Result<()> {
+pub(crate) fn cleanup_atomic_temps(root: &Path, inside_bundles: bool) -> Result<()> {
     if !root.try_exists()? {
         return Ok(());
     }
     // These immutable bundles bind their own file inventory. A factory-shaped
     // name inside one may be part of that inventory; leave validation and
     // reclamation to its owner instead of changing it before verification.
-    if [
-        "manifest.gdx",
-        "backup.manifest",
-        "journal.manifest",
-        "wal.manifest.json",
-    ]
-    .iter()
-    .any(|name| root.join(name).exists())
+    // The encryption migration is that owner: it rewrites every bundle.
+    if !inside_bundles
+        && [
+            "manifest.gdx",
+            "backup.manifest",
+            "journal.manifest",
+            "wal.manifest.json",
+        ]
+        .iter()
+        .any(|name| root.join(name).exists())
     {
         return Ok(());
     }
@@ -66,7 +68,7 @@ pub(crate) fn cleanup_atomic_temps(root: &Path) -> Result<()> {
             }
             durable_remove_file(&path)?;
         } else if kind.is_dir() {
-            cleanup_atomic_temps(&path)?;
+            cleanup_atomic_temps(&path, inside_bundles)?;
         }
     }
     Ok(())

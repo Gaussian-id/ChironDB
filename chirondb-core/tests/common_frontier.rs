@@ -615,6 +615,27 @@ fn physical_sigkill_publication_boundaries_keep_complete_roots() {
         }
         process.kill().unwrap();
         assert_eq!(process.wait().unwrap().signal(), Some(9));
+        // A kill during the copy leaves a staged file only half written.
+        let staged = ["common-frontier", "generations"]
+            .iter()
+            .flat_map(|directory| std::fs::read_dir(temp.path().join("live").join(directory)))
+            .flatten()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.to_string_lossy().ends_with("staging"));
+        assert_eq!(
+            staged.is_some(),
+            point.ends_with("after_stage_sync") || point.ends_with("before_root_publish"),
+            "{point}"
+        );
+        if let Some(staged) = staged {
+            let content = staged.join("content");
+            let content = if content.is_dir() { content } else { staged };
+            let file = std::fs::File::options()
+                .write(true)
+                .open(content.join("catalog.json"))
+                .unwrap();
+            file.set_len(file.metadata().unwrap().len() / 2).unwrap();
+        }
         if !recover {
             child(temp.path(), "migrate");
             child(temp.path(), "suffix");

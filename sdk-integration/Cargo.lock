@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "chirondb"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "chirondb-core"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -517,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "chirondb-types"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "serde",
  "serde_json",

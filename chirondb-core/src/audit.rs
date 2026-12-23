@@ -1799,7 +1799,7 @@ fn scan_verified_from(
     Ok((expected_prev, expected_sequence - 1))
 }
 
-fn repair_active_tail(root: &Path) -> Result<()> {
+pub(crate) fn repair_active_tail(root: &Path) -> Result<()> {
     let path = audit_log_path(root);
     if !path.try_exists()? {
         return Ok(());

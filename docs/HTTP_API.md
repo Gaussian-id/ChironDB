@@ -396,8 +396,8 @@ again after the update. A statement that would affect one row twice is rejected
 atomically (PostgreSQL SQLSTATE `21000` on PostgreSQL wire). SELECT, UPDATE,
 and DELETE predicates support comparisons, `AND`/`OR`/`NOT`, `IS NULL`,
 `IN`/`NOT IN`, `BETWEEN`/`NOT BETWEEN`, and bare BOOLEAN columns with SQL
-three-valued logic. CHECK constraints use the same NULL rules. SELECT also supports bounded
-`INNER/LEFT` equijoins, projection, `SELECT DISTINCT`, `GROUP BY`, `HAVING`, `COUNT`, `SUM`,
+three-valued logic. CHECK constraints use the same NULL rules. SELECT also supports
+`INNER`, `LEFT`, `RIGHT`, `FULL OUTER` and `CROSS` joins, projection, `SELECT DISTINCT`, `GROUP BY`, `HAVING`, `COUNT`, `SUM`,
 `AVG`, `MIN`, `MAX`, `ORDER BY`, `LIMIT/OFFSET`, and `EXPLAIN`. `GROUP BY`
 accepts columns, computed expressions, output aliases (`GROUP BY minute`) and
 one-based output positions (`GROUP BY 1, 2`). As in PostgreSQL, a name that is
@@ -406,9 +406,35 @@ keeps the first row of each key in `ORDER BY` order. Its keys must be columns,
 and they must lead the `ORDER BY`. Aggregates
 ignore NULL except `COUNT(*)`; an ungrouped aggregate over no rows returns one
 row with count zero and the other aggregates NULL. Integer `SUM` rejects on
-64-bit overflow and `AVG` returns double precision. `ORDER BY` accepts source
-columns, output aliases, and one-based output positions such as `ORDER BY 2
-DESC`; zero and positions beyond the select list are rejected.
+64-bit overflow and integer `AVG` returns double precision. `SUM` and `AVG`
+over `NUMERIC` are exact decimals: a sum keeps the column's scale, an average
+has at least 16 decimal places, and a total beyond 38 digits is an error.
+`ORDER BY` accepts source columns, output aliases (also of computed columns),
+and one-based output positions such as `ORDER BY 2 DESC`; zero and positions
+beyond the select list are rejected.
+
+A join's `ON` takes any conditions, for example the NULL-safe form
+`ON COALESCE(a.x, '') = COALESCE(b.x, '') AND (a.x IS NULL) = (b.x IS NULL)`.
+Equalities between the two sides, on columns or expressions, are hashed; a
+join without one compares every pair of rows. The first source in `FROM` is streamed and every joined source is held
+in memory with only the columns the query names, so put the largest table
+first. The memory a query may hold follows the resource profile; a query that
+needs more returns `resource_exhausted`. Aggregates over a join are computed
+while it streams, so its row count is not limited. `USING`, `NATURAL`
+and subqueries in `ON` are not supported.
+
+`FROM (SELECT ...) alias` and `alias (col, ...)` are supported and evaluated
+like a CTE. `LATERAL` is not.
+
+Window functions are accepted in the select list and in `ORDER BY`:
+`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`,
+`COUNT`, `SUM`, `AVG`, `MIN` and `MAX`, with `PARTITION BY`, `ORDER BY`, a
+`WINDOW` clause, and `ROWS` or `RANGE` frames. `RANGE` takes only `UNBOUNDED`
+and `CURRENT ROW` bounds. The rows a window reads, after `WHERE` and `GROUP
+BY`, are limited to 100,000 and to the query's memory. To filter on a window's
+result, use a derived table: `SELECT ... FROM (SELECT ..., RANK() OVER (...)
+AS r FROM t) x WHERE x.r <= 5`. `DISTINCT` and `FILTER` inside a window call,
+`GROUPS` frames, `EXCLUDE` and `NTH_VALUE` are not supported.
 Read-only query composition supports non-recursive CTEs, uncorrelated scalar
 subqueries, `EXISTS`/`NOT EXISTS`, and `IN`/`NOT IN` subqueries. CTEs are
 materialized inside the statement snapshot; chained CTEs may reference earlier
@@ -425,18 +451,28 @@ aggregates:
 - text: `lower`, `upper`, `length`/`char_length`, `octet_length`,
   `substr`/`substring` (including `SUBSTRING(x FROM n FOR m)`), `left`, `right`,
   `trim`/`btrim`/`ltrim`/`rtrim` (including `TRIM(LEADING ... FROM x)`),
-  `replace`, `concat` and `||`;
+  `replace`, `concat`, `||`, `strpos`, `POSITION(x IN y)` and `reverse`;
 - NULL handling: `COALESCE`, `NULLIF`, `GREATEST`, `LEAST`, `IS [NOT] NULL`;
 - `CASE WHEN ... THEN ... ELSE ... END` and the simple `CASE x WHEN ...` form;
 - time: `time_bucket('<n> <unit>', ts)` as in TimescaleDB. It returns the
   start of the bucket containing `ts`, with buckets aligned to Monday
-  2000-01-03 00:00 UTC. Widths use fixed units, from microseconds to weeks;
-  month and year widths are rejected. `TIMESTAMPTZ` literals and text
+  2000-01-03 00:00 UTC. Widths use fixed units, from microseconds to weeks, or
+  months, quarters and years, aligned to 2000-01-01. `TIMESTAMPTZ` literals and text
   parameters accept RFC 3339 (`2016-01-01T08:00:00Z`). They also accept
   PostgreSQL's text form (`2016-01-01 08:00:00 +0000`,
   `2016-01-01 15:00:00+07`), which is converted to UTC;
+- calendar: `DATE_TRUNC` from second to year (weeks start on Monday);
+  `EXTRACT(field FROM x)` and `DATE_PART` for year, quarter, month, week, day,
+  dow, isodow, doy, hour, minute, second and epoch; `x + INTERVAL '1 month'`,
+  `x - '7 days'::interval` with whole numbers from seconds to years; `TO_CHAR`
+  with `YYYY`, `Q`, `MM`, `Month`, `Mon`, `IW`, `DDD`, `DD`, `Day`, `Dy`,
+  `HH24`, `MI` and `SS`. All of it is in UTC. `DATE_TRUNC` and interval
+  arithmetic return `TIMESTAMPTZ`, also for a `DATE`. A `DATE` compares and
+  joins with a `TIMESTAMPTZ` as its midnight;
 - arithmetic `+ - * / %` (integer overflow and division by zero are errors;
-  integer meets float as float), `abs`, unary minus;
+  integer meets float as float, integer meets `NUMERIC` as `NUMERIC`), `abs`,
+  unary minus, `ROUND(x)`, `ROUND(x, n)`, `FLOOR`, `CEIL`;
+- `CAST(x AS type)` and `x::type` on columns and expressions;
 - `[NOT] LIKE` / `[NOT] ILIKE` with `%`, `_` and `ESCAPE` (backslash by
   default, `ESCAPE ''` disables it), including computed patterns such as
   `LIKE '%' || $1 || '%'`;
@@ -452,7 +488,8 @@ uncorrelated scalar subquery once at the statement snapshot. `UPDATE` and
 subqueries, including bounded batches such as
 `DELETE FROM chunk WHERE id IN (SELECT id FROM chunk WHERE kb = $1 LIMIT 500)`.
 On protected tables a column read by an assignment or expression needs `Read`
-on that column. `CURRENT_TIMESTAMP` and JSON path functions are not provided;
+on that column. `CURRENT_DATE`, `NOW()`, `DATE '...'` literals, the difference of
+two dates, and JSON path functions are not provided;
 pass timestamps and JSON values as parameters.
 
 `POST /v1/sql?budget_ms=N` (and `.../sql/transactions/{handle}/execute?budget_ms=N`)
@@ -538,10 +575,11 @@ Integer columns may declare `GENERATED BY DEFAULT AS IDENTITY` or `GENERATED
 ALWAYS AS IDENTITY`. Omitted identity values come from the durable hidden row
 frontier and work with `RETURNING`; ALWAYS rejects explicit values. Custom sequence
 options, standalone sequences, and identity alteration remain outside this preview.
-Literal and parameter expressions accept `CAST(expr AS type)` and PostgreSQL
-`expr::type` when source and destination use the same storage family (integer,
-floating point, or text/varchar). Bounds are checked against both the cast target
-and destination column. The complete PostgreSQL conversion matrix is not yet implemented.
+In `INSERT` values, defaults and CHECK constraints, literal and parameter
+expressions accept `CAST(expr AS type)` and PostgreSQL `expr::type` when source and
+destination use the same storage family (integer, floating point, or text/varchar).
+Bounds are checked against both the cast target and destination column. Queries also
+cast columns and expressions between numbers, text, booleans, dates and timestamps.
 
 Interactive transactions use opaque, owner-bound handles:
 
@@ -627,8 +665,7 @@ values and returns `resource_exhausted` rather than growing without limit.
 
 Unsupported syntax is rejected before commit. `DISTINCT ON` over expressions or
 aggregates, `FILTER`,
-window/ordered aggregates, HAVING expressions outside projected group or
-aggregate outputs, expression evaluation beyond the listed predicate and
+ordered aggregates, `BETWEEN` and `IN` in HAVING, expression evaluation beyond the listed predicate and
 upsert-expression subsets, tuple assignment in `DO UPDATE`, correlated/recursive
 query composition, cross-family column conversion, and `ALTER COLUMN TYPE ... USING`
 remain incomplete. Atomic row+vector+graph mutation is available through the bounded ChironQL

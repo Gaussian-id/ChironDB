@@ -407,8 +407,8 @@ impl MaintenanceGuard {
         })
     }
 
-    fn latch(&mut self) {
-        self.release_on_drop = false;
+    fn latch(&mut self, latched: bool) {
+        self.release_on_drop = !latched;
     }
 }
 
@@ -3117,6 +3117,12 @@ impl Db {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Hold back every write until restart, or allow them again.
+    fn latch_restore(&self, guard: &mut MaintenanceGuard, latched: bool) {
+        guard.latch(latched);
+        self.transaction_journal.refuse_commits(latched);
     }
 
     fn mark_durability_degraded(&self, operation: &'static str, error: &GaussError) {
@@ -9309,7 +9315,7 @@ impl Db {
                 if let Err(rollback_error) =
                     rollback_restore_generation(&root, &staging, &backup, &journal_parent)
                 {
-                    maintenance_guard.latch();
+                    self.latch_restore(&mut maintenance_guard, true);
                     self.mark_durability_degraded("restore_rollback", &rollback_error);
                     return Err(GaussError::WalCorruption {
                         path: journal_parent
@@ -9340,7 +9346,7 @@ impl Db {
                 if let Err(rollback_error) =
                     rollback_restore_generation(&root, &staging, &backup, &journal_parent)
                 {
-                    maintenance_guard.latch();
+                    self.latch_restore(&mut maintenance_guard, true);
                     self.mark_durability_degraded(
                         "restore_control_reload_rollback",
                         &rollback_error,
@@ -9360,7 +9366,7 @@ impl Db {
                     .reload_after_root_swap(&self.data_dir)
                     .and_then(|()| self.audit_writer.reload_after_root_swap(&self.data_dir));
                 if let Err(rollback_reload) = rollback_reload {
-                    maintenance_guard.latch();
+                    self.latch_restore(&mut maintenance_guard, true);
                     self.mark_durability_degraded(
                         "restore_control_rollback_reload",
                         &rollback_reload,
@@ -9678,6 +9684,10 @@ impl Db {
         }
 
         fs::rename(&staging, &destination)?;
+        // From here the next start may install the restored generation and drop
+        // the previous one, so no write may follow a restore that is neither
+        // finished nor undone.
+        self.latch_restore(&mut maintenance_guard, true);
         sync_directory(&generations)?;
         restore_journal::write(&self.data_dir, &journal.with_phase(RestorePhase::OldMoved))?;
         #[cfg(feature = "fault-injection")]
@@ -9688,8 +9698,13 @@ impl Db {
         crate::failpoint::check("restore.before_current_switch")?;
         if let Err(error) = crate::storage_layout::switch_current(&self.data_dir, &next_generation)
         {
-            let _ = durable_remove_dir_all(&destination);
-            let _ = restore_journal::remove(&self.data_dir);
+            // The failed switch may still have replaced CURRENT.
+            if crate::storage_layout::switch_current(&self.data_dir, previous_generation)
+                .and_then(|()| discard_installed_generation(&self.data_dir, &journal))
+                .is_ok()
+            {
+                self.latch_restore(&mut maintenance_guard, false);
+            }
             return Err(error);
         }
         crate::failpoint::check("restore.after_current_switch")?;
@@ -9711,16 +9726,12 @@ impl Db {
                     message: "installed restore catalog WAL was not checkpointed".to_string(),
                 };
                 crate::storage_layout::switch_current(&self.data_dir, previous_generation)?;
-                let _ = durable_remove_dir_all(&destination);
-                let _ = restore_journal::remove(&self.data_dir);
-                maintenance_guard.latch();
+                let _ = discard_installed_generation(&self.data_dir, &journal);
                 return Err(error);
             }
             Err(error) => {
                 crate::storage_layout::switch_current(&self.data_dir, previous_generation)?;
-                let _ = durable_remove_dir_all(&destination);
-                let _ = restore_journal::remove(&self.data_dir);
-                maintenance_guard.latch();
+                let _ = discard_installed_generation(&self.data_dir, &journal);
                 return Err(error);
             }
         };
@@ -9735,7 +9746,6 @@ impl Db {
                     if let Err(rollback) =
                         crate::storage_layout::switch_current(&self.data_dir, previous_generation)
                     {
-                        maintenance_guard.latch();
                         self.mark_durability_degraded("restore_sql_rollback", &rollback);
                         return Err(GaussError::WalCorruption {
                             path: self.data_dir.display().to_string(),
@@ -9744,8 +9754,9 @@ impl Db {
                             ),
                         });
                     }
-                    let _ = durable_remove_dir_all(&destination);
-                    let _ = restore_journal::remove(&self.data_dir);
+                    if discard_installed_generation(&self.data_dir, &journal).is_ok() {
+                        self.latch_restore(&mut maintenance_guard, false);
+                    }
                     return Err(error);
                 }
             };
@@ -9768,7 +9779,9 @@ impl Db {
         drop(old_collections);
         drop(old_catalog_wal);
 
+        crate::failpoint::check("restore.before_journal_remove")?;
         restore_journal::remove(&self.data_dir)?;
+        self.latch_restore(&mut maintenance_guard, false);
         let previous_root = generations.join(previous_generation);
         if let Err(error) = durable_remove_dir_all(&previous_root) {
             self.mark_durability_degraded("restore_generation_cleanup", &error);
@@ -13970,10 +13983,67 @@ fn audit_context(scope: &crate::tenant::TenantScope) -> audit::AuditContext {
     }
 }
 
+/// Drop the copy of a restore that was killed before it was published. The copy
+/// can hold half-written files, so this runs before the encrypted-tree check.
+fn roll_back_unpublished_generation_restore(data_dir: &Path) -> Result<()> {
+    let Some(journal) = restore_journal::read(data_dir)? else {
+        return Ok(());
+    };
+    let generations = data_dir.join(crate::storage_layout::GENERATIONS_DIR);
+    let published = journal
+        .installed_name
+        .as_ref()
+        .is_none_or(|name| generations.join(name).exists());
+    if journal.phase != RestorePhase::Prepared || published {
+        return Ok(());
+    }
+    let current = crate::storage_layout::resolve(data_dir)?.generation;
+    if current.as_deref() != Some(&journal.backup_name)
+        || !generations.join(&journal.backup_name).is_dir()
+    {
+        return Err(GaussError::WalCorruption {
+            path: data_dir
+                .join(restore_journal::RESTORE_JOURNAL_FILE)
+                .display()
+                .to_string(),
+            message: "prepared generation restore has no recoverable previous generation"
+                .to_string(),
+        });
+    }
+    let staging = generations.join(&journal.staging_name);
+    if staging.exists() {
+        crate::failpoint::check("restore.before_rollback_delete")?;
+        durable_remove_dir_all(&staging)?;
+    }
+    restore_journal::remove(data_dir)?;
+    tracing::warn!(
+        data_dir = %data_dir.display(),
+        "rolled back interrupted generation restore before publish"
+    );
+    Ok(())
+}
+
+/// Delete a restored generation after CURRENT went back to the one before it.
+/// It first returns to its unpublished name: a start after a kill halfway must
+/// not install a partly deleted generation and drop the good one.
+fn discard_installed_generation(data_dir: &Path, journal: &RestoreJournal) -> Result<()> {
+    let generations = data_dir.join(crate::storage_layout::GENERATIONS_DIR);
+    let staging = generations.join(&journal.staging_name);
+    if staging.exists() {
+        durable_remove_dir_all(&staging)?;
+    }
+    restore_journal::write(data_dir, &journal.with_phase(RestorePhase::Prepared))?;
+    if let Some(installed) = &journal.installed_name {
+        durable_rename(&generations.join(installed), &staging)?;
+    }
+    roll_back_unpublished_generation_restore(data_dir)
+}
+
 fn recover_interrupted_generation_restore(
     data_dir: &Path,
     cold_object_store: Option<&ColdObjectStoreConfig>,
 ) -> Result<()> {
+    roll_back_unpublished_generation_restore(data_dir)?;
     let Some(journal) = restore_journal::read(data_dir)? else {
         return Ok(());
     };
@@ -14004,28 +14074,6 @@ fn recover_interrupted_generation_restore(
     let destination = generations.join(next_generation);
     let previous = generations.join(previous_generation);
     let current = crate::storage_layout::resolve(data_dir)?.generation;
-
-    if journal.phase == RestorePhase::Prepared && !destination.exists() {
-        if current.as_deref() != Some(previous_generation) || !previous.is_dir() {
-            return Err(GaussError::WalCorruption {
-                path: data_dir
-                    .join(restore_journal::RESTORE_JOURNAL_FILE)
-                    .display()
-                    .to_string(),
-                message: "prepared generation restore has no recoverable previous generation"
-                    .to_string(),
-            });
-        }
-        if staging.exists() {
-            durable_remove_dir_all(&staging)?;
-        }
-        restore_journal::remove(data_dir)?;
-        tracing::warn!(
-            data_dir = %data_dir.display(),
-            "rolled back interrupted generation restore before publish"
-        );
-        return Ok(());
-    }
 
     if !destination.is_dir() || !previous.is_dir() {
         return Err(GaussError::WalCorruption {
@@ -14058,11 +14106,7 @@ fn recover_interrupted_generation_restore(
         Ok(loaded) => {
             drop(loaded);
             crate::storage_layout::switch_current(data_dir, previous_generation)?;
-            durable_remove_dir_all(&destination)?;
-            if staging.exists() {
-                durable_remove_dir_all(&staging)?;
-            }
-            restore_journal::remove(data_dir)?;
+            discard_installed_generation(data_dir, &journal)?;
             tracing::error!(
                 data_dir = %data_dir.display(),
                 "rolled back generation restore whose catalog checkpoint was incomplete"
@@ -14071,11 +14115,7 @@ fn recover_interrupted_generation_restore(
         }
         Err(error) => {
             crate::storage_layout::switch_current(data_dir, previous_generation)?;
-            durable_remove_dir_all(&destination)?;
-            if staging.exists() {
-                durable_remove_dir_all(&staging)?;
-            }
-            restore_journal::remove(data_dir)?;
+            discard_installed_generation(data_dir, &journal)?;
             tracing::error!(%error, data_dir = %data_dir.display(), "rolled back invalid installed generation restore");
             return Ok(());
         }
@@ -16539,7 +16579,7 @@ mod tests {
         let maintenance = Arc::new(AtomicBool::new(false));
         {
             let mut guard = super::MaintenanceGuard::enter(Arc::clone(&maintenance)).unwrap();
-            guard.latch();
+            guard.latch(true);
         }
         assert!(maintenance.load(Ordering::Acquire));
         assert!(super::MaintenanceGuard::enter(maintenance).is_err());
