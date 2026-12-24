@@ -22,11 +22,11 @@ impl Incarnations {
             disk: DiskMap::new(parent)?,
         })
     }
-    fn retired(&self, name: &str, sequence: u64) -> Result<bool> {
+    fn newest(&self, name: &str) -> Result<Option<Owned<Incarnation>>> {
         let prefix = incarnation_key(name, None)?;
         let mut cursor = self.disk.prefix_cursor(&prefix)?;
         let Some(record) = cursor.next().transpose()? else {
-            return Ok(false);
+            return Ok(None);
         };
         let incarnation = record.decode::<Incarnation>()?;
         if record.key() != incarnation_key(name, Some(incarnation.sequence))?.as_slice() {
@@ -35,7 +35,12 @@ impl Incarnations {
                 message: "catalog incarnation binding changed".into(),
             });
         }
-        Ok(!incarnation.created || sequence < incarnation.sequence)
+        Ok(Some(incarnation))
+    }
+    fn retired(&self, name: &str, sequence: u64) -> Result<bool> {
+        Ok(self
+            .newest(name)?
+            .is_some_and(|newest| !newest.created || sequence < newest.sequence))
     }
 }
 fn incarnation_key(name: &str, sequence: Option<u64>) -> Result<Owned<Vec<u8>>> {
@@ -143,12 +148,23 @@ pub(super) fn recover_transaction_storage_projections_after(
         frontier,
         skip,
         |decision| {
+            // A drop excludes writers, so a write after it means that a restore
+            // brought the collection back; its files are then in place.
             if let TransactionTarget::Collection { name } = decision.target
-                && incarnations.retired(name, decision.commit_sequence)?
+                && let Some(newest) = incarnations.newest(name)?
+                && (decision.commit_sequence < newest.sequence
+                    || (!newest.created && !collection_dir(root, name).join("wal").exists()))
             {
                 if !decision.storage_projected {
                     journal.mark_projected(decision.transaction_id, ProjectionKind::Storage)?;
                 }
+                return Ok(false);
+            }
+            // A restore can remove a collection without a catalog decision.
+            // Preflight already requires the WAL of every catalog collection.
+            if decision.storage_projected
+                && matches!(decision.target, TransactionTarget::Collection { .. })
+            {
                 return Ok(false);
             }
             // Preserve the existing missing-store check, even for a completed

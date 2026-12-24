@@ -34,10 +34,8 @@ pub(super) fn open_installed(db: &Db, content: &Path) -> Result<Arc<crate::Relat
     Ok(engine)
 }
 
-/// Installation decisions and consumed keys outlive a content rollback. The
-/// lifecycle gate and checkpoint pause freeze this control copy before a flat
-/// root swap; generation restores already keep control at the installation.
-pub(super) fn preserve_journal(db: &Db, staging: &Path) -> Result<()> {
+/// The next start would apply an unfinished commit to the restored data.
+pub(super) fn ensure_commits_applied(db: &Db) -> Result<()> {
     if db
         .transaction_journal
         .completed_commit_frontier()?
@@ -47,6 +45,14 @@ pub(super) fn preserve_journal(db: &Db, staging: &Path) -> Result<()> {
             "restore has unfinished commit projections".into(),
         ));
     }
+    Ok(())
+}
+
+/// Installation decisions and consumed keys outlive a content rollback. The
+/// lifecycle gate and checkpoint pause freeze this control copy before a flat
+/// root swap; generation restores already keep control at the installation.
+pub(super) fn preserve_journal(db: &Db, staging: &Path) -> Result<()> {
+    ensure_commits_applied(db)?;
     let mut memory = crate::relational::wal_decode::MetadataCharge::default();
     memory.prepare(
         (db.data_dir.as_os_str().len() as u64 + staging.as_os_str().len() as u64)
