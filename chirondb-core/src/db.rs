@@ -7199,9 +7199,11 @@ impl Db {
     }
 
     fn seal_graph_wal_prefix(&self, collection_name: &str) -> Result<()> {
-        let _lifecycle = self.lifecycle_gate.read();
+        // Compaction already holds both locks. A plain second read waits behind
+        // a restore that in turn waits for the compaction.
+        let _lifecycle = self.lifecycle_gate.read_recursive();
         self.ensure_storage_mutations_available()?;
-        let _admission = self.maintenance_barrier.read();
+        let _admission = self.maintenance_barrier.read_recursive();
         self.ensure_collection_cold_materialized_scope(
             collection_name,
             ColdMaterializeScope::Full,
@@ -9045,7 +9047,7 @@ impl Db {
                 &previous_generation,
             );
         }
-        let _maintenance = self.maintenance_barrier.write();
+        let barrier = self.maintenance_barrier.write();
         let audit_operation = self.audit_operation("restore", None)?;
         let mut operation_metrics = OperationGuard::start("restore");
         let source = source.as_ref();
@@ -9103,6 +9105,7 @@ impl Db {
         let prepared = (|| -> Result<_> {
             fs::create_dir_all(&staging)?;
             copy_dir_contents(source, &staging)?;
+            crate::failpoint::check("restore.after_snapshot_copy")?;
             snapshot_control::validate_transactions(&staging)?;
             GraphIdentityStore::discard_imported_from(&staging)?;
             sync_tree(&staging)?;
@@ -9243,7 +9246,11 @@ impl Db {
                 return Err(error);
             }
         };
+        // A writer holds the lifecycle gate while it waits for the barrier, so
+        // let waiting writers finish and take both locks in their order.
+        drop(barrier);
         let _lifecycle = self.lifecycle_gate.write();
+        let _barrier = self.maintenance_barrier.write();
         // Declared after the lifecycle guard so ordinary exits clear
         // maintenance before queued operations can acquire the shared gate.
         let mut maintenance_guard = maintenance_guard;
@@ -9465,7 +9472,7 @@ impl Db {
         wal_restore_object_store: Option<&ColdObjectStoreConfig>,
         previous_generation: &str,
     ) -> Result<()> {
-        let _maintenance = self.maintenance_barrier.write();
+        let barrier = self.maintenance_barrier.write();
         let audit_operation = self.audit_operation("restore", None)?;
         let mut operation_metrics = OperationGuard::start("restore");
         let (_, cold_object_store) = {
@@ -9473,6 +9480,11 @@ impl Db {
             (inner.root.clone(), inner.cold_object_store.clone())
         };
         self.ensure_storage_mutations_available()?;
+        if self.active_generation().as_deref() != Some(previous_generation) {
+            return Err(GaussError::ResourceExhausted(
+                "another restore finished first; start this restore again".into(),
+            ));
+        }
         reject_storage_path_overlap("restore source", source, &self.data_dir)?;
         if let Some(archive_dir) = wal_restore_archive_dir {
             reject_storage_path_overlap(
@@ -9656,7 +9668,11 @@ impl Db {
         };
 
         let maintenance_guard = MaintenanceGuard::enter(Arc::clone(&self.maintenance))?;
+        // A writer holds the lifecycle gate while it waits for the barrier, so
+        // let waiting writers finish and take both locks in their order.
+        drop(barrier);
         let _lifecycle = self.lifecycle_gate.write();
+        let _barrier = self.maintenance_barrier.write();
         let mut maintenance_guard = maintenance_guard;
         let _relational_pause = match self
             .relational
@@ -9672,11 +9688,12 @@ impl Db {
             }
         };
         self.wal_flusher.quiesce();
-        self.wait_for_storage_idle()?;
-        self.flush_wals()?;
-
-        if let Err(error) =
-            restore_control::validate_staging(self, &staging).and_then(|()| sync_tree(&staging))
+        if let Err(error) = self
+            .wait_for_storage_idle()
+            .and_then(|()| self.flush_wals())
+            .and_then(|()| restore_control::ensure_commits_applied(self))
+            .and_then(|()| restore_control::validate_staging(self, &staging))
+            .and_then(|()| sync_tree(&staging))
         {
             let _ = durable_remove_dir_all(&staging);
             let _ = restore_journal::remove(&self.data_dir);
@@ -9902,8 +9919,8 @@ impl Db {
 
     /// Apply a replicated upsert WITHOUT writing to the local WAL.
     pub fn upsert_replicated(&self, collection_name: &str, point: Point) -> Result<()> {
-        let _admission = self.maintenance_barrier.read();
         let _lifecycle = self.lifecycle_gate.read();
+        let _admission = self.maintenance_barrier.read();
         self.ensure_storage_mutations_available()?;
         let coll = self.get_coll(collection_name)?;
         let mut collection = coll.write();
@@ -9971,8 +9988,8 @@ impl Db {
 
     /// Apply a replicated delete WITHOUT writing to the local WAL.
     pub fn delete_replicated(&self, collection_name: &str, id: &str) -> Result<()> {
-        let _admission = self.maintenance_barrier.read();
         let _lifecycle = self.lifecycle_gate.read();
+        let _admission = self.maintenance_barrier.read();
         self.ensure_storage_mutations_available()?;
         let coll = self.get_coll(collection_name)?;
         let mut collection = coll.write();

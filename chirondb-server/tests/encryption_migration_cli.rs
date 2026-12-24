@@ -20,7 +20,7 @@ fn migrate(data: &Path, keyring: &Path, failpoint: Option<&str>) -> std::process
 
 #[test]
 fn a_killed_encryption_migration_finishes_when_the_command_runs_again() {
-    for boundary in [
+    let boundaries = [
         "migration.after_copy_journal",
         "migration.after_copy",
         "migration.after_encrypted_sync",
@@ -31,10 +31,13 @@ fn a_killed_encryption_migration_finishes_when_the_command_runs_again() {
         "migration.after_journal_publish",
         "migration.before_journal_delete",
         "migration.before_finish",
-    ] {
+    ];
+    for (boundary, generation) in boundaries.iter().flat_map(|b| [(*b, true), (*b, false)]) {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("data");
-        storage_layout::initialize_empty(&data).unwrap();
+        if generation {
+            storage_layout::initialize_empty(&data).unwrap();
+        }
         let db = Db::open(&data).unwrap();
         for sql in [
             "CREATE TABLE documents (id BIGINT PRIMARY KEY)",
@@ -64,17 +67,24 @@ fn a_killed_encryption_migration_finishes_when_the_command_runs_again() {
         }
 
         let killed = migrate(&data, &keyring, Some(boundary));
-        assert_eq!(killed.status.code(), Some(86), "{boundary}");
+        assert_eq!(
+            killed.status.code(),
+            Some(86),
+            "{boundary} generation={generation}"
+        );
         let resumed = migrate(&data, &keyring, None);
         assert!(
             resumed.status.success(),
-            "{boundary}: {}",
+            "{boundary} generation={generation}: {}",
             String::from_utf8_lossy(&resumed.stderr)
         );
         assert!(
             !data.join(".generation-migration.json").exists(),
-            "{boundary}"
+            "{boundary} generation={generation}"
         );
-        assert!(data.join("transactions/journal").is_dir(), "{boundary}");
+        assert!(
+            data.join("transactions/journal").is_dir(),
+            "{boundary} generation={generation}"
+        );
     }
 }

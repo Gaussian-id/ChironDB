@@ -87,6 +87,8 @@ fn pause_for_parent(name: &str) -> Result<()> {
         GaussError::InvalidRequest("failpoint marker has no parent directory".to_string())
     })?;
     std::fs::create_dir_all(parent)?;
+    // Read before the marker: a test may change the variables once it sees it.
+    let release = std::env::var_os("CHIRONDB_FAILPOINT_RELEASE").map(PathBuf::from);
     let contents = format!("pid={} failpoint={name}\n", std::process::id());
     match OpenOptions::new()
         .create_new(true)
@@ -107,8 +109,6 @@ fn pause_for_parent(name: &str) -> Result<()> {
                 && std::fs::read_to_string(&marker).is_ok_and(|value| value == contents) => {}
         Err(error) => return Err(error.into()),
     }
-
-    let release = std::env::var_os("CHIRONDB_FAILPOINT_RELEASE").map(PathBuf::from);
 
     loop {
         if release.as_ref().is_some_and(|path| path.exists()) {

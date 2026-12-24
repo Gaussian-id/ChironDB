@@ -2024,6 +2024,10 @@ pub fn migrate_plain_tree_in_place(keyring: &Keyring, root: &Path) -> Result<u64
 /// preserves their embedded LSNs and the generation's logical identity.
 pub(crate) fn migrate_plain_generation_in_place(keyring: &Keyring, root: &Path) -> Result<u64> {
     let mut migrated = 0_u64;
+    // Beside the generations are only the files of the older layout, kept for
+    // a rollback. The server never appends to them, so wrap their WALs whole.
+    let generations = root.join(crate::storage_layout::GENERATIONS_DIR);
+    let older_layout = |path: &Path| generations.is_dir() && !path.starts_with(&generations);
     walk_files(root, &mut |path| {
         let bytes = fs::read(path)?;
         match classify_persisted_file(path, &bytes)? {
@@ -2032,7 +2036,7 @@ pub(crate) fn migrate_plain_generation_in_place(keyring: &Keyring, root: &Path) 
         }
         if is_audit_log(path) {
             migrate_plain_audit(keyring, path, &bytes)?;
-        } else if is_wal_segment(path) && is_active_wal_segment(path) {
+        } else if is_wal_segment(path) && is_active_wal_segment(path) && !older_layout(path) {
             if !bytes.is_empty() {
                 return Err(GaussError::InvalidRequest(format!(
                     "active WAL {} must be compacted before encryption migration",
