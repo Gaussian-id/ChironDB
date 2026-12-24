@@ -32,7 +32,7 @@ mod checkpoint_prefix;
 mod layout;
 mod ordered;
 mod pinned;
-pub(crate) use checkpoint_prefix::WalPrefix;
+pub(crate) use checkpoint_prefix::{PrefixDigest, WalPrefix};
 pub(crate) use layout::root as layout_root;
 use layout::{WalSegment, WalSegments, all_wal_segments, wal_segments};
 pub(crate) use ordered::OrderedJournalReader;

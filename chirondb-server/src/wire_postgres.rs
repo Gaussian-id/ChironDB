@@ -54,6 +54,8 @@ pub use protected::handle_protected_connection;
 // Admission is HTTP's: a principal may borrow idle global slots beyond its
 // quota, never the last free one, so one client on a small host is not held to
 // a single query while another principal can always still be admitted.
+// A tenant's PostgreSQL requests have a smaller queue than HTTP's, counted on
+// their own: a waiting query keeps its whole message in the shared SQL pool.
 async fn acquire_legacy_pg_work(
     auth: &AuthConfig,
     principal: &Permission,
@@ -65,7 +67,7 @@ async fn acquire_legacy_pg_work(
         }
     };
     tokio::select! {
-        permit = auth.begin_http_work(principal) => {
+        permit = auth.begin_pg_work(principal) => {
             permit.filter(|_| !cancelled.load(Ordering::Acquire))
         }
         () = cancellation => None,

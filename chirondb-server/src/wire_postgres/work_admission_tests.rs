@@ -105,3 +105,110 @@ async fn queued_cancellation_and_overload_keep_durable_audit_events() {
     );
     crate::audit::verify_hash_chain(directory.path()).unwrap();
 }
+
+/// Tenant `a` holds every slot it may borrow and tenant `z` the last one: a
+/// full pool, with 4 cores (5 slots) or 1 core (2 slots).
+async fn full_pool(global: usize) -> (AuthConfig, Vec<crate::auth::WorkPermit>) {
+    let auth = AuthConfig::disabled().with_work_limits(global, 1);
+    let a = Permission::unrestricted_for("a");
+    let mut held = Vec::new();
+    while let Ok(Some(permit)) =
+        tokio::time::timeout(Duration::ZERO, auth.begin_http_work(&a)).await
+    {
+        held.push(permit);
+    }
+    held.push(
+        auth.try_begin_work(&Permission::unrestricted_for("z"))
+            .unwrap(),
+    );
+    (auth, held)
+}
+
+async fn settle() {
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A queued request shows as `Err` under a zero timeout, a refused one as `Ok(None)`.
+fn refused<T>(result: Result<Option<T>, tokio::time::error::Elapsed>) -> bool {
+    matches!(result, Ok(None))
+}
+
+/// A waiting query keeps its whole message in the shared SQL pool, so one
+/// tenant may queue only 8 PostgreSQL requests (4 cores or fewer), while its
+/// HTTP requests and other tenants still queue.
+#[tokio::test]
+async fn native_queue_is_bounded_per_tenant_below_the_http_queue() {
+    for global in [5, 2] {
+        let (auth, _held) = full_pool(global).await;
+        let (a, b) = (
+            Permission::unrestricted_for("a"),
+            Permission::unrestricted_for("b"),
+        );
+        let mut queued = Vec::new();
+        for _ in 0..8 {
+            let (auth, a) = (auth.clone(), a.clone());
+            queued.push(tokio::spawn(async move {
+                acquire_legacy_pg_work(&auth, &a, &AtomicBool::new(false)).await
+            }));
+        }
+        settle().await;
+        let cancelled = AtomicBool::new(false);
+        assert!(
+            refused(
+                tokio::time::timeout(
+                    Duration::ZERO,
+                    acquire_legacy_pg_work(&auth, &a, &cancelled)
+                )
+                .await
+            ),
+            "9th waiting request of one tenant, global {global}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::ZERO, auth.begin_http_work(&a))
+                .await
+                .is_err(),
+            "the same tenant still queues HTTP requests"
+        );
+        assert!(
+            tokio::time::timeout(
+                Duration::ZERO,
+                acquire_legacy_pg_work(&auth, &b, &cancelled)
+            )
+            .await
+            .is_err(),
+            "another tenant still queues native requests"
+        );
+        for task in queued {
+            task.abort();
+        }
+    }
+}
+
+/// HTTP and gRPC Search requests of a tenant do not use up its PostgreSQL queue.
+#[tokio::test]
+async fn waiting_http_requests_do_not_count_against_the_native_queue_bound() {
+    for global in [5, 2] {
+        let (auth, _held) = full_pool(global).await;
+        let a = Permission::unrestricted_for("a");
+        let mut queued = Vec::new();
+        for _ in 0..8 {
+            let (auth, a) = (auth.clone(), a.clone());
+            queued.push(tokio::spawn(async move { auth.begin_http_work(&a).await }));
+        }
+        settle().await;
+        assert!(
+            tokio::time::timeout(
+                Duration::ZERO,
+                acquire_legacy_pg_work(&auth, &a, &AtomicBool::new(false))
+            )
+            .await
+            .is_err(),
+            "a native query still queues behind 8 HTTP requests, global {global}"
+        );
+        for task in queued {
+            task.abort();
+        }
+    }
+}
