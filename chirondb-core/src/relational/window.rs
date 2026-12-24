@@ -5,8 +5,9 @@
 //! projects every expression the windows and the select list need. The window
 //! columns are then computed over its rows, and the select list, DISTINCT,
 //! ORDER BY and LIMIT are applied on top.
-// shortcut: the inner rows are held in memory, so they keep the operator
-// budget and MAX_ROWS_PER_RESULT; spill them if windows over raw rows need more.
+// shortcut: the inner rows are held in memory, within the budget of
+// `charge_query_state`. Without a GROUP BY the inner query also keeps
+// MAX_ROWS_PER_RESULT; spill the rows if windows over raw rows need more.
 use super::*;
 use sqlparser::ast::{
     Function, Ident, NamedWindowDefinition, NamedWindowExpr, OrderByExpr, Select, Visit, Visitor,
@@ -150,6 +151,12 @@ impl<'e> Call<'e> {
                 | "avg"
                 | "min"
                 | "max"
+                | "stddev"
+                | "stddev_samp"
+                | "stddev_pop"
+                | "variance"
+                | "var_samp"
+                | "var_pop"
         ) {
             return Err(unsupported(format!(
                 "window function {name} is outside relational v1"
@@ -592,8 +599,18 @@ impl Window {
         })
     }
 
-    /// One value per row of `rows`, in the order of `rows`.
-    fn evaluate(&self, rows: &[Vec<RelationalValue>]) -> Result<Vec<RelationalValue>> {
+    /// One value per row of `rows`, in the order of `rows`. `charged` is what
+    /// the query holds already; the working memory here ends with the call.
+    fn evaluate(
+        &self,
+        rows: &[Vec<RelationalValue>],
+        mut charged: usize,
+    ) -> Result<Vec<RelationalValue>> {
+        // The place of each row in its partition, and its peers.
+        charge_query_state(
+            &mut charged,
+            rows.len().saturating_mul(3 * std::mem::size_of::<usize>()),
+        )?;
         let mut partitions = BTreeMap::<String, Vec<usize>>::new();
         for (index, row) in rows.iter().enumerate() {
             check_sql_cancelled()?;
@@ -602,10 +619,15 @@ impl Window {
                 .iter()
                 .map(|&column| row[column].clone())
                 .collect::<Vec<_>>();
-            partitions
-                .entry(distinct_row_key(&key))
-                .or_default()
-                .push(index);
+            match partitions.entry(distinct_row_key(&key)) {
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    entry.into_mut().push(index);
+                }
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    charge_query_state(&mut charged, entry.key().len().saturating_add(64))?;
+                    entry.insert(vec![index]);
+                }
+            }
         }
         let mut output = vec![RelationalValue::Null; rows.len()];
         for mut members in partitions.into_values() {
@@ -613,7 +635,7 @@ impl Window {
             members.sort_by(|&left, &right| {
                 compare_query_order(&rows[left], left, &rows[right], right, &self.order)
             });
-            self.fill(rows, &members, &mut output)?;
+            self.fill(rows, &members, &mut output, charged)?;
         }
         Ok(output)
     }
@@ -650,10 +672,11 @@ impl Window {
         rows: &[Vec<RelationalValue>],
         members: &[usize],
         output: &mut [RelationalValue],
+        charged: usize,
     ) -> Result<()> {
         let peers = self.peers(rows, members)?;
         if let Kind::Aggregate(projection) = &self.kind {
-            return self.fill_aggregate(projection, rows, members, &peers, output);
+            return self.fill_aggregate(projection, rows, members, &peers, output, charged);
         }
         let mut dense_rank = 0;
         for (index, &member) in members.iter().enumerate() {
@@ -735,6 +758,7 @@ impl Window {
         members: &[usize],
         peers: &[(usize, usize)],
         output: &mut [RelationalValue],
+        charged: usize,
     ) -> Result<()> {
         let count = members.len();
         let source = &projection.source;
@@ -764,6 +788,10 @@ impl Window {
                 continue;
             }
             if start > 0 && start >= middle {
+                charge_query_state(
+                    &mut charged.clone(),
+                    (end - start).saturating_mul(std::mem::size_of::<Fold>()),
+                )?;
                 suffixes.clear();
                 let mut fold = Fold::default();
                 for &row in members[start..end].iter().rev() {
@@ -828,6 +856,7 @@ struct Fold {
     total: decimal::Total,
     /// The row that holds the MIN or MAX.
     extreme: Option<usize>,
+    spread: spread::Spread,
 }
 
 impl Fold {
@@ -837,7 +866,8 @@ impl Fold {
             | AggregateSource::Sum(index)
             | AggregateSource::Avg(index)
             | AggregateSource::Min(index)
-            | AggregateSource::Max(index) => Ok(*index),
+            | AggregateSource::Max(index)
+            | AggregateSource::Spread(index, _) => Ok(*index),
             _ => Err(invalid("window aggregate requires a column")),
         }
     }
@@ -853,6 +883,7 @@ impl Fold {
                 AggregateSource::Sum(_) => fold.total.add(value)?,
                 AggregateSource::Avg(_) => fold.total.add_for_average(value)?,
                 AggregateSource::Min(_) | AggregateSource::Max(_) => fold.extreme = Some(row),
+                AggregateSource::Spread(..) => fold.spread = spread::Spread::of(value)?,
                 _ => {}
             }
         }
@@ -885,6 +916,7 @@ impl Fold {
             count: self.count + next.count,
             total: merge_totals(self.total, next.total)?,
             extreme,
+            spread: self.spread.merge(next.spread),
         })
     }
 
@@ -901,6 +933,7 @@ impl Fold {
                 self.extreme
                     .map_or(RelationalValue::Null, |row| rows[row][column].clone())
             }
+            AggregateSource::Spread(_, kind) => self.spread.finish(*kind)?,
             _ => RelationalValue::Integer(self.count as i64),
         })
     }
@@ -1124,7 +1157,7 @@ pub(super) fn execute(
     let mut charged = 0;
     for row in &rows {
         check_sql_cancelled()?;
-        charge_query_operator_row(&mut charged, row)?;
+        charge_query_state(&mut charged, kept_row_bytes(row))?;
     }
     let mut leaves = slots
         .into_iter()
@@ -1133,8 +1166,8 @@ pub(super) fn execute(
         .collect::<Vec<Leaf>>();
     for (expression, call) in expressions.iter().zip(&calls) {
         let window = Window::plan(call, &leaves, parameters)?;
-        let values = window.evaluate(&rows)?;
-        charge_query_operator_row(&mut charged, &values)?;
+        let values = window.evaluate(&rows, charged)?;
+        charge_query_state(&mut charged, kept_row_bytes(&values))?;
         for (row, value) in rows.iter_mut().zip(values) {
             row.push(value);
         }
@@ -1196,7 +1229,7 @@ pub(super) fn execute(
         rows: output
             .into_iter()
             .skip(offset)
-            .take(limit.unwrap_or(MAX_ROWS_PER_RESULT))
+            .take(limit.unwrap_or(usize::MAX))
             .map(|mut row| {
                 row.truncate(width);
                 row

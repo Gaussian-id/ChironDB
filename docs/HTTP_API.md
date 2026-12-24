@@ -398,7 +398,7 @@ and DELETE predicates support comparisons, `AND`/`OR`/`NOT`, `IS NULL`,
 `IN`/`NOT IN`, `BETWEEN`/`NOT BETWEEN`, and bare BOOLEAN columns with SQL
 three-valued logic. CHECK constraints use the same NULL rules. SELECT also supports
 `INNER`, `LEFT`, `RIGHT`, `FULL OUTER` and `CROSS` joins, projection, `SELECT DISTINCT`, `GROUP BY`, `HAVING`, `COUNT`, `SUM`,
-`AVG`, `MIN`, `MAX`, `ORDER BY`, `LIMIT/OFFSET`, and `EXPLAIN`. `GROUP BY`
+`AVG`, `MIN`, `MAX`, `STDDEV`, `VARIANCE`, `PERCENTILE_CONT`, `UNION ALL`, `ORDER BY`, `LIMIT/OFFSET`, and `EXPLAIN`. `GROUP BY`
 accepts columns, computed expressions, output aliases (`GROUP BY minute`) and
 one-based output positions (`GROUP BY 1, 2`). As in PostgreSQL, a name that is
 also an input column groups by that column. `SELECT DISTINCT ON (col, ...)`
@@ -409,6 +409,13 @@ row with count zero and the other aggregates NULL. Integer `SUM` rejects on
 64-bit overflow and integer `AVG` returns double precision. `SUM` and `AVG`
 over `NUMERIC` are exact decimals: a sum keeps the column's scale, an average
 has at least 16 decimal places, and a total beyond 38 digits is an error.
+`STDDEV` (`STDDEV_SAMP`), `STDDEV_POP`, `VARIANCE` (`VAR_SAMP`) and `VAR_POP`
+return double precision. `PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x)`
+interpolates like PostgreSQL; the fraction must be a literal from 0 to 1, and
+`DISTINCT` and `OVER` are not accepted with it. Every aggregate takes
+`FILTER (WHERE ...)`. The number of groups is limited by the memory of the
+query, not by a row count; the answer itself has at most 100,000 rows, and a
+longer one is an error, not a shorter answer.
 `ORDER BY` accepts source columns, output aliases (also of computed columns),
 and one-based output positions such as `ORDER BY 2 DESC`; zero and positions
 beyond the select list are rejected.
@@ -426,12 +433,26 @@ and subqueries in `ON` are not supported.
 `FROM (SELECT ...) alias` and `alias (col, ...)` are supported and evaluated
 like a CTE. `LATERAL` is not.
 
+`UNION ALL` joins the rows of two or more queries with the same number of
+columns and compatible types; the first query names the columns. `ORDER BY` and
+`LIMIT` after it apply to the whole result. The queries of a union give
+at most 100,000 rows and 8 MiB together, before `LIMIT`. With `ORDER BY` or `LIMIT`,
+the output columns need different names. `UNION` without `ALL`, `INTERSECT` and `EXCEPT` are not supported.
+
+The schema name `public` is optional: `public.orders` is the table `orders`. An
+output alias in double quotes keeps its upper and lower case
+(`SUM(x) AS "Total"`) when the outermost select list writes it; names without
+quotes come back in lower case. When a CTE has the name of a table, the table
+cannot be read as `public.name` next to it; rename the CTE.
+
 Window functions are accepted in the select list and in `ORDER BY`:
 `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`,
 `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`, with `PARTITION BY`, `ORDER BY`, a
 `WINDOW` clause, and `ROWS` or `RANGE` frames. `RANGE` takes only `UNBOUNDED`
 and `CURRENT ROW` bounds. The rows a window reads, after `WHERE` and `GROUP
-BY`, are limited to 100,000 and to the query's memory. To filter on a window's
+BY`, are limited by the query's memory; without a `GROUP BY` they are also
+limited to 100,000. The `STDDEV` and `VARIANCE` family can be used as window
+functions too. To filter on a window's
 result, use a derived table: `SELECT ... FROM (SELECT ..., RANK() OVER (...)
 AS r FROM t) x WHERE x.r <= 5`. `DISTINCT` and `FILTER` inside a window call,
 `GROUPS` frames, `EXCLUDE` and `NTH_VALUE` are not supported.
@@ -440,7 +461,7 @@ subqueries, `EXISTS`/`NOT EXISTS`, and `IN`/`NOT IN` subqueries. CTEs are
 materialized inside the statement snapshot; chained CTEs may reference earlier
 CTEs. A scalar subquery returns NULL for zero rows and SQLSTATE `21000` over
 PostgreSQL wire when it returns more than one row. Recursive CTEs, correlated
-subqueries, lateral queries, set operations, and data-modifying CTEs remain
+subqueries, lateral queries, set operations other than `UNION ALL`, and data-modifying CTEs remain
 outside the preview. A correlated reference is rejected with a hint to rewrite
 it as `NOT IN (SELECT ...)` or `LEFT JOIN ... WHERE x IS NULL`.
 
@@ -664,8 +685,7 @@ values and returns `resource_exhausted` rather than growing without limit.
 `COUNT(DISTINCT *)` is rejected; callers must name a column.
 
 Unsupported syntax is rejected before commit. `DISTINCT ON` over expressions or
-aggregates, `FILTER`,
-ordered aggregates, `BETWEEN` and `IN` in HAVING, expression evaluation beyond the listed predicate and
+aggregates, ordered aggregates other than `PERCENTILE_CONT`, `BETWEEN` and `IN` in HAVING, expression evaluation beyond the listed predicate and
 upsert-expression subsets, tuple assignment in `DO UPDATE`, correlated/recursive
 query composition, cross-family column conversion, and `ALTER COLUMN TYPE ... USING`
 remain incomplete. Atomic row+vector+graph mutation is available through the bounded ChironQL
@@ -676,7 +696,8 @@ simple/extended-query transaction surface. Its preliminary `pg_catalog` shim
 reports native relational tables and indexes with restart-stable synthetic OIDs
 derived from durable catalog IDs, plus column type/nullability metadata. A
 bounded `information_schema.tables`/`columns` surface is available for Tier-1
-reflection fixtures; complete constraint/default/generated metadata and every
+reflection fixtures, and `table_constraints`/`key_column_usage` list primary,
+unique and foreign keys; complete default/generated metadata and every
 ORM query shape are not yet implemented. Tier-1 ORM compatibility is not yet
 accepted.
 

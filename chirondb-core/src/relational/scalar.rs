@@ -121,11 +121,8 @@ fn is_comparison(operator: &BinaryOperator) -> bool {
 pub(super) fn is_computed(expression: &Expr) -> bool {
     match expression {
         Expr::Function(function) => {
-            let name = function.name.to_string().to_ascii_lowercase();
-            !matches!(
-                name.as_str(),
-                "record_ref" | "count" | "sum" | "avg" | "min" | "max"
-            )
+            !is_aggregate_name(expression)
+                && !function.name.to_string().eq_ignore_ascii_case("record_ref")
         }
         Expr::Case { .. }
         | Expr::Substring { .. }
@@ -292,9 +289,54 @@ fn literal_scale(expression: &Expr) -> Option<u8> {
     }
 }
 
+/// What `expression`, a select-list item of type `data_type`, brings to a
+/// UNION ALL: a bare NULL has no type, and `1.00` is exact, as in PostgreSQL.
+pub(super) fn union_item_type(
+    expression: &Expr,
+    data_type: RelationalType,
+) -> Option<RelationalType> {
+    match expression {
+        Expr::Nested(inner) => union_item_type(inner, data_type),
+        Expr::Value(value) if matches!(value.value, Value::Null) => None,
+        _ if is_float_type(&data_type) => {
+            Some(literal_scale(expression).map_or(data_type, decimal_type))
+        }
+        _ => Some(data_type),
+    }
+}
+
+/// The type that holds a column of two UNION ALL queries; `None` when they do
+/// not match. [`promote`] brings a value of either type to it.
+pub(super) fn union_type(left: &RelationalType, right: &RelationalType) -> Option<RelationalType> {
+    use RelationalType as Type;
+    let number = |data_type| is_float_type(data_type) || numeric_scale(data_type).is_some();
+    let text = |data_type: &Type| matches!(data_type, Type::Text | Type::Varchar { .. });
+    Some(if left == right {
+        left.clone()
+    } else if number(left) && number(right) {
+        match (numeric_scale(left), numeric_scale(right)) {
+            (Some(0), Some(0)) if is_integer_type(left) && is_integer_type(right) => Type::BigInt,
+            (Some(left), Some(right)) => decimal_type(left.max(right)),
+            _ => Type::Float,
+        }
+    } else if text(left) && text(right) {
+        Type::Text
+    } else if matches!(
+        (left, right),
+        (Type::Date, Type::TimestampUtc) | (Type::TimestampUtc, Type::Date)
+    ) {
+        Type::TimestampUtc
+    } else {
+        return None;
+    })
+}
+
 /// `value` in the wider type its context settled on: numbers as PostgreSQL
 /// promotes them, or a DATE among timestamps.
-fn promote(value: RelationalValue, data_type: Option<&RelationalType>) -> Result<RelationalValue> {
+pub(super) fn promote(
+    value: RelationalValue,
+    data_type: Option<&RelationalType>,
+) -> Result<RelationalValue> {
     Ok(match (value, data_type) {
         (RelationalValue::Integer(value), Some(data_type)) if is_float_type(data_type) => {
             RelationalValue::Float(value as f64)
@@ -904,7 +946,7 @@ pub(super) fn cast_value(
 }
 
 /// PostgreSQL's explicit conversion of `value` to `target`.
-fn cast(value: RelationalValue, target: &RelationalType) -> Result<RelationalValue> {
+pub(super) fn cast(value: RelationalValue, target: &RelationalType) -> Result<RelationalValue> {
     use RelationalType as Type;
     use RelationalValue as Value;
     let not_valid = |text: &str| invalid(format!("{text:?} is not a valid {target:?}"));

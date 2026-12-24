@@ -686,3 +686,499 @@ fn tables_read_only_inside_derived_tables_and_windows_are_authorized() {
         );
     }
 }
+
+#[test]
+fn filter_limits_the_rows_an_aggregate_reads() {
+    let (_directory, engine) = sales();
+    check(
+        &engine,
+        &[
+            (
+                "SELECT region, COUNT(*) FILTER (WHERE amount > 10) AS n, \
+                 SUM(amount) FILTER (WHERE day = 1) AS s FROM sales GROUP BY region ORDER BY region",
+                "east 2 10 | west 1 5",
+            ),
+            // No row passes: COUNT is 0 and the others are NULL.
+            (
+                "SELECT COUNT(*) FILTER (WHERE day > 9), COUNT(amount) FILTER (WHERE day > 9), \
+                 MAX(amount) FILTER (WHERE day > 9) FROM sales",
+                "0 0 -",
+            ),
+            (
+                "SELECT COUNT(DISTINCT amount) FILTER (WHERE region = 'east') FROM sales",
+                "2",
+            ),
+            // In HAVING, ORDER BY, inside an expression and over a window.
+            (
+                "SELECT region FROM sales GROUP BY region \
+                 HAVING COUNT(*) FILTER (WHERE day = 2) = 2",
+                "east",
+            ),
+            (
+                "SELECT region FROM sales GROUP BY region \
+                 ORDER BY SUM(amount) FILTER (WHERE day = 2) DESC, region DESC",
+                "east | west",
+            ),
+            (
+                "SELECT SUM(amount) FILTER (WHERE region = 'east') - 1 FROM sales",
+                "49",
+            ),
+            (
+                "SELECT id, COUNT(*) FILTER (WHERE amount = 20) OVER (ORDER BY id) \
+                 FROM sales WHERE region = 'east' ORDER BY id",
+                "1 0 | 2 1 | 3 2 | 4 2",
+            ),
+        ],
+    );
+    fails(
+        &engine,
+        "SELECT LOWER(region) FILTER (WHERE id = 1) FROM sales",
+        "FILTER",
+    );
+    fails(
+        &engine,
+        "SELECT RANK() FILTER (WHERE id = 1) OVER () FROM sales",
+        "FILTER",
+    );
+}
+
+#[test]
+fn spread_aggregates_follow_postgresql() {
+    let (_directory, engine) = sales();
+    check(
+        &engine,
+        &[
+            // The five non-NULL amounts have mean 17 and squared deviations 380.
+            (
+                "SELECT VAR_SAMP(amount), VARIANCE(amount), VAR_POP(amount), \
+                 STDDEV_SAMP(amount), STDDEV(amount), STDDEV_POP(amount) FROM sales",
+                "95 95 76 9.746794344808963 9.746794344808963 8.717797887081348",
+            ),
+            // One value has no sample spread; no value has no spread at all.
+            (
+                "SELECT STDDEV(amount), STDDEV_POP(amount) FROM sales WHERE id = 1",
+                "- 0",
+            ),
+            (
+                "SELECT STDDEV(amount), VAR_POP(amount) FROM sales WHERE id = 4",
+                "- -",
+            ),
+            (
+                "SELECT region, VARIANCE(amount * 2) FROM sales GROUP BY region \
+                 HAVING STDDEV(amount) > 6 ORDER BY STDDEV(amount) DESC",
+                "west 1250",
+            ),
+            (
+                "SELECT VAR_POP(DISTINCT amount), \
+                 VAR_SAMP(amount) FILTER (WHERE region = 'west') FROM sales",
+                "92.1875 312.5",
+            ),
+            // The whole partition, then a frame that moves.
+            (
+                "SELECT id, VAR_POP(amount) OVER (PARTITION BY region) FROM sales \
+                 WHERE region = 'west' ORDER BY id",
+                "5 156.25 | 6 156.25",
+            ),
+            (
+                "SELECT id, VAR_POP(amount) OVER (ORDER BY id ROWS 1 PRECEDING) FROM sales \
+                 ORDER BY id",
+                "1 0 | 2 25 | 3 0 | 4 0 | 5 0 | 6 156.25",
+            ),
+        ],
+    );
+    fails(&engine, "SELECT STDDEV(region) FROM sales", "numeric");
+}
+
+#[test]
+fn a_large_offset_does_not_hide_the_spread() {
+    let (_directory, engine) = open();
+    engine
+        .execute(request(
+            "CREATE TABLE f (id BIGINT PRIMARY KEY, v NUMERIC(20, 2))",
+        ))
+        .unwrap();
+    engine
+        .execute(request(
+            "INSERT INTO f VALUES (1, 1000000000004), (2, 1000000000007), \
+             (3, 1000000000013), (4, 1000000000016)",
+        ))
+        .unwrap();
+    // A sum of squares would lose every digit of this answer.
+    check(&engine, &[("SELECT VARIANCE(v) FROM f", "30")]);
+}
+
+#[test]
+fn percentile_cont_interpolates_as_postgresql_does() {
+    let (_directory, engine) = sales();
+    let half = "PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY amount)";
+    check(
+        &engine,
+        &[
+            // The amounts in order are 5, 10, 20, 20, 30.
+            (
+                "SELECT PERCENTILE_CONT(0) WITHIN GROUP (ORDER BY amount), \
+                 PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY amount), \
+                 PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY amount), \
+                 PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY amount DESC), \
+                 percentile_cont(1) WITHIN GROUP (ORDER BY amount) FROM sales",
+                "5 10 26 7 30",
+            ),
+            (
+                &format!(
+                    "SELECT region, {half} AS median FROM sales GROUP BY region ORDER BY median"
+                ),
+                "west 17.5 | east 20",
+            ),
+            (
+                &format!("SELECT region FROM sales GROUP BY region HAVING {half} > 18"),
+                "east",
+            ),
+            (
+                "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY amount * 2) \
+                 FILTER (WHERE region = 'west') + 1 FROM sales",
+                "36",
+            ),
+            // DISTINCT leaves the streaming path; the answer stays the same.
+            (
+                &format!("SELECT DISTINCT {half}, COUNT(DISTINCT amount) FROM sales"),
+                "20 4",
+            ),
+            (&format!("SELECT {half} FROM sales WHERE id = 4"), "-"),
+        ],
+    );
+    for (sql, expected) in [
+        (
+            "PERCENTILE_CONT(1.5) WITHIN GROUP (ORDER BY amount)",
+            "between 0 and 1",
+        ),
+        (
+            "PERCENTILE_CONT(day) WITHIN GROUP (ORDER BY amount)",
+            "between 0 and 1",
+        ),
+        (
+            "PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY region)",
+            "numeric",
+        ),
+        (
+            "PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY amount, day)",
+            "WITHIN GROUP",
+        ),
+        ("PERCENTILE_CONT(0.5)", "WITHIN GROUP"),
+        ("SUM(amount) WITHIN GROUP (ORDER BY amount)", "WITHIN GROUP"),
+        (
+            "PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY amount) OVER ()",
+            "outside relational v1",
+        ),
+    ] {
+        fails(&engine, &format!("SELECT {sql} FROM sales"), expected);
+    }
+}
+
+#[test]
+fn union_all_appends_the_rows_of_each_query() {
+    let (_directory, engine) = sales();
+    check(
+        &engine,
+        &[
+            // Duplicates stay, in the order of the queries.
+            (
+                "SELECT id, region FROM sales WHERE id = 1 UNION ALL \
+                 SELECT id, region FROM sales WHERE id = 5 UNION ALL \
+                 SELECT id, region FROM sales WHERE id = 1",
+                "1 east | 5 west | 1 east",
+            ),
+            // ORDER BY and LIMIT belong to the whole; names come from the first query.
+            (
+                "SELECT id AS n FROM sales WHERE region = 'west' UNION ALL \
+                 SELECT day FROM sales WHERE region = 'east' ORDER BY n DESC LIMIT 3 OFFSET 1",
+                "5 | 3 | 2",
+            ),
+            (
+                "SELECT region, 'low' AS side, MIN(amount) AS amount FROM sales GROUP BY region \
+                 UNION ALL \
+                 SELECT region, 'high', MAX(amount) FROM sales GROUP BY region ORDER BY 1, 3",
+                "east low 10 | east high 20 | west low 5 | west high 30",
+            ),
+            // In parentheses a query keeps its own ORDER BY and LIMIT.
+            (
+                "(SELECT id FROM sales ORDER BY id DESC LIMIT 1) UNION ALL \
+                 (SELECT id FROM sales ORDER BY id LIMIT 1)",
+                "6 | 1",
+            ),
+            (
+                "WITH e AS (SELECT amount FROM sales WHERE region = 'east'), \
+                 a AS (SELECT amount FROM e UNION ALL SELECT amount FROM sales WHERE id = 6) \
+                 SELECT COUNT(*), SUM(amount) FROM a",
+                "5 80",
+            ),
+            (
+                "SELECT SUM(d.v) FROM (SELECT id AS v FROM sales UNION ALL \
+                 SELECT day FROM sales) d",
+                "32",
+            ),
+            (
+                "SELECT id FROM sales WHERE id IN (SELECT id FROM sales WHERE id = 2 UNION ALL \
+                 SELECT id FROM sales WHERE id = 4) ORDER BY id",
+                "2 | 4",
+            ),
+            // BIGINT beside DOUBLE PRECISION becomes DOUBLE PRECISION.
+            (
+                "SELECT id AS v FROM sales WHERE id = 1 UNION ALL \
+                 SELECT STDDEV_POP(amount) * 0 + 0.5 FROM sales ORDER BY v",
+                "0.5 | 1",
+            ),
+        ],
+    );
+    for (sql, expected) in [
+        (
+            "SELECT id FROM sales UNION ALL SELECT id, day FROM sales",
+            "same number of columns",
+        ),
+        (
+            "SELECT id FROM sales UNION ALL SELECT region FROM sales",
+            "cannot be matched",
+        ),
+        (
+            "SELECT id FROM sales UNION SELECT id FROM sales",
+            "outside relational v1",
+        ),
+        (
+            "SELECT id FROM sales EXCEPT ALL SELECT id FROM sales",
+            "outside relational v1",
+        ),
+        (
+            "SELECT id FROM sales UNION ALL SELECT id FROM sales ORDER BY day",
+            "day",
+        ),
+    ] {
+        fails(&engine, sql, expected);
+    }
+}
+
+#[test]
+fn public_is_the_schema_of_every_table() {
+    let (_directory, engine) = sales();
+    for sql in [
+        "CREATE TABLE public.teams (region TEXT PRIMARY KEY, lead TEXT)",
+        "INSERT INTO public.teams VALUES ('east', 'Ana')",
+        "INSERT INTO teams VALUES ('west', 'Bo')",
+        "UPDATE Public.\"teams\" SET lead = 'Cy' WHERE region = 'west'",
+        // Up to 0.10.0 `public.old` made a table with this name; quoted, it stays in reach.
+        "CREATE TABLE \"public.old\" (id BIGINT PRIMARY KEY)",
+        "INSERT INTO \"public.old\" VALUES (7)",
+    ] {
+        engine
+            .execute(request(sql))
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    check(
+        &engine,
+        &[
+            (
+                "SELECT t.lead, SUM(s.amount) FROM public.sales s \
+                 JOIN public.teams t ON t.region = s.region GROUP BY t.lead ORDER BY 1",
+                "Ana 50 | Cy 35",
+            ),
+            (
+                "SELECT teams.lead FROM public.teams WHERE teams.region = 'east'",
+                "Ana",
+            ),
+            ("SELECT id FROM \"public.old\"", "7"),
+        ],
+    );
+    fails(&engine, "SELECT id FROM other.sales", "other.sales");
+}
+
+#[test]
+fn a_quoted_alias_keeps_its_case_in_the_result() {
+    let (_directory, engine) = sales();
+    for (sql, expected) in [
+        (
+            "SELECT id AS \"Order Id\", day AS Day FROM sales",
+            ["Order Id", "day"],
+        ),
+        (
+            "SELECT region AS \"Region\", SUM(amount) AS \"Total\" FROM sales \
+             GROUP BY region ORDER BY \"Total\"",
+            ["Region", "Total"],
+        ),
+        (
+            "SELECT id AS \"Id\", RANK() OVER (ORDER BY id) AS \"Rank\" FROM sales",
+            ["Id", "Rank"],
+        ),
+        (
+            "SELECT d.\"Id\" AS \"Outer\", d.\"Id\" AS plain \
+             FROM (SELECT id AS \"Id\" FROM sales) d",
+            ["Outer", "plain"],
+        ),
+        (
+            "SELECT id AS \"First\", day AS \"D\" FROM sales UNION ALL \
+             SELECT day, id FROM sales ORDER BY \"First\"",
+            ["First", "D"],
+        ),
+    ] {
+        assert_eq!(result(&engine, sql).0, expected, "{sql}");
+    }
+}
+
+/// 350 rows joined with each other: 122,150 pairs, each a group of its own.
+fn pairs() -> (tempfile::TempDir, Arc<RelationalEngine>) {
+    let (directory, engine) = open();
+    let rows = (1..=350)
+        .map(|id| format!("({id}, 'a note no group needs to keep')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    for sql in [
+        "CREATE TABLE n (id BIGINT PRIMARY KEY, note TEXT)".to_string(),
+        format!("INSERT INTO n VALUES {rows}"),
+    ] {
+        engine.execute(request(&sql)).unwrap();
+    }
+    (directory, engine)
+}
+
+#[test]
+fn a_group_by_keeps_more_than_100000_groups() {
+    let (_directory, engine) = pairs();
+    let grouped = "SELECT a.id AS x, b.id AS y, SUM(a.id * b.id) AS total FROM n a \
+                   JOIN n b ON a.id <> b.id GROUP BY a.id, b.id";
+    check(
+        &engine,
+        &[(
+            &format!("{grouped} ORDER BY total DESC, x LIMIT 2"),
+            "349 350 122150 | 350 349 122150",
+        )],
+    );
+    fails(&engine, grouped, "more than 100000");
+}
+
+#[test]
+fn a_window_reads_more_than_100000_groups() {
+    let (_directory, engine) = pairs();
+    let ranked = "SELECT a.id AS x, b.id AS y, \
+                  ROW_NUMBER() OVER (ORDER BY SUM(a.id * b.id), a.id) AS place, \
+                  COUNT(*) OVER () AS groups FROM n a JOIN n b ON a.id <> b.id \
+                  GROUP BY a.id, b.id";
+    check(
+        &engine,
+        &[(
+            &format!("{ranked} ORDER BY place DESC LIMIT 2"),
+            "350 349 122150 122150 | 349 350 122149 122150",
+        )],
+    );
+    // The answer has a limit of its own, and never loses rows in silence.
+    fails(&engine, ranked, "more than 100000");
+}
+
+#[test]
+fn grouped_columns_can_be_quoted_everywhere() {
+    let (_directory, engine) = sales();
+    check(
+        &engine,
+        &[
+            (
+                "SELECT \"region\" AS r, COUNT(*) FROM sales GROUP BY \"region\" \
+                 ORDER BY \"region\" DESC",
+                "west 2 | east 4",
+            ),
+            (
+                "SELECT \"region\" AS r, COUNT(*) FROM sales GROUP BY \"region\" \
+                 HAVING \"region\" = 'east'",
+                "east 4",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_literal_in_a_union_takes_the_type_of_the_other_queries() {
+    let (_directory, engine) = sales();
+    for sql in [
+        "CREATE TABLE ledger (id BIGINT PRIMARY KEY, amount NUMERIC(20, 2))",
+        "INSERT INTO ledger VALUES (1, 12345678901234567.89)",
+    ] {
+        engine.execute(request(sql)).unwrap();
+    }
+    check(
+        &engine,
+        &[
+            (
+                "SELECT id, NULL AS amount FROM ledger UNION ALL \
+                 SELECT id, amount FROM sales WHERE id = 1",
+                "1 - | 1 10",
+            ),
+            (
+                "SELECT amount FROM sales WHERE id = 1 UNION ALL SELECT NULL FROM ledger",
+                "10 | -",
+            ),
+            (
+                "SELECT NULL AS x FROM ledger UNION ALL SELECT NULL FROM ledger",
+                "- | -",
+            ),
+            (
+                "SELECT 0.00 AS amount FROM ledger UNION ALL SELECT amount FROM ledger",
+                "Decimal(\"0\") | Decimal(\"12345678901234567.89\")",
+            ),
+            (
+                "SELECT amount FROM ledger UNION ALL SELECT -1.5 FROM ledger",
+                "Decimal(\"12345678901234567.89\") | Decimal(\"-1.5\")",
+            ),
+            (
+                "SELECT 0.5 AS x FROM ledger UNION ALL SELECT CAST(2 AS DOUBLE PRECISION) FROM ledger",
+                "0.5 | 2",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_schema_name_never_means_a_cte() {
+    let (_directory, engine) = sales();
+    check(
+        &engine,
+        &[(
+            "WITH sales AS (SELECT * FROM public.sales WHERE id = 1) SELECT COUNT(*) FROM sales",
+            "1",
+        )],
+    );
+    // PostgreSQL reads the table here; a wrong answer would be worse than none.
+    fails(
+        &engine,
+        "WITH sales AS (SELECT * FROM public.sales WHERE id = 1) \
+         SELECT COUNT(*) FROM public.sales",
+        "rename the CTE",
+    );
+}
+
+#[test]
+fn a_union_of_more_than_100000_rows_is_refused() {
+    let (_directory, engine) = pairs();
+    fails(
+        &engine,
+        "SELECT a.id AS x FROM n a JOIN n b ON a.id <> b.id GROUP BY a.id, b.id \
+         UNION ALL SELECT id FROM n LIMIT 1",
+        "UNION ALL has more than 100000",
+    );
+}
+
+#[test]
+fn the_parts_of_an_aggregate_expression_count_as_memory() {
+    let (_directory, engine) = pairs();
+    // 40 sums a group: over 300 MB if they were kept.
+    let sums = (0..40)
+        .map(|n| format!("SUM(a.id + {n})"))
+        .collect::<Vec<_>>()
+        // In brackets, because an expression has at most 32 levels.
+        .chunks(8)
+        .map(|part| format!("({})", part.join(" + ")))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    fails(
+        &engine,
+        &format!(
+            "SELECT a.id, {sums} AS s FROM n a JOIN n b ON a.id <> b.id \
+             GROUP BY a.id, b.id ORDER BY s LIMIT 1"
+        ),
+        "memory",
+    );
+}

@@ -524,6 +524,10 @@ fn expression(
                     "protected function arguments are outside relational profile",
                 ));
             }
+            // The answer of PERCENTILE_CONT is made of this column, so it is read.
+            for item in &function.within_group {
+                origins.extend(expression(state, &item.expr, columns, ctes, action, deps)?);
+            }
             // FILTER, PARTITION BY and ORDER BY decide the result as WHERE and
             // GROUP BY do, so they need the same authority.
             for clause in window::clauses(function) {
@@ -617,6 +621,30 @@ fn query_columns(
             rename_columns(&mut columns, &cte.alias, "CTE")?;
             ctes.insert(normalize_ident(&cte.alias.name.value), columns);
         }
+    }
+    if let Some(ordered) = union_all::ordered(query)? {
+        return query_columns(state, &ordered, &ctes, deps);
+    }
+    if let Some(queries) = union_all::queries(query)? {
+        let mut output = Vec::<Column>::new();
+        for (position, query) in queries.iter().enumerate() {
+            let columns = query_columns(state, query, &ctes, deps)?;
+            if position == 0 {
+                output = columns;
+                continue;
+            }
+            if columns.len() != output.len() {
+                return Err(invalid(
+                    "each UNION ALL query must have the same number of columns",
+                ));
+            }
+            // A value of the result can come from any of the queries.
+            for (column, next) in output.iter_mut().zip(columns) {
+                column.origins.extend(next.origins);
+            }
+        }
+        deps.columns(&output)?;
+        return Ok(output);
     }
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Err(unsupported("set operations are outside relational profile"));

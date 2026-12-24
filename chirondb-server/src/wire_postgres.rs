@@ -47,6 +47,7 @@ mod output;
 mod protected;
 mod request_audit;
 mod scram;
+pub(crate) mod settings;
 pub use protected::handle_protected_connection;
 
 // Native CancelRequest sets an atomic flag from a separate connection. Keep
@@ -166,10 +167,27 @@ struct BackendRegistration {
 }
 
 impl BackendRegistration {
-    fn begin_query(&self) -> ActiveQuery<'_> {
+    fn begin_query(&self, limit: Option<std::time::Duration>) -> ActiveQuery<'_> {
         self.state.cancelled.store(false, Ordering::Release);
         self.state.active.store(true, Ordering::Release);
-        ActiveQuery { state: &self.state }
+        // `statement_timeout` is a cancel request the server sends itself.
+        let timer = limit.map(|limit| {
+            let running = Arc::new(Mutex::new(true));
+            let (cancelled, still_running) = (self.state.cancelled.clone(), running.clone());
+            let task = tokio::spawn(async move {
+                tokio::time::sleep(limit).await;
+                // Held across the store, so it cannot reach the next query.
+                let running = still_running.lock().unwrap_or_else(|e| e.into_inner());
+                if *running {
+                    cancelled.store(true, Ordering::Release);
+                }
+            });
+            (running, task)
+        });
+        ActiveQuery {
+            state: &self.state,
+            timer,
+        }
     }
 }
 
@@ -192,10 +210,15 @@ impl Drop for BackendRegistration {
 
 struct ActiveQuery<'a> {
     state: &'a BackendCancellation,
+    timer: Option<(Arc<Mutex<bool>>, tokio::task::JoinHandle<()>)>,
 }
 
 impl Drop for ActiveQuery<'_> {
     fn drop(&mut self) {
+        if let Some((running, task)) = &self.timer {
+            *running.lock().unwrap_or_else(|e| e.into_inner()) = false;
+            task.abort();
+        }
         self.state.active.store(false, Ordering::Release);
         // A timed-out handler can still have a blocking worker unwinding.
         // Preserve its cancellation until begin_query starts a new request.
@@ -396,6 +419,7 @@ where
     .await?;
     let params = output::prepare(&mut writer, frontend::startup(body.as_ref(), &memory)).await?;
     drop(body);
+    let settings = settings::Settings::startup(&params);
     drop(params);
 
     // Auth: cleartext password = API key. If auth disabled, resolve the local
@@ -483,6 +507,14 @@ where
             return Ok(());
         }
     };
+    let session = match settings {
+        Ok(settings) => SessionState::with_settings(settings),
+        Err(message) => {
+            write_error_response(&mut writer, "FATAL", "22023", &message, None).await?;
+            writer.flush().await?;
+            return Ok(());
+        }
+    };
     write_auth_ok(&mut writer).await?;
     write_required_parameter_status(&mut writer).await?;
     let backend = output::prepare(&mut writer, register_backend()).await?;
@@ -490,7 +522,6 @@ where
     write_ready_for_query(&mut writer, b'I').await?;
     writer.flush().await?;
 
-    let session = SessionState::new();
     let mut prepared_statements = HashMap::<String, Arc<NativePreparedStatement>>::with_capacity(
         frontend::MAX_SESSION_OBJECTS,
     );
@@ -588,7 +619,7 @@ where
                         continue;
                     }
                 };
-                let _active_query = backend.begin_query();
+                let _active_query = backend.begin_query(session.settings().statement_timeout());
                 if !auth.allows_principal_request(&principal) {
                     tokio::time::sleep(crate::dispatch::SHED_RESPONSE_DELAY).await;
                     write_error_response(
@@ -653,6 +684,7 @@ where
                             handle_pg_relational_transaction_query(
                                 &db,
                                 &principal,
+                                &session,
                                 &mut relational_transaction,
                                 &mut writer,
                                 sql,
@@ -783,7 +815,7 @@ where
                     }
                 }
                 Ok((b'P', name)) => {
-                    let _active_query = backend.begin_query();
+                    let _active_query = backend.begin_query(session.settings().statement_timeout());
                     let Some(portal) = portals.get_mut(name) else {
                         write_error_response(
                             &mut writer,
@@ -946,7 +978,7 @@ where
             },
             b'E' => match parse_execute_message(payload) {
                 Ok((portal_name, 0)) => {
-                    let _active_query = backend.begin_query();
+                    let _active_query = backend.begin_query(session.settings().statement_timeout());
                     let Some(portal) = portals.get(portal_name) else {
                         write_error_response(
                             &mut writer,
@@ -959,6 +991,13 @@ where
                         extended_failed = true;
                         continue;
                     };
+                    if refuse_write(&session, &mut writer, &portal.statement.sql).await? {
+                        if let Some(transaction) = relational_transaction.as_mut() {
+                            transaction.failed = true;
+                        }
+                        extended_failed = true;
+                        continue;
+                    }
                     if let Some(response) = &portal.described_catalog_response {
                         write_catalog_response_formatted(
                             &mut writer,
@@ -1166,9 +1205,7 @@ where
 /// `CREATE TABLE` setup blobs.
 fn is_transaction_control_sql(sql: &str) -> bool {
     let normalized = sql.trim().trim_end_matches(';').trim().to_ascii_lowercase();
-    normalized == "begin"
-        || normalized == "begin transaction"
-        || normalized == "start transaction"
+    settings::begin(&normalized).is_some()
         || normalized == "commit"
         || normalized == "end"
         || normalized == "rollback"
@@ -1177,9 +1214,43 @@ fn is_transaction_control_sql(sql: &str) -> bool {
         || normalized.starts_with("release ")
 }
 
+/// Answers with an error, and returns true, when the session may only read and
+/// `sql` can change data. Either parser may run `sql`, so both are asked.
+async fn refuse_write<W>(session: &SessionState, writer: &mut W, sql: &str) -> io::Result<bool>
+where
+    W: AsyncWrite + Unpin,
+{
+    if !session.settings().read_only() {
+        return Ok(false);
+    }
+    let relational = crate::RelationalEngine::analyze_statement(sql).is_ok_and(|analysis| {
+        analysis.class != crate::SqlStatementClass::Read
+            && analysis.kind != crate::SqlStatementKind::SetConstraints
+    });
+    let writes = relational
+        || pgvector_parser::parse(sql).is_ok_and(|statements| {
+            statements.iter().any(|statement| {
+                !matches!(statement, Statement::TransactionControl(_))
+                    && statement_action(statement) != Action::Read
+            })
+        });
+    if writes {
+        write_error_response(
+            writer,
+            "ERROR",
+            "25006",
+            "cannot change data in a read-only transaction",
+            None,
+        )
+        .await?;
+    }
+    Ok(writes)
+}
+
 async fn handle_pg_relational_transaction_query<W>(
     db: &Db,
     principal: &Permission,
+    session: &SessionState,
     transaction: &mut Option<PgRelationalTransaction>,
     writer: &mut SessionWriter<'_, W>,
     sql: &str,
@@ -1198,10 +1269,7 @@ where
             .as_ref()
             .map(|transaction| transaction.handle.clone()),
     };
-    if matches!(
-        normalized.as_str(),
-        "begin" | "begin transaction" | "start transaction"
-    ) {
+    if let Some(read_only) = settings::begin(&normalized) {
         if transaction.is_some() {
             write_error_response(
                 writer,
@@ -1223,6 +1291,7 @@ where
                     handle: response.handle,
                     failed: false,
                 });
+                session.settings().begin(read_only);
                 write_command_complete(writer, "BEGIN").await?;
             }
             Err(error) => write_native_relational_error(writer, &error).await?,
@@ -1239,6 +1308,7 @@ where
         match db.rollback_sql_transaction(&handle, &audit_context) {
             Ok(_) => {
                 *transaction = None;
+                session.settings().end(false);
                 write_command_complete(writer, "ROLLBACK").await?;
             }
             Err(error) => write_native_relational_error(writer, &error).await?,
@@ -1250,6 +1320,7 @@ where
         if active.failed {
             let result = db.rollback_sql_transaction(&handle, &audit_context);
             *transaction = None;
+            session.settings().end(false);
             match result {
                 Ok(_) => write_command_complete(writer, "ROLLBACK").await?,
                 Err(error) => write_native_relational_error(writer, &error).await?,
@@ -1269,6 +1340,7 @@ where
         match committed {
             Ok(_) => {
                 *transaction = None;
+                session.settings().end(true);
                 write_command_complete(writer, "COMMIT").await?;
             }
             Err(error) => {
@@ -1304,6 +1376,24 @@ where
             Some(response) => write_catalog_response(writer, &response, true).await?,
             None => active.failed = true,
         }
+        return Ok(());
+    }
+    if ["set ", "show ", "reset "]
+        .iter()
+        .any(|start| normalized.starts_with(start))
+        && let Some(statement) = parse_session_compat_statement(sql)
+    {
+        match execute_session_compat_statement(db, session, principal, statement) {
+            Ok(response) => write_catalog_response_formatted(writer, &response, true, &[]).await?,
+            Err(error) => {
+                active.failed = true;
+                write_exec_error(writer, &error).await?;
+            }
+        }
+        return Ok(());
+    }
+    if refuse_write(session, writer, sql).await? {
+        active.failed = true;
         return Ok(());
     }
     let analysis = crate::RelationalEngine::analyze_statement(sql);
@@ -1434,6 +1524,9 @@ where
         return Ok(());
     }
 
+    if refuse_write(session, writer, sql).await? {
+        return Ok(());
+    }
     let relational_analysis = crate::RelationalEngine::analyze_statement(trimmed).ok();
     // Parsed only when the cheaper catalog terms below leave the choice open:
     // a statement on a known native table never needs the pgvector parse.
@@ -2590,7 +2683,7 @@ fn parse_native_parse_message_admitted(
             )
         };
         let compat = match &session_compat {
-            Some(SessionCompatStatement::Parsed(Statement::Set { name, value })) => {
+            Some(SessionCompatStatement::Parsed(Statement::Set { name, value, .. })) => {
                 name.capacity().saturating_add(value.capacity())
             }
             Some(SessionCompatStatement::Parsed(Statement::Show { name })) => name.capacity(),
@@ -3405,7 +3498,7 @@ mod tests {
         assert!(!backend.state.cancelled.load(Ordering::Acquire));
 
         {
-            let _active = backend.begin_query();
+            let _active = backend.begin_query(None);
             cancel_backend(backend.pid, backend.secret.wrapping_add(1));
             assert!(!backend.state.cancelled.load(Ordering::Acquire));
 
@@ -3415,7 +3508,7 @@ mod tests {
 
         assert!(!backend.state.active.load(Ordering::Acquire));
         assert!(backend.state.cancelled.load(Ordering::Acquire));
-        let _next_query = backend.begin_query();
+        let _next_query = backend.begin_query(None);
         assert!(!backend.state.cancelled.load(Ordering::Acquire));
     }
 
@@ -3907,7 +4000,7 @@ mod tests {
         let db = Db::open(directory.path()).unwrap();
         let backend = register_backend().unwrap();
         for (active, correct_secret) in [(false, true), (true, false), (true, true)] {
-            let query = active.then(|| backend.begin_query());
+            let query = active.then(|| backend.begin_query(None));
             let (mut client, server) = tokio::io::duplex(64);
             client.write_all(&backend.pid.to_be_bytes()).await.unwrap();
             let secret = if correct_secret {

@@ -107,6 +107,7 @@ where
         writer.flush().await?;
         return Ok(());
     };
+    let settings = settings::Settings::startup(&params);
     drop(params);
     if db
         .audit_access_event(
@@ -134,6 +135,14 @@ where
             return Ok(());
         }
     };
+    let session = match settings {
+        Ok(settings) => SessionState::with_settings(settings),
+        Err(message) => {
+            write_error_response(&mut writer, "FATAL", "22023", &message, None).await?;
+            writer.shutdown().await?;
+            return Ok(());
+        }
+    };
     write_auth_ok(&mut writer).await?;
     write_required_parameter_status(&mut writer).await?;
     let backend = output::prepare(&mut writer, register_backend()).await?;
@@ -141,7 +150,6 @@ where
     write_ready_for_query(&mut writer, b'I').await?;
     writer.flush().await?;
 
-    let session = SessionState::new();
     let mut statements =
         HashMap::<String, Arc<NativePreparedStatement>>::with_capacity(MAX_SESSION_OBJECTS);
     let mut portals = HashMap::<String, NativePortal>::with_capacity(MAX_SESSION_OBJECTS);
@@ -276,7 +284,7 @@ where
             match header[0] {
                 b'Q' => {
                     let sql = parse_cstring_in_place(payload);
-                    let _active = backend.begin_query();
+                    let _active = backend.begin_query(session.settings().statement_timeout());
                     match parse_deallocate_query(sql) {
                         Ok(Some(target)) => {
                             if transaction.as_ref().is_some_and(|active| active.failed) {
@@ -441,7 +449,8 @@ where
                     }
                     Ok((b'P', name)) => {
                         if let Some(portal) = portals.get_mut(name) {
-                            let _active = backend.begin_query();
+                            let _active =
+                                backend.begin_query(session.settings().statement_timeout());
                             if portal.statement.session_compat.is_some() {
                                 // SET is a command; SHOW is described by its
                                 // side-effect-free Execute result below.
@@ -608,7 +617,8 @@ where
                 b'E' => match parse_execute_message(payload) {
                     Ok((name, 0)) => {
                         if let Some(portal) = portals.get(name) {
-                            let _active = backend.begin_query();
+                            let _active =
+                                backend.begin_query(session.settings().statement_timeout());
                             timeout(
                                 Duration::from_secs(30),
                                 protected_query(
@@ -841,10 +851,7 @@ async fn protected_query<W: AsyncWrite + Unpin>(
         write_message(writer, b'I', &[]).await?;
         return Ok(());
     }
-    if matches!(
-        normalized.as_str(),
-        "begin" | "begin transaction" | "start transaction"
-    ) {
+    if let Some(read_only) = settings::begin(&normalized) {
         if transaction.is_some() {
             write_error_response(writer, "ERROR", "25001", "transaction already active", None)
                 .await?;
@@ -856,6 +863,7 @@ async fn protected_query<W: AsyncWrite + Unpin>(
                     handle: response.handle,
                     failed: false,
                 });
+                session.settings().begin(read_only);
                 write_command_complete(writer, "BEGIN").await?;
             }
             Err(error) => write_protected_error(writer, &error).await?,
@@ -889,6 +897,7 @@ async fn protected_query<W: AsyncWrite + Unpin>(
         match result {
             Ok(tag) => {
                 *transaction = None;
+                session.settings().end(tag == "COMMIT");
                 write_command_complete(writer, tag).await?;
             }
             Err(error) => {
@@ -963,15 +972,16 @@ async fn protected_query<W: AsyncWrite + Unpin>(
     if let Some(statement) = parse_session_compat_statement(sql) {
         let response = match statement {
             SessionCompatStatement::Set => QueryResponse::CommandTag("SET".into()),
-            SessionCompatStatement::Parsed(Statement::Show { name }) => QueryResponse::RowSet {
-                columns: vec![ColumnSpec {
-                    name: name.clone(),
-                    pg_type: PgType::Text,
-                }],
-                rows: vec![vec![Some(pgvector_exec::show_value(&name))]],
-                tag: "SHOW".into(),
+            SessionCompatStatement::Parsed(statement) => match session.setting(statement) {
+                Ok(response) => response,
+                Err(error) => {
+                    if let Some(active) = transaction.as_mut() {
+                        active.failed = true;
+                    }
+                    write_exec_error(writer, &error).await?;
+                    return Ok(());
+                }
             },
-            _ => QueryResponse::CommandTag("SET".into()),
         };
         let Ok(_guard) = identity.publication_permit() else {
             write_error_response(writer, "ERROR", "28000", "authorization was revoked", None)
@@ -979,6 +989,12 @@ async fn protected_query<W: AsyncWrite + Unpin>(
             return Ok(());
         };
         write_catalog_response_formatted(writer, &response, include_description, formats).await?;
+        return Ok(());
+    }
+    if refuse_write(session, writer, sql).await? {
+        if let Some(active) = transaction.as_mut() {
+            active.failed = true;
+        }
         return Ok(());
     }
     let mut vector_parsed = pgvector_parser::parse(sql).ok();
@@ -1222,7 +1238,7 @@ mod cancellation_tests {
         let charge = memory.reserve(1024).unwrap();
         let (release, wait_for_release) = std::sync::mpsc::channel();
         let handler = tokio::spawn(async move {
-            let _active = backend.begin_query();
+            let _active = backend.begin_query(None);
             run_protected_sql_work(cancellation, Some(work), move || {
                 let _memory = charge;
                 started.send(()).unwrap();
