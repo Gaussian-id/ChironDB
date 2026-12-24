@@ -2,10 +2,13 @@
 //! Token/AST allocation admission is separate from avoiding duplicate ownership.
 use super::{
     InteractiveControl, ParsedRelationalStatement, Result, SetConstraintsStatement,
-    SetConstraintsTarget, invalid, normalize_ident, unsupported,
+    SetConstraintsTarget, invalid, is_aggregate_name, normalize_ident, unsupported,
 };
 use sqlparser::{
-    ast::{Expr, Visit, Visitor},
+    ast::{
+        CaseWhen, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Value, Visit, VisitMut,
+        Visitor, VisitorMut, helpers::attached_token::AttachedToken,
+    },
     dialect::PostgreSqlDialect,
     keywords::Keyword,
     parser::{Parser, ParserError},
@@ -28,6 +31,10 @@ mod bounded_dialect {
 use bounded_dialect::BoundedPostgreSqlDialect;
 
 const MAX_EXPRESSION_DEPTH: usize = 32;
+/// sqlparser builds a set-operation chain in a loop, without its recursion
+/// limit, and the tree is walked and dropped recursively. So they are counted
+/// before parsing.
+const MAX_SET_OPERATIONS: usize = 32;
 struct ExpressionDepth {
     depth: usize,
 }
@@ -93,17 +100,34 @@ pub(super) fn parse_relational_statement(sql: &str) -> Result<ParsedRelationalSt
 
 fn parse_relational_statement_uncached(sql: &str) -> Result<ParsedRelationalStatement> {
     let mut tokens = tokenize(sql)?;
-    // These forms are already outside the native profile. Refuse them before
-    // constructing unbounded left-deep set-operation or postfix array ASTs.
+    // Refuse these forms before constructing unbounded left-deep set-operation
+    // or postfix array ASTs.
+    let mut unions = 0;
+    let mut has_filter = false;
     for token in &tokens {
-        if matches!(&token.token, Token::LBracket)
-            || matches!(&token.token, Token::Word(word)
-                if matches!(word.keyword, Keyword::UNION | Keyword::INTERSECT | Keyword::EXCEPT))
-        {
-            return Err(unsupported(
-                "SQL set operations and array expressions are outside relational v1",
-            ));
+        match &token.token {
+            Token::LBracket => {
+                return Err(unsupported(
+                    "SQL array expressions are outside relational v1",
+                ));
+            }
+            Token::Word(word) => match word.keyword {
+                Keyword::INTERSECT | Keyword::EXCEPT => {
+                    return Err(unsupported(
+                        "set operations other than UNION ALL are outside relational v1",
+                    ));
+                }
+                Keyword::UNION => unions += 1,
+                Keyword::FILTER => has_filter = true,
+                _ => {}
+            },
+            _ => {}
         }
+    }
+    if unions > MAX_SET_OPERATIONS {
+        return Err(unsupported(format!(
+            "a statement has at most {MAX_SET_OPERATIONS} UNION ALL"
+        )));
     }
     let mut significant = tokens
         .iter()
@@ -132,7 +156,10 @@ fn parse_relational_statement_uncached(sql: &str) -> Result<ParsedRelationalStat
         ));
     }
     let parse_error = |error| invalid(format!("SQL parse error: {error}"));
-    let statement = parser.parse_statement().map_err(parse_error)?;
+    let mut statement = parser.parse_statement().map_err(parse_error)?;
+    if has_filter {
+        let _ = VisitMut::visit(&mut statement, &mut FilterToCase);
+    }
     if statement
         .visit(&mut ExpressionDepth { depth: 0 })
         .is_break()
@@ -157,6 +184,46 @@ fn parse_relational_statement_uncached(sql: &str) -> Result<ParsedRelationalStat
     }
     drop(parser);
     Ok(ParsedRelationalStatement::Sql(Box::new(statement)))
+}
+
+/// `SUM(x) FILTER (WHERE c)` becomes `SUM(CASE WHEN c THEN x END)`, which reads
+/// the same rows because every aggregate here skips NULL. It runs before any
+/// authorization, so the condition is checked like every other argument.
+struct FilterToCase;
+
+impl VisitorMut for FilterToCase {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<()> {
+        let aggregate = is_aggregate_name(expression);
+        if let Expr::Function(function) = expression
+            && aggregate
+            && let FunctionArguments::List(arguments) = &mut function.args
+            && let [FunctionArg::Unnamed(argument)] = arguments.args.as_mut_slice()
+            && let Some(condition) = function.filter.take()
+        {
+            // COUNT(*) counts rows, so any value stands for one.
+            if !matches!(argument, FunctionArgExpr::Expr(_)) {
+                *argument = FunctionArgExpr::Expr(Expr::value(Value::Number("1".into(), false)));
+            }
+            let value = match (function.within_group.first_mut(), argument) {
+                (Some(order), _) => &mut order.expr,
+                (None, FunctionArgExpr::Expr(value)) => value,
+                (None, _) => return ControlFlow::Continue(()),
+            };
+            *value = Expr::Case {
+                case_token: AttachedToken::empty(),
+                end_token: AttachedToken::empty(),
+                operand: None,
+                conditions: vec![CaseWhen {
+                    condition: *condition,
+                    result: value.clone(),
+                }],
+                else_result: None,
+            };
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 fn parse_set_constraints_tokens(tokens: &[TokenWithSpan]) -> Result<SetConstraintsStatement> {
@@ -287,6 +354,21 @@ mod tests {
             format!("{:?}", parse_relational_statement("SELECT 2").unwrap()),
             first
         );
+    }
+
+    #[test]
+    fn a_union_is_bounded_before_its_tree_is_built() {
+        let chain = |unions| format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(unions));
+        assert!(parse_relational_statement(&chain(MAX_SET_OPERATIONS)).is_ok());
+        for sql in [
+            chain(MAX_SET_OPERATIONS + 1),
+            chain(100_000),
+            "SELECT 1 INTERSECT SELECT 1".into(),
+            "SELECT 1 EXCEPT SELECT 1".into(),
+            "SELECT ARRAY[1]".into(),
+        ] {
+            assert!(parse_relational_statement(&sql).is_err(), "{:.60}", sql);
+        }
     }
 
     #[test]

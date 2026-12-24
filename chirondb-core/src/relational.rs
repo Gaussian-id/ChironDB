@@ -60,7 +60,9 @@ mod scalar;
 mod schema;
 mod segment;
 mod sessions;
+mod spread;
 mod table_authority;
+mod union_all;
 mod value_decode;
 mod values;
 pub(crate) mod wal_decode;
@@ -810,6 +812,8 @@ enum AggregateSource {
     Avg(usize),
     Min(usize),
     Max(usize),
+    Spread(usize, spread::SpreadKind),
+    Percentile(usize, spread::Percentile),
     Expression(Box<AggregateExpression>),
 }
 
@@ -3963,7 +3967,19 @@ fn execute_statement(
         Statement::Insert(insert) => execute_insert(state, sequence, insert, parameters, mutations),
         Statement::Update(update) => execute_update(state, sequence, update, parameters, mutations),
         Statement::Delete(delete) => execute_delete(state, sequence, delete, parameters, mutations),
-        Statement::Query(query) => execute_query(state, snapshot.max(sequence), &query, parameters),
+        Statement::Query(query) => {
+            let mut result = execute_query(state, snapshot.max(sequence), &query, parameters)?;
+            // Steps inside a query are bounded by memory, its answer also by rows.
+            if let SqlResult::Rows { rows, .. } = &result
+                && rows.len() > MAX_ROWS_PER_RESULT
+            {
+                return Err(GaussError::SqlLimitExceeded(format!(
+                    "query produced more than {MAX_ROWS_PER_RESULT} rows; add a smaller LIMIT"
+                )));
+            }
+            restore_quoted_aliases(&query.body, &mut result);
+            Ok(result)
+        }
         Statement::Explain {
             statement, analyze, ..
         } => {
@@ -7013,6 +7029,32 @@ fn replace_visible_row(
     Ok(())
 }
 
+/// Names are folded to lower case while a query runs. In the result, a quoted
+/// alias has the case it was written in; a set operation takes its names from
+/// the first query.
+// shortcut: a select list with `*` keeps folded names, its positions are not known here.
+fn restore_quoted_aliases(body: &SetExpr, result: &mut SqlResult) {
+    let select = match body {
+        SetExpr::SetOperation { left, .. } => return restore_quoted_aliases(left, result),
+        SetExpr::Query(query) => return restore_quoted_aliases(&query.body, result),
+        SetExpr::Select(select) => select,
+        _ => return,
+    };
+    if let SqlResult::Rows { columns, .. } = result
+        && columns.len() == select.projection.len()
+    {
+        for (name, item) in columns.iter_mut().zip(&select.projection) {
+            match item {
+                SelectItem::ExprWithAlias { alias, .. } if alias.quote_style.is_some() => {
+                    name.clone_from(&alias.value);
+                }
+                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => return,
+                _ => {}
+            }
+        }
+    }
+}
+
 fn execute_query(
     state: &RelationalState,
     snapshot: u64,
@@ -7029,6 +7071,12 @@ fn execute_query(
     let state = cte_state.as_ref().unwrap_or(state);
     if query.fetch.is_some() || !query.locks.is_empty() {
         return Err(unsupported("FETCH and row locks are outside relational v1"));
+    }
+    if let Some(ordered) = union_all::ordered(query)? {
+        return execute_query(state, snapshot, &ordered, parameters);
+    }
+    if let Some(queries) = union_all::queries(query)? {
+        return union_all::execute(state, snapshot, &queries, parameters);
     }
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Err(unsupported("set operations are outside relational v1"));
@@ -8652,17 +8700,8 @@ fn computed_aggregate_argument(expression: &Expr) -> Option<&Expr> {
     let Expr::Function(function) = expression else {
         return None;
     };
-    let FunctionArguments::List(arguments) = &function.args else {
-        return None;
-    };
-    match arguments.args.as_slice() {
-        [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))]
-            if !matches!(argument, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) =>
-        {
-            Some(argument)
-        }
-        _ => None,
-    }
+    aggregate_argument(function)
+        .filter(|argument| !matches!(argument, Expr::Identifier(_) | Expr::CompoundIdentifier(_)))
 }
 
 /// Resolves an aggregate argument: a source column, or the virtual column
@@ -8748,10 +8787,41 @@ impl scalar::ScalarRow for AggregateScalarRow<'_> {
 }
 
 fn is_aggregate_expression(expression: &Expr) -> bool {
-    matches!(expression, Expr::Function(function) if function.over.is_none() && matches!(
+    matches!(expression, Expr::Function(function) if function.over.is_none())
+        && is_aggregate_name(expression)
+}
+
+/// A call of an aggregate function, over a group or a window.
+fn is_aggregate_name(expression: &Expr) -> bool {
+    matches!(expression, Expr::Function(function) if matches!(
         function.name.to_string().to_ascii_lowercase().as_str(),
-        "count" | "sum" | "avg" | "min" | "max"
+        "count"
+            | "sum"
+            | "avg"
+            | "min"
+            | "max"
+            | "stddev"
+            | "stddev_samp"
+            | "stddev_pop"
+            | "variance"
+            | "var_samp"
+            | "var_pop"
+            | "percentile_cont"
     ))
+}
+
+/// The one value an aggregate reads per row; `None` for `COUNT(*)`.
+fn aggregate_argument(function: &sqlparser::ast::Function) -> Option<&Expr> {
+    if let [order] = function.within_group.as_slice() {
+        return Some(&order.expr);
+    }
+    match &function.args {
+        FunctionArguments::List(arguments) => match arguments.args.as_slice() {
+            [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))] => Some(argument),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn execute_aggregate_query(
@@ -8991,15 +9061,10 @@ fn finish_aggregate_query(
     }
 
     let (limit, offset) = aggregate_limit_offset(&query.limit_clause)?;
-    if rows.len().saturating_sub(offset) > MAX_ROWS_PER_RESULT && limit.is_none() {
-        return Err(GaussError::SqlLimitExceeded(format!(
-            "query produced more than {MAX_ROWS_PER_RESULT} groups; add a smaller LIMIT"
-        )));
-    }
     let rows = rows
         .into_iter()
         .skip(offset)
-        .take(limit.unwrap_or(MAX_ROWS_PER_RESULT))
+        .take(limit.unwrap_or(usize::MAX))
         .collect();
     Ok(SqlResult::Rows {
         columns: projection.iter().map(|item| item.name.clone()).collect(),
@@ -9129,18 +9194,19 @@ fn parse_aggregate_projection(
     let Expr::Function(function) = expression else {
         unreachable!("caller checked aggregate function");
     };
+    let name = function.name.to_string().to_ascii_lowercase();
+    let percentile = name == "percentile_cont";
     if function.uses_odbc_syntax
         || !matches!(function.parameters, FunctionArguments::None)
         || function.filter.is_some()
         || function.null_treatment.is_some()
         || function.over.is_some()
-        || !function.within_group.is_empty()
+        || function.within_group.is_empty() == percentile
     {
         return Err(unsupported(
             "aggregate parameters, FILTER, null treatment, window and WITHIN GROUP are outside the current profile",
         ));
     }
-    let name = function.name.to_string().to_ascii_lowercase();
     let FunctionArguments::List(arguments) = &function.args else {
         return Err(invalid(format!("{name} requires an argument")));
     };
@@ -9169,7 +9235,8 @@ fn parse_aggregate_projection(
                 "{name} requires exactly one column argument"
             )));
         };
-        let index = aggregate_argument_index(columns, argument)?;
+        let value = aggregate_argument(function).unwrap_or(argument);
+        let index = aggregate_argument_index(columns, value)?;
         let input_type = &columns[index].data_type;
         let source = match name.as_str() {
             "count" => AggregateSource::Count(index),
@@ -9204,9 +9271,34 @@ fn parse_aggregate_projection(
             "min" => AggregateSource::Min(index),
             "max" => AggregateSource::Max(index),
             _ => {
-                return Err(unsupported(format!(
-                    "aggregate function {name} is not supported"
-                )));
+                if !matches!(
+                    input_type,
+                    RelationalType::SmallInt
+                        | RelationalType::Integer
+                        | RelationalType::BigInt
+                        | RelationalType::Real
+                        | RelationalType::Float
+                        | RelationalType::Decimal { .. }
+                ) {
+                    return Err(invalid(format!("{name} requires a numeric column")));
+                }
+                match (function.within_group.as_slice(), distinct) {
+                    ([], _) => {
+                        let kind = spread::SpreadKind::parse(&name).ok_or_else(|| {
+                            unsupported(format!("aggregate function {name} is not supported"))
+                        })?;
+                        AggregateSource::Spread(index, kind)
+                    }
+                    ([order], false) => AggregateSource::Percentile(
+                        index,
+                        spread::Percentile::parse(argument, order)?,
+                    ),
+                    _ => {
+                        return Err(unsupported(
+                            "PERCENTILE_CONT takes one column in WITHIN GROUP and no DISTINCT",
+                        ));
+                    }
+                }
             }
         };
         let output_type = match source {
@@ -9229,6 +9321,7 @@ fn parse_aggregate_projection(
                 _ => RelationalType::Float,
             },
             AggregateSource::Min(_) | AggregateSource::Max(_) => input_type.clone(),
+            AggregateSource::Spread(..) | AggregateSource::Percentile(..) => RelationalType::Float,
             _ => unreachable!("handled separately"),
         };
         (source, output_type)
@@ -9253,9 +9346,11 @@ fn aggregate_value(
             | AggregateSource::Sum(index)
             | AggregateSource::Avg(index)
             | AggregateSource::Min(index)
-            | AggregateSource::Max(index) => index,
+            | AggregateSource::Max(index)
+            | AggregateSource::Spread(index, _) => index,
             AggregateSource::GroupColumn(_)
             | AggregateSource::CountStar
+            | AggregateSource::Percentile(..)
             | AggregateSource::Expression(_) => {
                 return Err(invalid("DISTINCT requires a column aggregate argument"));
             }
@@ -9291,6 +9386,20 @@ fn aggregate_value(
         AggregateSource::Avg(index) => aggregate_avg(rows, index),
         AggregateSource::Min(index) => aggregate_extreme(rows, index, true),
         AggregateSource::Max(index) => aggregate_extreme(rows, index, false),
+        AggregateSource::Spread(index, kind) => {
+            let mut spread = spread::Spread::default();
+            for row in rows {
+                spread = spread.merge(spread::Spread::of(&row[index])?);
+            }
+            spread.finish(kind)
+        }
+        AggregateSource::Percentile(index, percentile) => {
+            let mut values = Vec::new();
+            for row in rows {
+                spread::Percentile::collect(&mut values, &row[index])?;
+            }
+            Ok(percentile.finish(values))
+        }
         AggregateSource::Expression(ref aggregate) => {
             let parts = aggregate
                 .parts
@@ -9504,10 +9613,15 @@ fn aggregate_having_matches(
 
 fn aggregate_output_index(projection: &[AggregateProjection], expression: &Expr) -> Result<usize> {
     let key = canonical_expression(expression);
+    // An output name is stored without the quotes it may be written with.
+    let name = match expression {
+        Expr::Identifier(name) => normalize_ident(&name.value),
+        _ => key.clone(),
+    };
     let matches = projection
         .iter()
         .enumerate()
-        .filter(|(_, item)| item.name == key || item.expression_key == key)
+        .filter(|(_, item)| item.name == name || item.expression_key == key)
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     match matches.as_slice() {
@@ -9597,6 +9711,32 @@ fn charge_query_operator_bytes(charged: &mut usize, bytes: usize) -> Result<()> 
         )));
     }
     Ok(())
+}
+
+/// Charges `bytes` of state that stays until the answer is complete: the groups
+/// of an aggregate, the rows under a window. Only one operator of a query step
+/// holds such state, so it may take six of the eight operator shares; a join's
+/// hash table and the output keep the other two.
+fn charge_query_state(charged: &mut usize, bytes: usize) -> Result<()> {
+    let budget = query_operator_budget().saturating_mul(6);
+    *charged = charged.saturating_add(bytes);
+    if *charged > budget {
+        return Err(GaussError::SqlLimitExceeded(format!(
+            "{} {budget} bytes",
+            messages::SQL_OPERATOR_MEMORY_PREFIX
+        )));
+    }
+    Ok(())
+}
+
+/// The memory `row` takes while it is kept, with its allocations.
+fn kept_row_bytes(row: &[RelationalValue]) -> usize {
+    let heap = row.iter().fold(0_u64, |bytes, value| {
+        bytes.saturating_add(memory::value_heap_bytes(value))
+    });
+    std::mem::size_of_val(row)
+        .saturating_add(usize::try_from(heap).unwrap_or(usize::MAX))
+        .saturating_add(64)
 }
 
 fn query_operator_budget() -> usize {
@@ -13230,6 +13370,16 @@ fn query_base_tables(query: &Query, inherited_ctes: &HashSet<String>) -> Result<
             visible_ctes.insert(normalize_ident(&cte.alias.name.value));
         }
     }
+    if let Some(ordered) = union_all::ordered(query)? {
+        tables.extend(query_base_tables(&ordered, &visible_ctes)?);
+        return Ok(tables);
+    }
+    if let Some(queries) = union_all::queries(query)? {
+        for query in &queries {
+            tables.extend(query_base_tables(query, &visible_ctes)?);
+        }
+        return Ok(tables);
+    }
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Err(unsupported("set operations are outside relational v1"));
     };
@@ -13298,6 +13448,13 @@ fn factor_base_tables(factor: &TableFactor, visible_ctes: &HashSet<String>) -> R
     }
     let name = table_factor_name(factor)?;
     Ok(if visible_ctes.contains(&name) {
+        // shortcut: names are looked up without their schema, so the table a CTE
+        // hides cannot be read; keep both when a client needs it.
+        if matches!(factor, TableFactor::Table { name, .. } if name.0.len() > 1) {
+            return Err(unsupported(format!(
+                "{factor} is a table, but a CTE has the name {name} too; rename the CTE"
+            )));
+        }
         Vec::new()
     } else {
         vec![name]
@@ -14559,7 +14716,15 @@ fn index_column_name(column: &sqlparser::ast::IndexColumn) -> Result<String> {
     expression_column_name(&column.column.expr)
 }
 
+/// `public` is the only schema, so `public.orders` is `orders`. One quoted name
+/// with a dot in it stays whole: up to 0.10.0 `public.orders` made such a table.
 fn normalize_name(name: &sqlparser::ast::ObjectName) -> String {
+    if let [schema, table] = name.0.as_slice()
+        && let (Some(schema), Some(table)) = (schema.as_ident(), table.as_ident())
+        && schema.value.eq_ignore_ascii_case("public")
+    {
+        return normalize_ident(&table.value);
+    }
     name.to_string().trim_matches('"').to_ascii_lowercase()
 }
 

@@ -32,6 +32,16 @@ enum Accumulator {
         minimum: bool,
         selected: Option<RelationalValue>,
     },
+    Spread {
+        index: usize,
+        kind: spread::SpreadKind,
+        spread: spread::Spread,
+    },
+    Percentile {
+        index: usize,
+        percentile: spread::Percentile,
+        values: Vec<f64>,
+    },
     Expression {
         parts: Vec<Accumulator>,
     },
@@ -39,8 +49,9 @@ enum Accumulator {
 
 struct Group {
     accumulators: Vec<Accumulator>,
-    /// First source row, read by grouped columns and expression aggregates.
-    first: Option<Vec<RelationalValue>>,
+    /// Its grouped columns, in GROUP BY order; the rest of a source row can be
+    /// wide, and no expression over a group may read it.
+    keys: Option<Vec<RelationalValue>>,
 }
 
 impl Accumulator {
@@ -75,6 +86,16 @@ impl Accumulator {
                 minimum: false,
                 selected: None,
             },
+            AggregateSource::Spread(index, kind) => Self::Spread {
+                index: *index,
+                kind: *kind,
+                spread: spread::Spread::default(),
+            },
+            AggregateSource::Percentile(index, percentile) => Self::Percentile {
+                index: *index,
+                percentile: *percentile,
+                values: Vec::new(),
+            },
             AggregateSource::Expression(aggregate) => Self::Expression {
                 parts: aggregate
                     .parts
@@ -83,6 +104,15 @@ impl Accumulator {
                     .collect::<Option<Vec<_>>>()?,
             },
         })
+    }
+
+    /// What a new accumulator takes, with the parts of an expression.
+    fn bytes(&self) -> usize {
+        let parts = match self {
+            Self::Expression { parts } => parts.iter().map(Self::bytes).sum(),
+            _ => 0,
+        };
+        std::mem::size_of::<Self>() + parts
     }
 
     /// Fold one row; returns heap bytes newly retained by this accumulator.
@@ -142,6 +172,15 @@ impl Accumulator {
                 *selected = Some(value.clone());
                 Ok(usize::try_from(next.saturating_sub(previous)).unwrap_or(usize::MAX))
             }
+            Self::Spread { index, spread, .. } => {
+                *spread = spread.merge(spread::Spread::of(&row[*index])?);
+                Ok(0)
+            }
+            Self::Percentile { index, values, .. } => {
+                let held = values.capacity();
+                spread::Percentile::collect(values, &row[*index])?;
+                Ok((values.capacity() - held) * std::mem::size_of::<f64>())
+            }
             Self::Expression { parts } => {
                 let mut retained = 0_usize;
                 for part in parts {
@@ -170,6 +209,10 @@ impl Accumulator {
             Self::Sum { total, .. } => total.sum(),
             Self::Avg { total, count, .. } => total.average(count)?,
             Self::Extreme { selected, .. } => selected.unwrap_or(RelationalValue::Null),
+            Self::Spread { kind, spread, .. } => spread.finish(kind)?,
+            Self::Percentile {
+                percentile, values, ..
+            } => percentile.finish(values),
             Self::Expression { parts } => {
                 let AggregateSource::Expression(aggregate) = &projection.source else {
                     return Err(invalid("aggregate accumulator lost its source"));
@@ -243,9 +286,13 @@ pub(super) fn execute_streaming_aggregate(
         return Ok(None);
     };
     drop(template);
+    // A grouped column has nothing to fold, so a group keeps no state for it.
+    let is_grouped =
+        |item: &AggregateProjection| matches!(item.source, AggregateSource::GroupColumn(_));
     let fresh = || -> Vec<Accumulator> {
         projection
             .iter()
+            .filter(|item| !is_grouped(item))
             .map(|item| Accumulator::new(item).expect("checked above"))
             .collect()
     };
@@ -256,7 +303,7 @@ pub(super) fn execute_streaming_aggregate(
             String::new(),
             Group {
                 accumulators: fresh(),
-                first: None,
+                keys: None,
             },
         );
     }
@@ -278,40 +325,60 @@ pub(super) fn execute_streaming_aggregate(
         let group = match groups.entry(key) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
+                let accumulators = fresh();
                 let bytes = entry
                     .key()
                     .len()
-                    .saturating_add(projection.len() * std::mem::size_of::<Accumulator>())
+                    .saturating_add(accumulators.iter().map(Accumulator::bytes).sum())
                     .saturating_add(64);
-                charge_query_operator_bytes(&mut charged, bytes)?;
+                charge_query_state(&mut charged, bytes)?;
                 entry.insert(Group {
-                    accumulators: fresh(),
-                    first: None,
+                    accumulators,
+                    keys: None,
                 })
             }
         };
-        if group.first.is_none() {
-            charge_query_operator_row(&mut charged, row)?;
-            group.first = Some(row.to_vec());
+        if group.keys.is_none() {
+            let keys = group_columns
+                .iter()
+                .map(|index| row[*index].clone())
+                .collect::<Vec<_>>();
+            charge_query_state(&mut charged, kept_row_bytes(&keys))?;
+            group.keys = Some(keys);
         }
         for accumulator in &mut group.accumulators {
             let retained = accumulator.add(row)?;
             if retained > 0 {
-                charge_query_operator_bytes(&mut charged, retained)?;
+                charge_query_state(&mut charged, retained)?;
             }
         }
         Ok(())
     })?;
     let mut rows = Vec::with_capacity(groups.len());
+    // Finishing a group reads its columns at their place in a source row.
+    let mut source = vec![RelationalValue::Null; aggregate_columns.len()];
     for group in groups.into_values() {
         check_sql_cancelled()?;
-        let first = group.first;
+        let first = group.keys.map(|keys| {
+            for (index, key) in group_columns.iter().zip(keys) {
+                source[*index] = key;
+            }
+            &source
+        });
+        let mut accumulators = group.accumulators.into_iter();
         rows.push(
-            group
-                .accumulators
-                .into_iter()
-                .zip(&projection)
-                .map(|(accumulator, item)| accumulator.finish(item, first.as_ref()))
+            projection
+                .iter()
+                .map(|item| {
+                    let accumulator = if is_grouped(item) {
+                        Accumulator::First
+                    } else {
+                        accumulators
+                            .next()
+                            .ok_or_else(|| invalid("aggregate group lost its state"))?
+                    };
+                    accumulator.finish(item, first)
+                })
                 .collect::<Result<Vec<_>>>()?,
         );
     }

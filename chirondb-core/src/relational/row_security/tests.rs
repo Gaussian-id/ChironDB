@@ -1795,3 +1795,62 @@ fn native_columns_inside_derived_tables_and_windows_keep_their_authority() {
         );
     }
 }
+
+#[test]
+fn native_percentile_and_filter_columns_need_their_authority() {
+    let (_root, _authority, identity, mut state) = fixture();
+    for sql in [
+        "CREATE TABLE docs (id BIGINT PRIMARY KEY, secret BIGINT)",
+        "INSERT INTO docs VALUES (1, 42)",
+    ] {
+        run(&mut state, &identity, sql).unwrap();
+    }
+    let queries = [
+        // The answer is a value of the column, as for MIN.
+        "SELECT PERCENTILE_CONT(0) WITHIN GROUP (ORDER BY secret) FROM docs",
+        "SELECT STDDEV_POP(secret) FROM docs",
+        "SELECT COUNT(*) FILTER (WHERE secret = 42) FROM docs",
+        "SELECT p FROM (SELECT PERCENTILE_CONT(0) WITHIN GROUP (ORDER BY secret) AS p FROM docs) d",
+    ];
+    for actions in [PropertyAction::Read, PropertyAction::Query] {
+        restrict(&mut state, &[actions]);
+        for query in queries {
+            denied(&mut state, &identity, query);
+        }
+    }
+    restrict(&mut state, &[PropertyAction::Read, PropertyAction::Query]);
+    for query in queries {
+        run(&mut state, &identity, query).unwrap();
+    }
+}
+
+#[test]
+fn native_union_all_columns_keep_the_authority_of_every_query() {
+    let (_root, _authority, identity, mut state) = fixture();
+    for sql in [
+        "CREATE TABLE docs (id BIGINT PRIMARY KEY, secret BIGINT)",
+        "INSERT INTO docs VALUES (1, 42)",
+    ] {
+        run(&mut state, &identity, sql).unwrap();
+    }
+    let read = "SELECT id FROM docs UNION ALL SELECT secret FROM docs";
+    let queries = [
+        "SELECT id FROM docs UNION ALL SELECT id FROM docs WHERE secret = 42",
+        "SELECT id FROM docs WHERE secret = 42 UNION ALL SELECT id FROM docs",
+        // The second query decides the order as much as the first does.
+        "SELECT id AS n FROM docs UNION ALL SELECT secret FROM docs ORDER BY n",
+        "SELECT id AS n FROM docs UNION ALL SELECT secret FROM docs ORDER BY 1",
+        "SELECT n FROM (SELECT id AS n FROM docs UNION ALL SELECT secret FROM docs) d WHERE n > 0",
+    ];
+    restrict(&mut state, &[PropertyAction::Read]);
+    run(&mut state, &identity, read).unwrap();
+    for query in queries {
+        denied(&mut state, &identity, query);
+    }
+    restrict(&mut state, &[PropertyAction::Query]);
+    denied(&mut state, &identity, read);
+    restrict(&mut state, &[PropertyAction::Read, PropertyAction::Query]);
+    for query in queries.into_iter().chain([read]) {
+        run(&mut state, &identity, query).unwrap();
+    }
+}

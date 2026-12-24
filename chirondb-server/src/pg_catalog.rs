@@ -35,6 +35,7 @@ use crate::pgvector_exec::{ColumnSpec, PgType, QueryResponse};
 
 const RELATIONAL_TABLE_OID_BASE: u64 = 100_000;
 const RELATIONAL_INDEX_OID_BASE: u64 = 200_000;
+mod keys;
 mod ownership;
 pub(crate) use ownership::{CatalogPlan, CatalogResponse};
 

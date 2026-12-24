@@ -144,6 +144,7 @@ fn native_sql_expression_depth_is_bounded() {
                         ")".repeat(2000)
                     ),
                     format!("SELECT 1 {}", "UNION SELECT 1 ".repeat(4000)),
+                    format!("SELECT 1 {}", "UNION ALL SELECT 1 ".repeat(33)),
                     format!("CREATE TABLE points(v INTEGER{})", "[]".repeat(4000)),
                 ] {
                     assert!(chirondb::RelationalEngine::analyze_statement(&sql).is_err());
@@ -157,6 +158,9 @@ fn native_sql_expression_depth_is_bounded() {
                         vec!["(1,'value')"; 1000].join(",")
                     ),
                     "SELECT '[UNION INTERSECT EXCEPT]' FROM points".to_owned(),
+                    // Copying one level takes 18 KiB of stack in a debug build and
+                    // 4 KiB in a release build, so 32 levels do not fit in here.
+                    format!("SELECT 1 {}", "UNION ALL SELECT 1 ".repeat(16)),
                 ] {
                     assert!(chirondb::RelationalEngine::analyze_statement(&sql).is_ok());
                 }

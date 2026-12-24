@@ -78,6 +78,8 @@ enum Route {
     Server,
     Tables(usize),
     Columns(usize),
+    /// `table_constraints` or `key_column_usage`, and the columns asked for.
+    Keys(&'static str, usize),
     ReflectionColumns,
     Domains,
     Enums,
@@ -216,6 +218,7 @@ impl CatalogPlan {
         let response = match self.route {
             Route::Tables(_) => information_schema_tables(tables, collections, sql, allows),
             Route::Columns(_) => information_schema_columns(tables, collections, sql, allows),
+            Route::Keys(relation, _) => keys::respond(tables, sql, relation, allows),
             Route::ReflectionColumns => Some(sqlalchemy_columns(tables, allows)),
             Route::Constraints => Some(sqlalchemy_constraints(tables, parameters, allows)),
             Route::ForeignKeys => Some(sqlalchemy_foreign_keys(tables, allows)),
@@ -244,7 +247,7 @@ impl CatalogPlan {
         allows: &impl Fn(&str) -> bool,
     ) -> Result<usize> {
         let width = match self.route {
-            Route::Tables(n) | Route::Columns(n) => n,
+            Route::Tables(n) | Route::Columns(n) | Route::Keys(_, n) => n,
             _ => 14,
         };
         let mut rows = 0usize;
@@ -258,6 +261,7 @@ impl CatalogPlan {
                 Route::Constraints => add(1, table.unique_constraints.len())?,
                 Route::ForeignKeys => table.foreign_keys.len().max(1),
                 Route::Checks => table.check_constraints.len().max(1),
+                Route::Keys(..) => keys::bound(table).0,
                 Route::Indexes | Route::Index | Route::IndexNames => table.indexes.len(),
                 _ => 1,
             };
@@ -272,6 +276,7 @@ impl CatalogPlan {
                         }
                     }
                 }
+                Route::Keys(..) => text = add(text, keys::bound(table).1)?,
                 Route::Attribute => {
                     for column in &table.columns {
                         text = add(text, column.name.len())?;
@@ -376,6 +381,8 @@ fn default_text_bound(value: &crate::RelationalValue) -> Result<usize> {
 fn projection_count(sql: &str, relation: &str, allowed: &[&str]) -> Option<usize> {
     let marker = match relation {
         "tables" => " from information_schema.tables",
+        "table_constraints" => " from information_schema.table_constraints",
+        "key_column_usage" => " from information_schema.key_column_usage",
         _ => " from information_schema.columns",
     };
     let selected = sql.strip_prefix("select ")?.split_once(marker)?.0;
@@ -466,6 +473,14 @@ fn classify(sql: &str) -> Option<Route> {
         )
     {
         return Some(Route::Tables(n));
+    }
+    for (relation, allowed) in [
+        ("table_constraints", keys::CONSTRAINTS),
+        ("key_column_usage", keys::KEY_COLUMNS),
+    ] {
+        if let Some(n) = projection_count(sql, relation, allowed) {
+            return Some(Route::Keys(relation, n));
+        }
     }
     if sql.contains(" from information_schema.columns")
         && let Some(n) = projection_count(

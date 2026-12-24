@@ -12,13 +12,13 @@
 //! - INSERT INTO t VALUES (…)                               → `Db::upsert`
 //! - DELETE FROM t [WHERE …]                                → `Db::delete[_by_filter]`
 //! - DROP TABLE                                             → `Db::delete_collection`
-//! - SET / SHOW                                             → session-state stubs
+//! - SET / SHOW                                             → `wire_postgres::settings`
 //!
 //! Text format only (v1). Extended query protocol, binary format, COPY:
 //! deferred per spec §7.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::json;
 
@@ -28,6 +28,7 @@ use crate::pgvector_parser::{
     SelectItem, SqlType, Statement, TxnKeyword, VectorOp,
 };
 use crate::rbac::Permission;
+use crate::wire_postgres::settings::Settings;
 use crate::{CollectionConfig, DistanceMetric, Filter, GaussError, Point, SearchRequest};
 use chirondb_core::security::{Action, AuthenticatedIdentity, NewPoint};
 
@@ -191,11 +192,49 @@ pub struct SessionState {
     pub index_opclass: Arc<Mutex<HashMap<String, HashMap<String, OpClass>>>>,
     /// `collection name → primary-key column from CREATE TABLE`.
     pub primary_keys: Arc<Mutex<HashMap<String, String>>>,
+    settings: Arc<Mutex<Settings>>,
 }
 
 impl SessionState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn with_settings(settings: Settings) -> Self {
+        Self {
+            settings: Arc::new(Mutex::new(settings)),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn settings(&self) -> MutexGuard<'_, Settings> {
+        self.settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Runs `SET`, or answers `SHOW`.
+    pub(crate) fn setting(&self, statement: Statement) -> Result<QueryResponse, ExecError> {
+        match statement {
+            Statement::Set { name, value, local } => {
+                self.settings()
+                    .set(&name, &value, local)
+                    .map_err(ExecError::InvalidArgument)?;
+                Ok(QueryResponse::CommandTag("SET".into()))
+            }
+            Statement::Show { name } => {
+                let value = self.settings().show(&name);
+                Ok(QueryResponse::RowSet {
+                    rows: vec![vec![Some(value.unwrap_or_else(|| show_value(&name)))]],
+                    columns: vec![ColumnSpec {
+                        name,
+                        pg_type: PgType::Text,
+                    }],
+                    tag: "SHOW".into(),
+                })
+            }
+            _ => Err(ExecError::Engine("not a session statement".into())),
+        }
     }
 }
 
@@ -235,15 +274,7 @@ pub fn execute_protected(
         Statement::Select(sel) => exec_select_with_identity(db, session, identity, sel),
         Statement::Delete(del) => exec_delete_protected(db, identity, del),
         Statement::DropTable(dt) => exec_drop_table_protected(db, session, identity, dt),
-        Statement::Set { .. } => Ok(QueryResponse::CommandTag("SET".into())),
-        Statement::Show { name } => Ok(QueryResponse::RowSet {
-            columns: vec![ColumnSpec {
-                name: name.clone(),
-                pg_type: PgType::Text,
-            }],
-            rows: vec![vec![Some(show_value(&name))]],
-            tag: "SHOW".into(),
-        }),
+        Statement::Set { .. } | Statement::Show { .. } => session.setting(stmt),
         Statement::TransactionControl(_) => Err(ExecError::Unsupported {
             message: "pgvector statements are not supported inside a relational transaction".into(),
             hint: "#transactions",
@@ -267,15 +298,7 @@ fn execute_inner(
         Statement::Select(sel) => exec_select(db, session, principal, sel),
         Statement::Delete(del) => exec_delete(db, principal, del),
         Statement::DropTable(dt) => exec_drop_table(db, session, dt),
-        Statement::Set { .. } => Ok(QueryResponse::CommandTag("SET".to_string())),
-        Statement::Show { name } => Ok(QueryResponse::RowSet {
-            columns: vec![ColumnSpec {
-                name: name.clone(),
-                pg_type: PgType::Text,
-            }],
-            rows: vec![vec![Some(show_value(&name))]],
-            tag: "SHOW".to_string(),
-        }),
+        Statement::Set { .. } | Statement::Show { .. } => session.setting(stmt),
         Statement::TransactionControl(kw) => Err(ExecError::Unsupported {
             message: match kw {
                 TxnKeyword::Begin => {

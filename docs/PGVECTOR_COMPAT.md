@@ -72,6 +72,26 @@ and a changed table listing still gets the general `pg_class` rows, as before;
 both ignore the `WHERE` clause. Other changed probes and other catalog queries
 are not answered.
 
+`information_schema.table_constraints` and `information_schema.key_column_usage`
+list the primary, unique and foreign keys that the caller may see. For a
+foreign key, `key_column_usage` also has `referenced_table_schema`,
+`referenced_table_name` and `referenced_column_name`, so no join is needed.
+`WHERE` takes `column = 'value'` conditions joined with `AND`, and `ORDER BY`
+takes `table_name, constraint_name, ordinal_position` or the first of these.
+Other forms are refused.
+
+## session-settings
+
+`statement_timeout` and `default_transaction_read_only` can be set with `SET`,
+`SET LOCAL` and the `options` of the connection, returned to the value of the
+connection with `RESET`, and read with `SHOW`. A statement that runs out of time
+fails with SQLSTATE `57014`; a pgvector search that has already started is not
+interrupted. `BEGIN READ ONLY`, `START TRANSACTION READ ONLY` and
+`SET TRANSACTION READ ONLY` make a transaction read-only, and
+`SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` the whole session. A write
+then fails with SQLSTATE `25006`. `ROLLBACK TO SAVEPOINT` does not undo a `SET`;
+`ROLLBACK` does. Other settings are accepted and have no effect.
+
 ## operators
 
 `<->` (L2), `<#>` (dot) and `<=>` (cosine). `<+>` (L1) is not supported.

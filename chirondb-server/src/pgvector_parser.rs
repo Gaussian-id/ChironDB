@@ -37,11 +37,12 @@ pub enum Statement {
     Delete(Delete),
     CreateIndex(CreateIndex),
     DropTable(DropTable),
-    /// `SET name = value` / `SET name TO value`. Recorded for session-state
-    /// shims; v1 ignores the value.
+    /// `SET [SESSION | LOCAL] name = value` / `… TO value`. The session acts on
+    /// the names in `wire_postgres::settings` and ignores the others.
     Set {
         name: String,
         value: String,
+        local: bool,
     },
     /// `SHOW name` — used by libpq probes.
     Show {
@@ -922,6 +923,15 @@ impl Parser {
             "delete" => self.parse_delete().map(Statement::Delete),
             "drop" => self.parse_drop(),
             "set" => self.parse_set(),
+            // As `SET … TO DEFAULT`; the name can be `ALL`.
+            "reset" => {
+                self.pos += 1;
+                Ok(Statement::Set {
+                    name: self.parse_identifier()?,
+                    value: "default".into(),
+                    local: false,
+                })
+            }
             "show" => self.parse_show(),
             "begin" | "start" => {
                 self.pos += 1;
@@ -1470,6 +1480,10 @@ impl Parser {
 
     fn parse_set(&mut self) -> ParseResult<Statement> {
         self.expect_keyword("set")?;
+        let local = self.consume_keyword("local");
+        if !local {
+            let _ = self.consume_keyword("session");
+        }
         let name = self.parse_identifier()?;
         if !self.consume(&Token::Eq) {
             let _ = self.consume_keyword("to");
@@ -1490,6 +1504,7 @@ impl Parser {
         Ok(Statement::Set {
             name,
             value: value.trim().to_string(),
+            local,
         })
     }
 

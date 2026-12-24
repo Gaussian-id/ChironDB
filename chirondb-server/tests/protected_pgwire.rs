@@ -793,6 +793,17 @@ async fn scram_sql_password_authenticates_and_rotates_without_changing_bearer() 
         }
     }
     assert!(visible_columns > 0, "granted table columns remain visible");
+    for (sql, refused) in [
+        (b"BEGIN READ ONLY\0".as_slice(), false),
+        (b"CREATE TABLE written (id BIGINT PRIMARY KEY)\0", true),
+        (b"ROLLBACK\0", false),
+    ] {
+        send(&mut catalog_client, b'Q', sql).await;
+        let replies = pg_collect(&mut catalog_client).await;
+        let error = replies.iter().find(|(kind, _)| *kind == b'E');
+        assert_eq!(error.is_some(), refused, "{replies:?}");
+        assert!(error.is_none_or(|(_, body)| body.windows(6).any(|field| field == b"C25006")));
+    }
     drop(catalog_client);
     catalog_task.await.unwrap();
     assert_overload_recovery(&db, &issued.password).await;
