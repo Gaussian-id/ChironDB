@@ -481,3 +481,99 @@ fn catalog_incarnations_round_trip_through_the_legacy_checkpoint() {
     journal.set_catalog_incarnations(huge).unwrap();
     assert!(journal.catalog_incarnations().unwrap().is_none());
 }
+
+/// One commit whose mutation is about 1 MiB of journal bytes.
+fn commit_large(journal: &TransactionJournal, index: usize) {
+    let transaction = journal
+        .commit(
+            TransactionTarget::Collection {
+                name: "docs".into(),
+            },
+            WalEntry::DeleteBatch {
+                ids: vec![format!("{index}-{}", "x".repeat(1024 * 1024))],
+            },
+            TransactionAudit::mutation("delete", Some("docs"), &context(), Value::Null),
+        )
+        .unwrap();
+    complete(journal, &transaction);
+}
+
+#[test]
+fn few_large_commits_checkpoint_while_running_and_continue_the_digest() {
+    let parent = tempfile::tempdir().unwrap();
+    let decoded = |journal: &TransactionJournal| {
+        let inner = journal.inner.lock().unwrap();
+        (
+            inner.state.recovery_decoded_records,
+            inner.state.committed_count,
+        )
+    };
+    let journal = TransactionJournal::open(parent.path()).unwrap();
+    commit_large(&journal, 0);
+    journal.maintain_checkpoint().unwrap();
+    assert_eq!(journal.completed_checkpoint_frontier().unwrap(), 0);
+    for index in 1..65 {
+        commit_large(&journal, index);
+    }
+    // A stopping server or a restore must not wait for the hashing.
+    let started = std::time::Instant::now();
+    crate::relational::with_sql_deadline(started + std::time::Duration::from_millis(1), || {
+        Wal::digest_prefix(journal.dir(), None, 65 * 1024 * 1024)
+    })
+    .unwrap_err();
+    journal.maintain_checkpoint().unwrap();
+    assert_eq!(journal.completed_checkpoint_frontier().unwrap(), 65);
+    // Not checkpointed again: a crash replays only this commit.
+    commit_large(&journal, 65);
+    journal.maintain_checkpoint().unwrap();
+    drop(journal);
+    let journal = TransactionJournal::open(parent.path()).unwrap();
+    assert_eq!(decoded(&journal), (4, 66));
+    // The reopened digest continues over bytes appended by this process.
+    for index in 66..130 {
+        commit_large(&journal, index);
+    }
+    journal.checkpoint_completed_frontier().unwrap();
+    drop(journal);
+    let journal = TransactionJournal::open(parent.path()).unwrap();
+    assert_eq!(decoded(&journal), (0, 130));
+}
+
+#[test]
+fn running_checkpoint_waits_for_unfinished_decisions() {
+    let parent = tempfile::tempdir().unwrap();
+    let journal = TransactionJournal::open(parent.path()).unwrap();
+    for index in 0..65 {
+        commit_large(&journal, index);
+    }
+    let pending = commit_legacy(&journal, 65);
+    journal
+        .mark_projected(pending.prepare.transaction_id, ProjectionKind::Storage)
+        .unwrap();
+    // As with a deferred marker: projected in memory, not yet durable.
+    journal.inner.lock().unwrap().state.pending_audit = 0;
+    journal.maintain_checkpoint().unwrap();
+    assert_eq!(journal.completed_checkpoint_frontier().unwrap(), 0);
+    {
+        let mut inner = journal.inner.lock().unwrap();
+        assert_eq!(inner.state.completed.len(), 65, "no partial index flush");
+        inner.state.pending_audit = 1;
+    }
+    complete(&journal, &pending);
+    journal.maintain_checkpoint().unwrap();
+    assert_eq!(journal.completed_checkpoint_frontier().unwrap(), 66);
+}
+
+#[test]
+fn checkpoints_get_rarer_as_the_decision_history_grows() {
+    let state = |committed_count| JournalState {
+        committed_count,
+        checkpointed_end: 1000,
+        ..JournalState::default()
+    };
+    assert!(!due(&state(1_000), 1000 + CHECKPOINT_BYTES - 1));
+    assert!(due(&state(1_000), 1000 + CHECKPOINT_BYTES));
+    // Publication reads the whole index, so it waits for as many new bytes.
+    assert!(!due(&state(1_000_000), 1000 + CHECKPOINT_BYTES));
+    assert!(due(&state(1_000_000), 1000 + 1_000_000 * INDEX_BYTES));
+}

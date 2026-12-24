@@ -70,7 +70,7 @@ fn assert_shed_record(shed: &Value, admitted: &Value, operation: &str) {
 async fn shed_request_writes_single_audit_record() {
     let client = reqwest::Client::new();
 
-    // Work limit: one slot and an eight-deep queue, so of ten concurrent
+    // Work limit: one slot and a 32-deep queue, so of 34 concurrent
     // requests exactly one is shed while the gate is closed.
     let directory = tempfile::tempdir().unwrap();
     let db = Db::open(directory.path()).unwrap();
@@ -78,7 +78,7 @@ async fn shed_request_writes_single_audit_record() {
     let auth = AuthConfig::disabled().with_work_limits(1, 1);
     let address = serve(router(&db, auth, Arc::clone(&gate), Arc::default())).await;
     let mut requests = tokio::task::JoinSet::new();
-    for index in 0..10 {
+    for index in 0..34 {
         let request = client
             .post(format!("http://{address}/collections/docs/search"))
             .header("x-request-id", format!("work-{index}"))
@@ -98,7 +98,7 @@ async fn shed_request_writes_single_audit_record() {
         assert_eq!(status, StatusCode::OK, "work-{index}");
         admitted.push(index);
     }
-    assert_eq!(admitted.len(), 9);
+    assert_eq!(admitted.len(), 33);
     let rows = records(directory.path());
     let shed = for_request(&rows, &format!("work-{}", first.0));
     assert_eq!(shed.len(), 1, "a shed request writes one record: {shed:?}");
@@ -164,10 +164,10 @@ async fn shed_response_is_delayed_without_holding_a_work_slot() {
     let db = Db::open(directory.path()).unwrap();
     let gate = Arc::new(Semaphore::new(0));
     let entered = Arc::new(AtomicUsize::new(0));
-    // One slot and an eight-deep queue: the tenth request is shed.
+    // One slot and a 32-deep queue: the 34th request is shed.
     let auth = AuthConfig::disabled().with_work_limits(1, 1);
     let router = router(&db, auth, Arc::clone(&gate), Arc::clone(&entered));
-    let admitted = (0..9).map(|_| call(&router, None)).collect::<Vec<_>>();
+    let admitted = (0..33).map(|_| call(&router, None)).collect::<Vec<_>>();
     settle().await;
     assert_eq!(entered.load(Ordering::Acquire), 1);
     let started = Instant::now();
@@ -306,7 +306,7 @@ fn shed_storm_does_not_starve_admitted_request() {
         "no request was admitted"
     );
 
-    // 50 more requests: eight queue behind the admitted one, 42 are shed.
+    // 50 more requests: 32 queue behind the admitted one, 18 are shed.
     let (sender, statuses) = std::sync::mpsc::channel();
     for _ in 0..50 {
         let (send, sender) = (send.clone(), sender.clone());
@@ -314,7 +314,7 @@ fn shed_storm_does_not_starve_admitted_request() {
     }
     let storm = Instant::now();
     let mut shed = 0;
-    while shed < 42 {
+    while shed < 18 {
         let Ok((status, _)) = statuses.recv_timeout(Duration::from_secs(4)) else {
             break;
         };
@@ -327,14 +327,14 @@ fn shed_storm_does_not_starve_admitted_request() {
     gate.add_permits(1);
     let admitted = admitted.join().unwrap();
     let admitted_elapsed = opened.elapsed();
-    let queued = (0..8)
+    let queued = (0..32)
         .map(|_| statuses.recv_timeout(Duration::from_secs(10)).unwrap().0)
         .collect::<Vec<_>>();
     std::fs::write(&release, b"continue").unwrap();
     fallback.join().unwrap();
     runtime.shutdown_background();
 
-    assert_eq!(shed, 42, "shed requests did not answer within the bound");
+    assert_eq!(shed, 18, "shed requests did not answer within the bound");
     assert!(
         shed_elapsed < Duration::from_secs(2),
         "shed responses took {shed_elapsed:?}"

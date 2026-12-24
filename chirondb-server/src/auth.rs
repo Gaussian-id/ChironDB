@@ -221,10 +221,18 @@ impl AuthConfig {
             .await
     }
 
-    pub(crate) async fn begin_search_work(&self, principal: &Permission) -> Option<WorkPermit> {
+    /// Admission for one PostgreSQL wire query: HTTP's, with a short queue
+    /// of PostgreSQL requests per tenant, because a waiting query keeps its
+    /// whole message in the shared SQL pool.
+    pub(crate) async fn begin_pg_work(&self, principal: &Permission) -> Option<WorkPermit> {
         self.work_limiter
-            .acquire_borrowing(principal.rate_limit_key())
+            .acquire_borrowing_with_reserve_sql(principal.rate_limit_key())
             .await
+    }
+
+    /// Admission for one gRPC search; it keeps one slot free like HTTP.
+    pub(crate) async fn begin_search_work(&self, principal: &Permission) -> Option<WorkPermit> {
+        self.begin_http_work(principal).await
     }
 
     #[cfg(test)]
@@ -1345,6 +1353,26 @@ mod tests {
             3,
             "HTTP borrowing must never take the last slot"
         );
+        assert!(
+            auth.try_begin_work(&b).is_some(),
+            "another tenant's strict request must be admitted immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn grpc_search_leaves_a_slot_for_another_tenants_strict_request() {
+        use std::time::Duration;
+        // 4 cores: 5 slots.
+        let auth = AuthConfig::disabled().with_work_limits(5, 1);
+        let a = Permission::unrestricted_for("a".to_string());
+        let b = Permission::unrestricted_for("b".to_string());
+        let mut held = Vec::new();
+        while let Ok(Some(permit)) =
+            tokio::time::timeout(Duration::ZERO, auth.begin_search_work(&a)).await
+        {
+            held.push(permit);
+        }
+        assert_eq!(held.len(), 4, "gRPC Search must never take the last slot");
         assert!(
             auth.try_begin_work(&b).is_some(),
             "another tenant's strict request must be admitted immediately"

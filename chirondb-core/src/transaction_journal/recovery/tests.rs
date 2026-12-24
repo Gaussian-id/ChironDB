@@ -103,6 +103,10 @@ fn legacy_descriptors_validate_original_prepare_and_never_silently_skip_missing_
     let journal = TransactionJournal::open(temp.path()).unwrap();
     let transaction = delete(&journal, "one");
     complete(&journal, &transaction);
+    // Decisions written before standard journals kept descriptors.
+    for reference in journal.inner.lock().unwrap().state.prepares.values_mut() {
+        reference.recovery = None;
+    }
     let mut count = 0;
     journal
         .for_each_recovery(
@@ -272,6 +276,42 @@ fn compact_history_scan_does_not_open_prepare_frames() {
             .is_err()
     );
     assert!(journal.for_each_committed(|_| unreachable!()).is_err());
+}
+
+/// Standard installations never activate the authority format; their restart
+/// must not decode every mutation body again either.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn standard_history_scan_does_not_open_prepare_frames() {
+    let temp = tempfile::tempdir().unwrap();
+    let journal = TransactionJournal::open(temp.path()).unwrap();
+    let transaction = delete(&journal, "one");
+    complete(&journal, &transaction);
+    for reopened in [false, true] {
+        let journal = if reopened {
+            TransactionJournal::open(temp.path()).unwrap()
+        } else {
+            Arc::clone(&journal)
+        };
+        let marker = temp.path().join("marker");
+        let release = temp.path().join("release");
+        let _env = crate::failpoint::test_env(
+            "error:transaction.scan.before_prepare_read",
+            &marker,
+            &release,
+        );
+        let mut count = 0;
+        journal
+            .for_each_recovery(
+                |_| {
+                    count += 1;
+                    Ok(false)
+                },
+                |_| unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
 }
 
 #[test]

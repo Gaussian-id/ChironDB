@@ -8,6 +8,30 @@ pub(crate) struct WalPrefix {
     base_lsn: u64,
     pub(crate) end_lsn: u64,
     digest: [u8; 32],
+    /// The digest can continue over appended bytes. Absent in older
+    /// checkpoints, whose digest starts with `end_lsn`.
+    #[serde(default)]
+    running: bool,
+}
+
+/// The digest of a retained prefix, kept so that the next checkpoint hashes
+/// only the bytes appended since. Also proof that the prefix was verified.
+#[derive(Clone, Debug)]
+pub(crate) struct PrefixDigest {
+    base_lsn: u64,
+    end_lsn: u64,
+    hash: Sha256,
+}
+
+impl PrefixDigest {
+    pub(crate) fn prefix(&self) -> WalPrefix {
+        WalPrefix {
+            base_lsn: self.base_lsn,
+            end_lsn: self.end_lsn,
+            digest: self.hash.clone().finalize().into(),
+            running: true,
+        }
+    }
 }
 
 impl Wal {
@@ -54,41 +78,59 @@ impl Wal {
     }
 
     /// The caller supplies an end boundary from a completed scan or live WAL.
-    pub(crate) fn checkpoint_prefix(dir: &Path, end_lsn: u64) -> Result<WalPrefix> {
-        // Fixed range output and reader/header roots, before opening files.
-        // Persistent ciphertext mappings and shared chunk cache are separate.
-        let _memory = layout::root(dir, std::mem::size_of::<WalPrefix>() + 64 * 1024)?;
+    /// `from` is the digest of an earlier boundary of the same live WAL.
+    pub(crate) fn digest_prefix(
+        dir: &Path,
+        from: Option<&PrefixDigest>,
+        end_lsn: u64,
+    ) -> Result<PrefixDigest> {
         let base_lsn = read_wal_base(dir)?.lsn;
-        if end_lsn < base_lsn {
-            return Err(wal_corruption(dir, "checkpoint precedes retained WAL"));
-        }
+        let mut digest = match from {
+            Some(from) if from.base_lsn == base_lsn && from.end_lsn <= end_lsn => from.clone(),
+            _ => {
+                let mut hash = Sha256::new();
+                hash.update(base_lsn.to_le_bytes());
+                PrefixDigest {
+                    base_lsn,
+                    end_lsn: base_lsn,
+                    hash,
+                }
+            }
+        };
+        hash_retained(dir, base_lsn, digest.end_lsn, end_lsn, &mut digest.hash)?;
+        digest.end_lsn = end_lsn;
+        Ok(digest)
+    }
+
+    fn old_checkpoint_prefix(dir: &Path, end_lsn: u64) -> Result<WalPrefix> {
+        let base_lsn = read_wal_base(dir)?.lsn;
         let mut hash = Sha256::new();
         hash.update(base_lsn.to_le_bytes());
         hash.update(end_lsn.to_le_bytes());
-        let mut offset = base_lsn;
-        for segment in wal_segments(dir)? {
-            let mut reader = WalRangeReader::open(&segment.path)?;
-            let take = end_lsn.saturating_sub(offset).min(reader.len() as u64) as usize;
-            for start in (0..take).step_by(64 * 1024) {
-                hash.update(reader.read_range_admitted(start..(start + 64 * 1024).min(take))?);
-            }
-            offset += take as u64;
-            if offset == end_lsn {
-                break;
-            }
-        }
-        if offset != end_lsn {
-            return Err(wal_corruption(dir, "checkpoint exceeds retained WAL"));
-        }
+        hash_retained(dir, base_lsn, base_lsn, end_lsn, &mut hash)?;
         Ok(WalPrefix {
             base_lsn,
             end_lsn,
             digest: hash.finalize().into(),
+            running: false,
         })
     }
 
-    pub(crate) fn matches_checkpoint_prefix(dir: &Path, prefix: &WalPrefix) -> Result<bool> {
-        Ok(Self::checkpoint_prefix(dir, prefix.end_lsn)? == *prefix)
+    #[cfg(test)]
+    pub(crate) fn checkpoint_prefix(dir: &Path, end_lsn: u64) -> Result<WalPrefix> {
+        Ok(Self::digest_prefix(dir, None, end_lsn)?.prefix())
+    }
+
+    /// The digest of `prefix` if the retained bytes still match it.
+    pub(crate) fn verify_checkpoint_prefix(
+        dir: &Path,
+        prefix: &WalPrefix,
+    ) -> Result<Option<PrefixDigest>> {
+        if !prefix.running && Self::old_checkpoint_prefix(dir, prefix.end_lsn)? != *prefix {
+            return Ok(None);
+        }
+        let digest = Self::digest_prefix(dir, None, prefix.end_lsn)?;
+        Ok((!prefix.running || digest.prefix() == *prefix).then_some(digest))
     }
 
     #[cfg(test)]
@@ -97,7 +139,7 @@ impl Wal {
         prefix: &WalPrefix,
         mut visitor: impl FnMut(WalRecord) -> Result<()>,
     ) -> Result<WalScanStats> {
-        if !Self::matches_checkpoint_prefix(dir, prefix)? {
+        if Self::verify_checkpoint_prefix(dir, prefix)?.is_none() {
             return Err(wal_corruption(dir, "checkpoint WAL prefix changed"));
         }
         scan_frames_inner(
@@ -113,12 +155,9 @@ impl Wal {
     }
     pub(crate) fn recover_journal_checkpoint_suffix(
         dir: &Path,
-        prefix: &WalPrefix,
+        prefix: &PrefixDigest,
         mut visitor: impl FnMut(crate::relational::wal_decode::Owned<WalRecord>) -> Result<()>,
     ) -> Result<WalScanStats> {
-        if !Self::matches_checkpoint_prefix(dir, prefix)? {
-            return Err(wal_corruption(dir, "checkpoint WAL prefix changed"));
-        }
         scan_frames_decoded(
             dir,
             prefix.end_lsn,
@@ -132,6 +171,34 @@ impl Wal {
             },
         )
     }
+}
+
+/// Hash the retained bytes between two absolute positions.
+fn hash_retained(dir: &Path, base: u64, from: u64, end: u64, hash: &mut Sha256) -> Result<()> {
+    // Fixed range output and reader/header roots, before opening files.
+    // Persistent ciphertext mappings and shared chunk cache are separate.
+    let _memory = layout::root(dir, std::mem::size_of::<PrefixDigest>() + 64 * 1024)?;
+    if from < base || end < from {
+        return Err(wal_corruption(dir, "checkpoint precedes retained WAL"));
+    }
+    let mut offset = base;
+    for segment in wal_segments(dir)? {
+        let mut reader = WalRangeReader::open(&segment.path)?;
+        let length = reader.len() as u64;
+        let first = from.saturating_sub(offset).min(length) as usize;
+        let take = (end - offset).min(length) as usize;
+        for start in (first..take).step_by(64 * 1024) {
+            hash.update(reader.read_range_admitted(start..(start + 64 * 1024).min(take))?);
+        }
+        offset += take as u64;
+        if offset == end {
+            break;
+        }
+    }
+    if offset != end {
+        return Err(wal_corruption(dir, "checkpoint exceeds retained WAL"));
+    }
+    Ok(())
 }
 
 struct AdmittedReader {
@@ -207,11 +274,56 @@ mod tests {
             assert_eq!(fs::read(wal.path()).unwrap(), bytes);
             drop(pressure);
             let prefix = Wal::checkpoint_prefix(root.path(), end).unwrap();
-            assert!(Wal::matches_checkpoint_prefix(root.path(), &prefix).unwrap());
+            assert!(
+                Wal::verify_checkpoint_prefix(root.path(), &prefix)
+                    .unwrap()
+                    .is_some()
+            );
             assert_eq!(used(), baseline);
             drop(wal);
             assert_eq!(used(), 0);
         });
+    }
+
+    #[test]
+    fn digest_continues_over_segments_and_still_accepts_the_old_format() {
+        let root = tempfile::tempdir().unwrap();
+        let mut wal = Wal::open_with_segment_bytes(root.path(), 600).unwrap();
+        let entry = WalEntry::DeleteBatch {
+            ids: vec!["x".repeat(100)],
+        };
+        let mut digest = None;
+        for _ in 0..12 {
+            wal.append(&entry).unwrap();
+            let end = wal.len().unwrap();
+            let next = Wal::digest_prefix(root.path(), digest.as_ref(), end).unwrap();
+            assert_eq!(
+                next.prefix(),
+                Wal::digest_prefix(root.path(), None, end).unwrap().prefix()
+            );
+            digest = Some(next);
+        }
+        let end = wal.len().unwrap();
+        let old = Wal::old_checkpoint_prefix(root.path(), end).unwrap();
+        // A prefix stored before the running format has no such field.
+        let mut stored = serde_json::to_value(&old).unwrap();
+        stored.as_object_mut().unwrap().remove("running").unwrap();
+        let stored: WalPrefix = serde_json::from_value(stored).unwrap();
+        let verified = Wal::verify_checkpoint_prefix(root.path(), &stored)
+            .unwrap()
+            .expect("unchanged old prefix");
+        assert_eq!(verified.prefix(), digest.unwrap().prefix());
+        let first = wal_segments(root.path()).unwrap()[0].path.clone();
+        let mut bytes = fs::read(&first).unwrap();
+        bytes[HEADER_LEN] ^= 1;
+        fs::write(first, bytes).unwrap();
+        for changed in [stored, verified.prefix()] {
+            assert!(
+                Wal::verify_checkpoint_prefix(root.path(), &changed)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[test]

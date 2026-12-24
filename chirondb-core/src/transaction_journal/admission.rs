@@ -117,11 +117,7 @@ impl JournalState {
             + prepare.idempotency.as_ref().map_or(0, |record| {
                 key_copy_heap(record.scoped_key()).saturating_mul(2)
             })
-            + if self.authoritative {
-                recovery::prepare_heap(prepare)
-            } else {
-                0
-            };
+            + recovery::prepare_heap(prepare);
         let heap = add(current_heap(self)?, incoming)?;
         self.metadata_memory
             .prepare(state_bytes(self, count, keyed, heap)?)?;

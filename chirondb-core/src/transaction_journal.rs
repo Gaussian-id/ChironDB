@@ -285,9 +285,7 @@ impl PreparedRef {
             storage_proof_version: (authoritative
                 && !matches!(prepare.target, TransactionTarget::Relational))
             .then_some(projection::VERSION),
-            recovery: authoritative
-                .then(|| recovery::RecoveryDescriptor::from_prepare(prepare))
-                .transpose()?,
+            recovery: Some(recovery::RecoveryDescriptor::from_prepare(prepare)?),
             audit_proof: authoritative
                 .then(|| audit::Proof::new(prepare))
                 .transpose()?,
@@ -343,6 +341,10 @@ struct JournalState {
     active_publications: usize,
     visibility_revision: u64,
     checkpointed_sequence: u64,
+    /// Journal position of the last published or loaded legacy checkpoint.
+    checkpointed_end: u64,
+    /// Digest of the journal up to a position at or after that checkpoint.
+    prefix_digest: Option<crate::wal::PrefixDigest>,
     /// Highest commit sequence a published or loaded legacy checkpoint
     /// proved complete: every decision through it was evicted with both
     /// projections done. 0 when unknown.

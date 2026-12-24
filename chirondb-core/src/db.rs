@@ -449,6 +449,9 @@ impl WalFlushCoordinator {
         degraded: Arc<AtomicBool>,
         maintenance: Arc<AtomicBool>,
         after_flush: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+        // Optional work after a flush; it must poll `check_sql_cancelled`,
+        // because a restore and a shutdown wait for it.
+        checkpoint: Arc<dyn Fn() -> Result<()> + Send + Sync>,
     ) -> Arc<Self> {
         let after_flush = AfterFlush(after_flush);
         let worker_after_flush = after_flush.clone();
@@ -522,6 +525,22 @@ impl WalFlushCoordinator {
                         tracing::error!(%error, "background WAL flush failed; writes degraded");
                     } else {
                         metrics::counter!("chirondb_wal_flush_worker_flush_total").increment(1);
+                        let result = crate::relational::with_sql_cancellation(
+                            Arc::clone(&worker_stop),
+                            || {
+                                crate::relational::with_sql_cancellation(
+                                    Arc::clone(&maintenance),
+                                    || checkpoint(),
+                                )
+                            },
+                        );
+                        // Only a restart cache: a failure costs a slower start.
+                        if let Err(error) = result
+                            && !worker_stop.load(Ordering::Acquire)
+                            && !maintenance.load(Ordering::Acquire)
+                        {
+                            tracing::warn!(%error, "transaction journal checkpoint was not published");
+                        }
                     }
                 }
             })
@@ -1439,6 +1458,14 @@ impl Db {
                     };
                     journal.sync_all_decisions()?;
                     journal.persist_deferred_markers(|_| true, || audit.sync_appended())
+                })
+            },
+            {
+                let journal = Arc::downgrade(&transaction_journal);
+                Arc::new(move || {
+                    journal
+                        .upgrade()
+                        .map_or(Ok(()), |journal| journal.maintain_checkpoint())
                 })
             },
         );
@@ -15149,6 +15176,63 @@ mod tests {
         let baseline = db.wal_flusher.wakeups();
         thread::sleep(Duration::from_millis(250));
         assert_eq!(db.wal_flusher.wakeups(), baseline);
+    }
+
+    #[test]
+    fn wal_flusher_checkpoints_a_large_journal_without_a_clean_stop() {
+        let temp = TempDir::new().unwrap();
+        let db = Db::open(temp.path()).unwrap();
+        db.create_collection(ls_vec_config("docs")).unwrap();
+        for index in 0..70 {
+            let mut point = ls_vec_point(&index.to_string(), 1.0, "large");
+            point.payload = json!({"text": "x".repeat(1000 * 1024)});
+            db.upsert("docs", vec![point]).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while db
+            .transaction_journal
+            .completed_checkpoint_frontier()
+            .unwrap()
+            == 0
+        {
+            assert!(Instant::now() < deadline, "no checkpoint while running");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn wal_flusher_abandons_its_checkpoint_for_maintenance_and_shutdown() {
+        for restoring in [true, false] {
+            let temp = TempDir::new().unwrap();
+            let db = Db::open(temp.path()).unwrap();
+            let degraded = Arc::new(AtomicBool::new(false));
+            let maintenance = Arc::new(AtomicBool::new(false));
+            let running = Arc::new(AtomicBool::new(false));
+            let started = Arc::clone(&running);
+            let flusher = super::WalFlushCoordinator::spawn(
+                Arc::downgrade(&db.inner),
+                Arc::clone(&degraded),
+                Arc::clone(&maintenance),
+                Arc::new(|| Ok(())),
+                Arc::new(move || {
+                    started.store(true, Ordering::Release);
+                    loop {
+                        crate::relational::check_sql_cancelled()?;
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }),
+            );
+            flusher.request_flush();
+            while !running.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            if restoring {
+                maintenance.store(true, Ordering::Release);
+                flusher.quiesce();
+            }
+            flusher.shutdown();
+            assert!(!degraded.load(Ordering::Acquire));
+        }
     }
 
     #[test]
