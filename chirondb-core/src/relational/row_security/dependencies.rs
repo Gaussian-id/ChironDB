@@ -524,7 +524,7 @@ fn expression(
                     "protected function arguments are outside relational profile",
                 ));
             }
-            // The answer of PERCENTILE_CONT is made of this column, so it is read.
+            // The answer of a percentile is made of this column, so it is read.
             for item in &function.within_group {
                 origins.extend(expression(state, &item.expr, columns, ctes, action, deps)?);
             }
@@ -625,17 +625,23 @@ fn query_columns(
     if let Some(ordered) = union_all::ordered(query)? {
         return query_columns(state, &ordered, &ctes, deps);
     }
-    if let Some(queries) = union_all::queries(query)? {
+    if let Some(union) = union_all::queries(query)? {
         let mut output = Vec::<Column>::new();
-        for (position, query) in queries.iter().enumerate() {
+        for (position, query) in union.queries.iter().enumerate() {
             let columns = query_columns(state, query, &ctes, deps)?;
+            if position < union.distinct {
+                // The values decide which rows stay, as in SELECT DISTINCT.
+                for column in &columns {
+                    deps.require(&column.origins, PropertyAction::Query)?;
+                }
+            }
             if position == 0 {
                 output = columns;
                 continue;
             }
             if columns.len() != output.len() {
                 return Err(invalid(
-                    "each UNION ALL query must have the same number of columns",
+                    "each UNION query must have the same number of columns",
                 ));
             }
             // A value of the result can come from any of the queries.

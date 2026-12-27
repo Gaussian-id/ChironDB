@@ -7075,8 +7075,8 @@ fn execute_query(
     if let Some(ordered) = union_all::ordered(query)? {
         return execute_query(state, snapshot, &ordered, parameters);
     }
-    if let Some(queries) = union_all::queries(query)? {
-        return union_all::execute(state, snapshot, &queries, parameters);
+    if let Some(union) = union_all::queries(query)? {
+        return union_all::execute(state, snapshot, &union, parameters);
     }
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Err(unsupported("set operations are outside relational v1"));
@@ -8806,7 +8806,9 @@ fn is_aggregate_name(expression: &Expr) -> bool {
             | "variance"
             | "var_samp"
             | "var_pop"
+            | "median"
             | "percentile_cont"
+            | "percentile_disc"
     ))
 }
 
@@ -9195,7 +9197,7 @@ fn parse_aggregate_projection(
         unreachable!("caller checked aggregate function");
     };
     let name = function.name.to_string().to_ascii_lowercase();
-    let percentile = name == "percentile_cont";
+    let percentile = matches!(name.as_str(), "percentile_cont" | "percentile_disc");
     if function.uses_odbc_syntax
         || !matches!(function.parameters, FunctionArguments::None)
         || function.filter.is_some()
@@ -9270,6 +9272,26 @@ fn parse_aggregate_projection(
             }
             "min" => AggregateSource::Min(index),
             "max" => AggregateSource::Max(index),
+            "percentile_disc" => {
+                let ([order], false) = (function.within_group.as_slice(), distinct) else {
+                    return Err(unsupported(
+                        "PERCENTILE_DISC takes one column in WITHIN GROUP and no DISTINCT",
+                    ));
+                };
+                // shortcut: JSONB is compared as text, allow it when it has PostgreSQL's order.
+                if matches!(
+                    input_type,
+                    RelationalType::Vector { .. } | RelationalType::Jsonb
+                ) {
+                    return Err(invalid(
+                        "PERCENTILE_DISC requires a column that has an order",
+                    ));
+                }
+                AggregateSource::Percentile(
+                    index,
+                    spread::Percentile::parse(argument, order, true)?,
+                )
+            }
             _ => {
                 if !matches!(
                     input_type,
@@ -9283,6 +9305,12 @@ fn parse_aggregate_projection(
                     return Err(invalid(format!("{name} requires a numeric column")));
                 }
                 match (function.within_group.as_slice(), distinct) {
+                    ([], true) if name == "median" => {
+                        return Err(unsupported("MEDIAN takes no DISTINCT"));
+                    }
+                    ([], false) if name == "median" => {
+                        AggregateSource::Percentile(index, spread::Percentile::MEDIAN)
+                    }
                     ([], _) => {
                         let kind = spread::SpreadKind::parse(&name).ok_or_else(|| {
                             unsupported(format!("aggregate function {name} is not supported"))
@@ -9291,7 +9319,7 @@ fn parse_aggregate_projection(
                     }
                     ([order], false) => AggregateSource::Percentile(
                         index,
-                        spread::Percentile::parse(argument, order)?,
+                        spread::Percentile::parse(argument, order, false)?,
                     ),
                     _ => {
                         return Err(unsupported(
@@ -9321,6 +9349,9 @@ fn parse_aggregate_projection(
                 _ => RelationalType::Float,
             },
             AggregateSource::Min(_) | AggregateSource::Max(_) => input_type.clone(),
+            AggregateSource::Percentile(_, percentile) if percentile.is_discrete() => {
+                input_type.clone()
+            }
             AggregateSource::Spread(..) | AggregateSource::Percentile(..) => RelationalType::Float,
             _ => unreachable!("handled separately"),
         };
@@ -9394,11 +9425,11 @@ fn aggregate_value(
             spread.finish(kind)
         }
         AggregateSource::Percentile(index, percentile) => {
-            let mut values = Vec::new();
+            let mut values = spread::PercentileValues::default();
             for row in rows {
-                spread::Percentile::collect(&mut values, &row[index])?;
+                values.add(percentile, &row[index])?;
             }
-            Ok(percentile.finish(values))
+            percentile.finish(values)
         }
         AggregateSource::Expression(ref aggregate) => {
             let parts = aggregate
@@ -13374,8 +13405,8 @@ fn query_base_tables(query: &Query, inherited_ctes: &HashSet<String>) -> Result<
         tables.extend(query_base_tables(&ordered, &visible_ctes)?);
         return Ok(tables);
     }
-    if let Some(queries) = union_all::queries(query)? {
-        for query in &queries {
+    if let Some(union) = union_all::queries(query)? {
+        for query in &union.queries {
             tables.extend(query_base_tables(query, &visible_ctes)?);
         }
         return Ok(tables);
@@ -14770,7 +14801,10 @@ fn value_key(value: &RelationalValue) -> String {
             }
             encoded
         }
-        RelationalValue::Date(value) => format!("date:{value}"),
+        // A date is stored as it was written: 2026-1-1 is 2026-01-01.
+        RelationalValue::Date(value) => chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+            .map(|value| format!("date:{value}"))
+            .unwrap_or_else(|_| format!("date:{value}")),
         RelationalValue::Json(value) => serde_json::to_string(value)
             .map(|value| format!("jsonb:{value}"))
             .unwrap_or_else(|_| "jsonb:null".to_string()),

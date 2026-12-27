@@ -875,6 +875,159 @@ fn percentile_cont_interpolates_as_postgresql_does() {
 }
 
 #[test]
+fn median_is_the_half_of_percentile_cont() {
+    let (_directory, engine) = sales();
+    check(
+        &engine,
+        &[
+            ("SELECT MEDIAN(amount) FROM sales", "20"),
+            (
+                "SELECT region, median(amount) AS m FROM sales GROUP BY region ORDER BY m",
+                "west 17.5 | east 20",
+            ),
+            (
+                "SELECT MEDIAN(amount * 2) FILTER (WHERE region = 'west') + 1 FROM sales",
+                "36",
+            ),
+            (
+                "SELECT region FROM sales GROUP BY region HAVING MEDIAN(amount) > 18",
+                "east",
+            ),
+            // DISTINCT leaves the streaming path; the answer stays the same.
+            (
+                "SELECT DISTINCT MEDIAN(amount), COUNT(DISTINCT amount) FROM sales",
+                "20 4",
+            ),
+            ("SELECT MEDIAN(amount) FROM sales WHERE id = 4", "-"),
+        ],
+    );
+    for (sql, expected) in [
+        ("MEDIAN(region)", "numeric"),
+        ("MEDIAN(DISTINCT amount)", "DISTINCT"),
+        ("MEDIAN(amount, day)", "one column"),
+        ("MEDIAN(amount) WITHIN GROUP (ORDER BY day)", "WITHIN GROUP"),
+        ("MEDIAN(amount) OVER ()", "outside relational v1"),
+    ] {
+        fails(&engine, &format!("SELECT {sql} FROM sales"), expected);
+    }
+}
+
+#[test]
+fn percentile_disc_returns_a_value_of_the_column() {
+    let (_directory, engine) = sales();
+    for sql in [
+        "CREATE TABLE unordered (id BIGINT PRIMARY KEY, j JSONB, v VECTOR(2))",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, day DATE, price NUMERIC(10,2), at TIMESTAMPTZ)",
+        "INSERT INTO t VALUES (1, '2026-03-01', 9.50, '2026-03-01T00:00:00Z'), \
+         (2, '2026-01-01', 10.25, '2026-01-01T00:00:00Z'), (3, '2026-02-01', NULL, NULL)",
+    ] {
+        engine.execute(request(sql)).unwrap();
+    }
+    let disc = |fraction: &str, order: &str| {
+        format!("PERCENTILE_DISC({fraction}) WITHIN GROUP (ORDER BY {order})")
+    };
+    check(
+        &engine,
+        &[
+            // The amounts in order are 5, 10, 20, 20, 30: the first one at or after the fraction.
+            (
+                &format!(
+                    "SELECT {}, {}, {}, {}, {}, {} FROM sales",
+                    disc("0", "amount"),
+                    disc("0.2", "amount"),
+                    disc("0.21", "amount"),
+                    disc("0.5", "amount"),
+                    disc("1", "amount"),
+                    disc("0.2", "amount DESC"),
+                ),
+                "5 5 10 20 30 30",
+            ),
+            (
+                &format!(
+                    "SELECT region, {} AS m FROM sales GROUP BY region ORDER BY m",
+                    disc("0.5", "amount")
+                ),
+                "west 5 | east 20",
+            ),
+            // The regions in order are four times east, then two times west.
+            (
+                &format!(
+                    "SELECT {}, {} FROM sales",
+                    disc("0.6", "region"),
+                    disc("0.7", "region")
+                ),
+                "east west",
+            ),
+            (
+                &format!(
+                    "SELECT {} FILTER (WHERE region = 'west') + 1 FROM sales",
+                    disc("0.5", "amount * 2")
+                ),
+                "11",
+            ),
+            // DISTINCT leaves the streaming path; the answer stays the same.
+            (
+                &format!(
+                    "SELECT DISTINCT {}, COUNT(DISTINCT amount) FROM sales",
+                    disc("0.5", "region")
+                ),
+                "east 4",
+            ),
+            (
+                &format!("SELECT {} FROM sales WHERE id = 4", disc("0.5", "amount")),
+                "-",
+            ),
+        ],
+    );
+    let execution = engine
+        .execute(request(&format!(
+            "SELECT {}, {}, {} FROM t",
+            disc("0.5", "day"),
+            disc("0.5", "price"),
+            disc("1", "at")
+        )))
+        .unwrap();
+    let SqlResult::Rows {
+        column_types, rows, ..
+    } = &execution.response.results[0]
+    else {
+        panic!("a query returns rows");
+    };
+    assert_eq!(
+        column_types,
+        &[
+            RelationalType::Date,
+            RelationalType::Decimal {
+                precision: 10,
+                scale: 2
+            },
+            RelationalType::TimestampUtc,
+        ]
+    );
+    assert_eq!(rows[0][0], RelationalValue::Date("2026-02-01".into()));
+    assert_eq!(rows[0][1], RelationalValue::Decimal("9.50".into()));
+    assert!(
+        matches!(&rows[0][2], RelationalValue::TimestampUtc(at) if at.starts_with("2026-03-01"))
+    );
+    for (sql, expected) in [
+        (disc("1.5", "amount"), "between 0 and 1"),
+        (disc("day", "amount"), "between 0 and 1"),
+        (disc("0.5", "amount, day"), "WITHIN GROUP"),
+        ("PERCENTILE_DISC(0.5)".into(), "WITHIN GROUP"),
+        (
+            format!("{} OVER ()", disc("0.5", "amount")),
+            "outside relational v1",
+        ),
+    ] {
+        fails(&engine, &format!("SELECT {sql} FROM sales"), expected);
+    }
+    for column in ["j", "v"] {
+        let sql = format!("SELECT {} FROM unordered", disc("0.5", column));
+        fails(&engine, &sql, "a column that has an order");
+    }
+}
+
+#[test]
 fn union_all_appends_the_rows_of_each_query() {
     let (_directory, engine) = sales();
     check(
@@ -939,7 +1092,7 @@ fn union_all_appends_the_rows_of_each_query() {
             "cannot be matched",
         ),
         (
-            "SELECT id FROM sales UNION SELECT id FROM sales",
+            "SELECT id FROM sales INTERSECT SELECT id FROM sales",
             "outside relational v1",
         ),
         (
@@ -952,6 +1105,132 @@ fn union_all_appends_the_rows_of_each_query() {
         ),
     ] {
         fails(&engine, sql, expected);
+    }
+}
+
+#[test]
+fn union_keeps_each_row_once() {
+    let (_directory, engine) = sales();
+    check(
+        &engine,
+        &[
+            // Rows repeat inside a query as well as between two; NULL equals NULL.
+            (
+                "SELECT region, amount FROM sales UNION \
+                 SELECT region, amount FROM sales WHERE region = 'east' ORDER BY 1, 2",
+                "east 10 | east 20 | east - | west 5 | west 30",
+            ),
+            (
+                "SELECT NULL AS n FROM sales UNION SELECT amount FROM sales WHERE id IN (1, 4) ORDER BY n",
+                "10 | -",
+            ),
+            (
+                "SELECT day FROM sales UNION DISTINCT SELECT day FROM sales ORDER BY day",
+                "1 | 2 | 3",
+            ),
+            // From left to right: UNION covers everything before it, UNION ALL adds to it.
+            (
+                "SELECT 1 AS n FROM sales WHERE id = 1 UNION ALL SELECT 1 FROM sales WHERE id = 1 UNION SELECT 1 FROM sales WHERE id = 1",
+                "1",
+            ),
+            (
+                "SELECT 1 AS n FROM sales WHERE id = 1 UNION SELECT 1 FROM sales WHERE id = 1 UNION ALL SELECT 1 FROM sales WHERE id = 1",
+                "1 | 1",
+            ),
+            (
+                "SELECT 1 AS n FROM sales WHERE id = 1 UNION ALL (SELECT 1 FROM sales WHERE id = 1 UNION SELECT 1 FROM sales WHERE id = 1)",
+                "1 | 1",
+            ),
+            (
+                "SELECT 1 AS n FROM sales WHERE id = 1 UNION (SELECT 1 FROM sales WHERE id = 1 UNION ALL SELECT 1 FROM sales WHERE id = 1)",
+                "1",
+            ),
+            // Values are equal in the type of the result.
+            (
+                "SELECT id AS v FROM sales WHERE id = 1 UNION \
+                 SELECT STDDEV_POP(amount) * 0 + 1 FROM sales",
+                "1",
+            ),
+            // The third query widens the column after the first two were compared.
+            (
+                "SELECT 9007199254740992 AS v FROM sales UNION SELECT 9007199254740993 FROM sales UNION ALL \
+                 SELECT STDDEV_POP(amount) * 0 FROM sales ORDER BY v",
+                "0 | 9007199254740992 | 9007199254740992",
+            ),
+            // Here the third query makes two rows equal that were kept before.
+            (
+                "SELECT 9007199254740992 AS v FROM sales UNION \
+                 SELECT 9007199254740993 FROM sales UNION \
+                 SELECT STDDEV_POP(amount) * 0 FROM sales ORDER BY v",
+                "0 | 9007199254740992",
+            ),
+            (
+                "SELECT COUNT(*) FROM (SELECT region FROM sales UNION SELECT region FROM sales) d",
+                "2",
+            ),
+            (
+                "SELECT id FROM sales WHERE day IN (SELECT 1 FROM sales UNION SELECT 3 FROM sales) ORDER BY id",
+                "1 | 4 | 5",
+            ),
+        ],
+    );
+    fails(
+        &engine,
+        "SELECT id FROM sales UNION SELECT region FROM sales",
+        "cannot be matched",
+    );
+}
+
+#[test]
+fn two_spellings_of_a_date_are_one_value() {
+    let (_directory, engine) = open();
+    for sql in [
+        "CREATE TABLE d (id BIGINT PRIMARY KEY, day DATE)",
+        "INSERT INTO d VALUES (1, '2026-1-1'), (2, '2026-01-01'), (3, '2026-01-11')",
+    ] {
+        engine.execute(request(sql)).unwrap();
+    }
+    check(
+        &engine,
+        &[
+            (
+                "SELECT COUNT(*) FROM (SELECT day FROM d WHERE id = 1 UNION SELECT day FROM d) u",
+                "2",
+            ),
+            ("SELECT COUNT(DISTINCT day) FROM d", "2"),
+            (
+                "SELECT COUNT(*) FROM (SELECT day FROM d GROUP BY day) g",
+                "2",
+            ),
+            (
+                "SELECT COUNT(*) FROM d a JOIN d b ON a.day = b.day AND a.id < b.id",
+                "1",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn the_row_limit_of_a_union_counts_the_rows_that_stay() {
+    let (_directory, engine) = pairs();
+    let part = |shift: u32| {
+        format!(
+            "SELECT a.id * 1000 + b.id + {shift} AS v FROM n a JOIN n b ON a.id <> b.id \
+             WHERE a.id <= 170 GROUP BY a.id, b.id"
+        )
+    };
+    check(
+        &engine,
+        &[(
+            &format!("SELECT COUNT(*) FROM ({} UNION {}) d", part(0), part(0)),
+            "59330",
+        )],
+    );
+    for union in [
+        format!("{} UNION ALL {}", part(0), part(0)),
+        format!("{} UNION {}", part(0), part(1_000_000)),
+    ] {
+        fails(&engine, &union, "more than 100000 rows");
     }
 }
 
@@ -1157,7 +1436,22 @@ fn a_union_of_more_than_100000_rows_is_refused() {
         &engine,
         "SELECT a.id AS x FROM n a JOIN n b ON a.id <> b.id GROUP BY a.id, b.id \
          UNION ALL SELECT id FROM n LIMIT 1",
-        "UNION ALL has more than 100000",
+        "UNION has more than 100000",
+    );
+}
+
+#[test]
+fn the_values_of_a_percentile_count_as_memory() {
+    let (_directory, engine) = pairs();
+    // 122,150 texts of 500 bytes for one answer.
+    fails(
+        &engine,
+        &format!(
+            "SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY a.note || '{}') \
+             FROM n a JOIN n b ON a.id <> b.id",
+            "x".repeat(500)
+        ),
+        "memory",
     );
 }
 

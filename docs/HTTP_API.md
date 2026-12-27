@@ -398,7 +398,7 @@ and DELETE predicates support comparisons, `AND`/`OR`/`NOT`, `IS NULL`,
 `IN`/`NOT IN`, `BETWEEN`/`NOT BETWEEN`, and bare BOOLEAN columns with SQL
 three-valued logic. CHECK constraints use the same NULL rules. SELECT also supports
 `INNER`, `LEFT`, `RIGHT`, `FULL OUTER` and `CROSS` joins, projection, `SELECT DISTINCT`, `GROUP BY`, `HAVING`, `COUNT`, `SUM`,
-`AVG`, `MIN`, `MAX`, `STDDEV`, `VARIANCE`, `PERCENTILE_CONT`, `UNION ALL`, `ORDER BY`, `LIMIT/OFFSET`, and `EXPLAIN`. `GROUP BY`
+`AVG`, `MIN`, `MAX`, `STDDEV`, `VARIANCE`, `MEDIAN`, `PERCENTILE_CONT`, `PERCENTILE_DISC`, `UNION`, `UNION ALL`, `ORDER BY`, `LIMIT/OFFSET`, and `EXPLAIN`. `GROUP BY`
 accepts columns, computed expressions, output aliases (`GROUP BY minute`) and
 one-based output positions (`GROUP BY 1, 2`). As in PostgreSQL, a name that is
 also an input column groups by that column. `SELECT DISTINCT ON (col, ...)`
@@ -411,8 +411,10 @@ over `NUMERIC` are exact decimals: a sum keeps the column's scale, an average
 has at least 16 decimal places, and a total beyond 38 digits is an error.
 `STDDEV` (`STDDEV_SAMP`), `STDDEV_POP`, `VARIANCE` (`VAR_SAMP`) and `VAR_POP`
 return double precision. `PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x)`
-interpolates like PostgreSQL; the fraction must be a literal from 0 to 1, and
-`DISTINCT` and `OVER` are not accepted with it. Every aggregate takes
+interpolates like PostgreSQL, and `MEDIAN(x)` is a short form of it.
+`PERCENTILE_DISC` returns a value of the column instead, in the column's own
+type, so it also works for text and dates, but not for JSONB. The fraction must be a literal from 0
+to 1, and `DISTINCT` and `OVER` are not accepted with these three. Every aggregate takes
 `FILTER (WHERE ...)`. The number of groups is limited by the memory of the
 query, not by a row count; the answer itself has at most 100,000 rows, and a
 longer one is an error, not a shorter answer.
@@ -434,10 +436,14 @@ and subqueries in `ON` are not supported.
 like a CTE. `LATERAL` is not.
 
 `UNION ALL` joins the rows of two or more queries with the same number of
-columns and compatible types; the first query names the columns. `ORDER BY` and
+columns and compatible types; the first query names the columns. `UNION` also
+removes duplicate rows, and NULL equals NULL there. Mixed, they apply from left
+to right: `UNION` covers all rows before it, and a later `UNION ALL` adds rows
+without a check. The order of the rows is not defined without `ORDER BY`. `ORDER BY` and
 `LIMIT` after it apply to the whole result. The queries of a union give
-at most 100,000 rows and 8 MiB together, before `LIMIT`. With `ORDER BY` or `LIMIT`,
-the output columns need different names. `UNION` without `ALL`, `INTERSECT` and `EXCEPT` are not supported.
+at most 100,000 rows and 8 MiB together, before `LIMIT`; rows that `UNION`
+removes do not count. With `ORDER BY` or `LIMIT`,
+the output columns need different names. `INTERSECT` and `EXCEPT` are not supported.
 
 The schema name `public` is optional: `public.orders` is the table `orders`. An
 output alias in double quotes keeps its upper and lower case
@@ -461,7 +467,7 @@ subqueries, `EXISTS`/`NOT EXISTS`, and `IN`/`NOT IN` subqueries. CTEs are
 materialized inside the statement snapshot; chained CTEs may reference earlier
 CTEs. A scalar subquery returns NULL for zero rows and SQLSTATE `21000` over
 PostgreSQL wire when it returns more than one row. Recursive CTEs, correlated
-subqueries, lateral queries, set operations other than `UNION ALL`, and data-modifying CTEs remain
+subqueries, lateral queries, set operations other than `UNION` and `UNION ALL`, and data-modifying CTEs remain
 outside the preview. A correlated reference is rejected with a hint to rewrite
 it as `NOT IN (SELECT ...)` or `LEFT JOIN ... WHERE x IS NULL`.
 
@@ -685,7 +691,7 @@ values and returns `resource_exhausted` rather than growing without limit.
 `COUNT(DISTINCT *)` is rejected; callers must name a column.
 
 Unsupported syntax is rejected before commit. `DISTINCT ON` over expressions or
-aggregates, ordered aggregates other than `PERCENTILE_CONT`, `BETWEEN` and `IN` in HAVING, expression evaluation beyond the listed predicate and
+aggregates, ordered aggregates other than `PERCENTILE_CONT` and `PERCENTILE_DISC`, `BETWEEN` and `IN` in HAVING, expression evaluation beyond the listed predicate and
 upsert-expression subsets, tuple assignment in `DO UPDATE`, correlated/recursive
 query composition, cross-family column conversion, and `ALTER COLUMN TYPE ... USING`
 remain incomplete. Atomic row+vector+graph mutation is available through the bounded ChironQL

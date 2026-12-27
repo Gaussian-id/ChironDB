@@ -1808,6 +1808,8 @@ fn native_percentile_and_filter_columns_need_their_authority() {
     let queries = [
         // The answer is a value of the column, as for MIN.
         "SELECT PERCENTILE_CONT(0) WITHIN GROUP (ORDER BY secret) FROM docs",
+        "SELECT PERCENTILE_DISC(0) WITHIN GROUP (ORDER BY secret) FROM docs",
+        "SELECT MEDIAN(secret) FROM docs",
         "SELECT STDDEV_POP(secret) FROM docs",
         "SELECT COUNT(*) FILTER (WHERE secret = 42) FROM docs",
         "SELECT p FROM (SELECT PERCENTILE_CONT(0) WITHIN GROUP (ORDER BY secret) AS p FROM docs) d",
@@ -1841,9 +1843,15 @@ fn native_union_all_columns_keep_the_authority_of_every_query() {
         "SELECT id AS n FROM docs UNION ALL SELECT secret FROM docs ORDER BY n",
         "SELECT id AS n FROM docs UNION ALL SELECT secret FROM docs ORDER BY 1",
         "SELECT n FROM (SELECT id AS n FROM docs UNION ALL SELECT secret FROM docs) d WHERE n > 0",
+        // Without ALL the values decide which rows stay, as in SELECT DISTINCT.
+        "SELECT id FROM docs UNION SELECT secret FROM docs",
+        "SELECT secret FROM docs UNION SELECT id FROM docs UNION ALL SELECT id FROM docs",
     ];
+    // What UNION ALL adds after a UNION is not compared with anything.
+    let added = "SELECT id FROM docs UNION SELECT id FROM docs UNION ALL SELECT secret FROM docs";
     restrict(&mut state, &[PropertyAction::Read]);
     run(&mut state, &identity, read).unwrap();
+    run(&mut state, &identity, added).unwrap();
     for query in queries {
         denied(&mut state, &identity, query);
     }
