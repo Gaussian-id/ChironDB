@@ -46,6 +46,25 @@ fn exact_index_proof_rejects_paths_array_ranges_and_residual_predicates() {
 }
 
 #[test]
+fn filters_that_drop_points_after_the_index_keep_the_full_width() {
+    for value in [
+        json!({"tenant": "a"}),
+        json!({"tenant": {"in": ["a", "b"]}, "price": {"lt": 5}}),
+        json!({"meta.region": "eu", "body": {"text": "shoes"}}),
+    ] {
+        assert!(indexed_filter_loses_few(Some(&Filter(value))));
+    }
+    for value in [
+        json!({"meta": {"nested": {"region": "eu", "tag": {"ne": "x"}}}}),
+        json!({"tenant": "a", "price": {"gte": 5, "lt": 6}}),
+        json!({"tags": {"text": "red shoes"}}),
+    ] {
+        assert!(!indexed_filter_loses_few(Some(&Filter(value))));
+    }
+    assert!(!indexed_filter_loses_few(None));
+}
+
+#[test]
 fn expired_budget_stops_before_skipping_ineligible_backfill() {
     let point = point(1);
     let excluded = HashSet::new();

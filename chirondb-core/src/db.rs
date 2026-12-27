@@ -6223,6 +6223,10 @@ impl Db {
                 .as_ref()
                 .is_none_or(|candidates| collection.payload_candidate_contains(candidates, id))
         };
+        let live_filter = crate::index::Listed {
+            ids: payload_candidates.as_ref().map(|set| &set.fallback),
+            matches: &payload_string_filter,
+        };
         let mut searched = 0;
         let mut degraded = false;
         let mut dense_ranked = crate::search::Rankings::default();
@@ -6255,11 +6259,11 @@ impl Db {
                     })
                 });
             // P2F: feed the prefilter candidate set into the HNSW beam so it
-            // skips filtered-out neighbours during expansion. Closes the gap
-            // to the Filtered50K benchmark case.
+            // collects only points that pass. Closes the gap to the
+            // Filtered50K benchmark case.
             let filter_pred = payload_candidates
                 .as_ref()
-                .map(|_| &payload_string_filter as &dyn crate::index::FilterPredicate);
+                .map(|_| &live_filter as &dyn crate::index::FilterPredicate);
             let ordinal_filter = payload_candidates
                 .as_ref()
                 .map(|set| &set.sealed as &dyn crate::index::OrdinalFilterPredicate);
@@ -6665,6 +6669,10 @@ impl Db {
                 .as_ref()
                 .is_none_or(|candidates| collection.payload_candidate_contains(candidates, id))
         };
+        let live_filter = crate::index::Listed {
+            ids: payload_candidates.as_ref().map(|set| &set.fallback),
+            matches: &payload_string_filter,
+        };
 
         let mut ranker = crate::search::DenseRanker::new(crate::search::DenseSearchParams {
             query: &request.vector,
@@ -6767,7 +6775,13 @@ impl Db {
                     && request.budget_ms.is_none()
                     && excluded.is_empty(),
             );
-            let resolved_ef_search = Some(resolved_ef);
+            // An `ef` that somebody set is used as given. So is the estimate when
+            // the index covers only a part of the filter: more points then drop
+            // out after the walk.
+            let live_k = (request.ef_search.is_none()
+                && collection.config.hnsw_ef_search.is_none_or(|ef| ef == 0)
+                && crate::search::indexed_filter_loses_few(request.filter.as_ref()))
+            .then(|| request.k.saturating_add(excluded.len()));
 
             crate::search::visit_fan_out_candidates(
                 collection.global_backend(),
@@ -6780,10 +6794,11 @@ impl Db {
                 &request.vector,
                 candidate_k,
                 request.vector_name.as_deref(),
-                resolved_ef_search,
+                Some(resolved_ef),
+                live_k,
                 resolved_recall_target,
                 // P2F: feed the prefilter candidate set into the HNSW beam so it
-                // skips filtered-out neighbours during expansion. The prefilter
+                // collects only points that pass. The prefilter
                 // set is built from the payload index — it's the same set the
                 // post-filter rescore below checks, so the inline + post-filter
                 // paths agree on the candidate pool. With the inline path active
@@ -6793,7 +6808,7 @@ impl Db {
                 // passing candidates.
                 payload_candidates
                     .as_ref()
-                    .map(|_| &payload_string_filter as &dyn crate::index::FilterPredicate),
+                    .map(|_| &live_filter as &dyn crate::index::FilterPredicate),
                 payload_candidates
                     .as_ref()
                     .map(|set| &set.sealed as &dyn crate::index::OrdinalFilterPredicate),
@@ -23785,6 +23800,95 @@ mod tests {
             recall >= 0.85,
             "lsvec cascade recall@10 = {recall:.3} (< 0.85) — IVF/RaBitQ/Vamana bug"
         );
+    }
+
+    #[test]
+    fn filters_over_unsealed_points_keep_their_recall() {
+        if run_background_index_fixture_in_child(stringify!(
+            filters_over_unsealed_points_keep_their_recall
+        )) {
+            return;
+        }
+
+        let mut state = 7_u64;
+        let mut vector = || -> Vec<f32> {
+            (0..16)
+                .map(|_| {
+                    state = crate::h2qg::splitmix64(state);
+                    (state >> 40) as f32 / (1_u32 << 24) as f32
+                })
+                .collect()
+        };
+        let points: Vec<Point> = (0..12_000)
+            .map(|index| Point {
+                id: index.to_string(),
+                vector: vector(),
+                vectors: HashMap::new(),
+                sparse_vector: None,
+                payload: json!({"third": index % 3, "fifteenth": index % 15}),
+            })
+            .collect();
+        let queries: Vec<Vec<f32>> = (0..20).map(|_| vector()).collect();
+
+        let temp = TempDir::new().unwrap();
+        let db = Db::open(temp.path()).unwrap();
+        let mut config = ls_vec_config("live");
+        config.vector_dim = 16;
+        config.streamer_max_bytes = usize::MAX;
+        db.create_collection(config).unwrap();
+        for chunk in points.chunks(1_000) {
+            db.upsert("live", chunk.to_vec()).unwrap();
+        }
+        wait_for_h2qg(&db.get_coll("live").unwrap(), Duration::from_secs(120));
+
+        // 1/15 passes 800 points: above the exact-scan limit of 5% (600).
+        for (field, share) in [("third", 3), ("fifteenth", 15)] {
+            let filter = Filter(json!({field: 0}));
+            let (mut dense, mut hybrid) = (0, 0);
+            for query in &queries {
+                let mut exact: Vec<(f32, &str)> = points
+                    .iter()
+                    .step_by(share)
+                    .map(|point| {
+                        let distance = DistanceMetric::L2.score(query, &point.vector).unwrap();
+                        (distance, point.id.as_str())
+                    })
+                    .collect();
+                exact.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let found = |hits: &[crate::model::SearchHit]| {
+                    assert_eq!(hits.len(), 10, "{field}: too few results");
+                    exact[..10]
+                        .iter()
+                        .filter(|(_, id)| hits.iter().any(|hit| hit.id == *id))
+                        .count()
+                };
+                let response = db
+                    .search(
+                        "live",
+                        SearchRequest {
+                            graph: None,
+                            vector: query.clone(),
+                            vector_name: None,
+                            k: 10,
+                            filter: Some(filter.clone()),
+                            budget_ms: None,
+                            consistency: None,
+                            ef_search: None,
+                            recall_target: None,
+                            with_payload: Some(false),
+                        },
+                    )
+                    .unwrap();
+                dense += found(&response.hits);
+                let request = json!({"vector": query, "k": 10, "filter": filter});
+                let response = db
+                    .hybrid_search("live", serde_json::from_value(request).unwrap())
+                    .unwrap();
+                hybrid += found(&response.hits);
+            }
+            assert!(dense >= 190, "{field}: search found {dense} of 200");
+            assert!(hybrid >= 190, "{field}: hybrid found {hybrid} of 200");
+        }
     }
 
     #[test]

@@ -46,6 +46,12 @@ pub trait FilterPredicate: Send + Sync {
     fn navigable(&self, _id: &str) -> bool {
         true
     }
+
+    /// The only unsealed ids that can match, when the caller already has them.
+    /// Scoring a short list costs less than a graph walk.
+    fn listed(&self) -> Option<&std::collections::HashSet<String>> {
+        None
+    }
 }
 
 /// P0 — sealed-tier filter predicate over a stable segment ordinal.
@@ -74,6 +80,43 @@ impl FilterPredicate for CancelOnly<'_> {
 
     fn id_independent(&self) -> Option<bool> {
         Some(!(self.0)())
+    }
+}
+
+/// A result filter together with its [`FilterPredicate::listed`] ids.
+pub(crate) struct Listed<'a> {
+    pub ids: Option<&'a std::collections::HashSet<String>>,
+    pub matches: &'a (dyn Fn(&str) -> bool + Send + Sync),
+}
+
+impl FilterPredicate for Listed<'_> {
+    fn matches(&self, id: &str) -> bool {
+        (self.matches)(id)
+    }
+
+    fn listed(&self) -> Option<&std::collections::HashSet<String>> {
+        self.ids
+    }
+}
+
+/// A result filter that also stops the walk itself once it is cancelled.
+pub(crate) struct Cancellable<'a>(pub &'a CancelOnly<'a>, pub &'a dyn FilterPredicate);
+
+impl FilterPredicate for Cancellable<'_> {
+    fn matches(&self, id: &str) -> bool {
+        self.0.matches(id) && self.1.matches(id)
+    }
+
+    fn id_independent(&self) -> Option<bool> {
+        Some(self.1.id_independent()? && self.0.matches(""))
+    }
+
+    fn navigable(&self, id: &str) -> bool {
+        self.0.matches(id) && self.1.navigable(id)
+    }
+
+    fn listed(&self) -> Option<&std::collections::HashSet<String>> {
+        self.1.listed()
     }
 }
 

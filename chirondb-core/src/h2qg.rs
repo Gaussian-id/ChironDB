@@ -955,6 +955,16 @@ impl HnswGraph {
         })
     }
 
+    /// Whether the beam may walk through node `idx`. A node that the filter
+    /// rejects stays a bridge to the nodes behind it.
+    #[inline]
+    fn navigable(&self, filter: Option<&dyn crate::index::FilterPredicate>, idx: usize) -> bool {
+        filter.is_none_or(|pred| {
+            pred.id_independent()
+                .unwrap_or_else(|| pred.navigable(&self.node_ids[idx]))
+        })
+    }
+
     /// Hint every cache line of node `idx`'s in-heap row (up to
     /// [`PREFETCH_ROW_LINES`]) into L1. The beam calls this as it finds each
     /// fresh neighbour and scores the batch afterwards, so the batch's
@@ -1583,12 +1593,10 @@ impl HnswGraph {
     /// P2F + P2C combined beam search.
     ///
     /// P2F: `filter = None` matches the original un-filtered contract;
-    /// `Some(pred)` skips neighbours whose IDs fail the predicate BEFORE
-    /// computing the distance and inserting into the candidate heap. The
-    /// candidate is still marked as visited so we never re-check it.
-    /// The predicate is consulted exactly once per newly-discovered
-    /// neighbour. Greedy descent at upper layers keeps the original
-    /// un-filtered semantic — we only prune at the layer-0 beam.
+    /// `Some(pred)` scores and walks through neighbours whose IDs fail the
+    /// predicate, but keeps only passing ones as results, so a selective
+    /// filter cannot cut the graph apart. Greedy descent at upper layers keeps
+    /// the original un-filtered semantic.
     ///
     /// P2C: when `intra_parallel` is set, the layer-0 beam expansion
     /// dispatches the unvisited-neighbor scoring to `rayon::par_iter`
@@ -1656,6 +1664,12 @@ impl HnswGraph {
             BinaryHeap::with_capacity(ef.saturating_add(1));
         let mut scored: Vec<(f32, usize)> = Vec::new();
         let mut unvisited: Vec<usize> = Vec::new();
+        // A selective filter may pass only nodes far from the query, or nodes
+        // no edge leads to. When few of this many scored nodes were matches
+        // worth keeping, a scan costs no more than walking on.
+        let filtered = filter.is_some_and(|pred| pred.id_independent().is_none());
+        let walk_budget = self.nodes.len() / 4;
+        let (mut walked, mut kept) = (0, 0);
         #[cfg(any(test, feature = "benchmark-internals"))]
         let (mut diagnostic_distances, mut diagnostic_expanded) = (0, 0);
         #[cfg(any(test, feature = "benchmark-internals"))]
@@ -1721,10 +1735,10 @@ impl HnswGraph {
                 }
             }
 
-            // Collect unvisited (and filter-passing) neighbors first so the
-            // `visited` set stays monotonic. P2C: the parallel path scores
-            // them via rayon after collection; P2F: filtered nodes never
-            // enter the unvisited list (they stay in `visited` only).
+            // Collect unvisited neighbors first so the `visited` set stays
+            // monotonic. P2C: the parallel path scores them via rayon after
+            // collection; P2F: a filtered-out node is scored and walked
+            // through like any other, but never enters `found`.
             // The likely next expansion: its node was hinted when it was
             // pushed, so reading it is cheap; hint its per-layer list headers
             // now so that expansion does not wait on them.
@@ -1747,20 +1761,19 @@ impl HnswGraph {
                     {
                         gold.visited = true;
                     }
-                    if !self.passes(filter, nb) {
-                        // P2F: filtered-out nodes are not navigators —
-                        // they cannot lead to other nodes through this
-                        // expansion. Skip the distance compute AND the
-                        // candidate-heap insertion. Stays in `visited`
-                        // so we never re-check it.
+                    if !self.navigable(filter, nb) {
                         continue;
                     }
                     // Fire-and-forget: the row arrives while the rest of
-                    // the batch is checked. Filtered nodes are never scored,
-                    // so they get no hint.
+                    // the batch is checked.
                     self.prefetch_row(nb);
                     unvisited.push(nb);
                 }
+            }
+
+            walked += unvisited.len();
+            if filtered && walked > walk_budget && kept < walked / 8 {
+                return self.scan_passing(query, q_codes, ef, filter);
             }
 
             // P2C parallel path: score all unvisited neighbors via
@@ -1806,6 +1819,10 @@ impl HnswGraph {
                         // SAFETY: `node` is a live element; hints never fault.
                         unsafe { prefetch_l1_read((node as *const HnswNode).cast()) };
                     }
+                    if !self.passes(filter, nb) {
+                        continue;
+                    }
+                    kept += 1;
                     found.push((OrdF32(d), nb));
                     #[cfg(any(test, feature = "benchmark-internals"))]
                     if let Some(gold) = diagnostic_gold.as_mut().and_then(|gold| gold.get_mut(&nb))
@@ -1841,7 +1858,33 @@ impl HnswGraph {
                 }
             }
         });
+        if filtered && found.len() < ef {
+            return self.scan_passing(query, q_codes, ef, filter);
+        }
         // Drain max-heap into ascending Vec (nearest first), matching prior contract.
+        Ok(found
+            .into_sorted_vec()
+            .into_iter()
+            .map(|(OrdF32(d), i)| (d, i))
+            .collect())
+    }
+
+    /// The `ef` nearest nodes that pass `filter`, found without the graph.
+    fn scan_passing(
+        &self,
+        query: &[f32],
+        q_codes: Option<&[u8]>,
+        ef: usize,
+        filter: Option<&dyn crate::index::FilterPredicate>,
+    ) -> Result<Vec<(f32, usize)>> {
+        let mut found: BinaryHeap<(OrdF32, usize)> =
+            BinaryHeap::with_capacity(ef.saturating_add(1));
+        for idx in (0..self.nodes.len()).filter(|&idx| self.passes(filter, idx)) {
+            found.push((OrdF32(self.dist_to_with_codes(query, q_codes, idx)?), idx));
+            if found.len() > ef {
+                found.pop();
+            }
+        }
         Ok(found
             .into_sorted_vec()
             .into_iter()
@@ -2034,8 +2077,7 @@ impl HnswGraph {
     /// P2F — filter-aware query. `filter = None` matches [`Self::search_query`].
     /// The filter is only applied at the layer-0 beam; the upper-layer greedy
     /// descent stays un-filtered so we don't accidentally dead-end before
-    /// reaching the layer-0 entry point. Layer 0 is where the candidate set
-    /// is wide enough that pruning actually saves work.
+    /// reaching the layer-0 entry point.
     fn search_query_with_filter(
         &self,
         query: &[f32],
@@ -3386,9 +3428,8 @@ impl H2qgIndex {
     /// `filter = None` matches the un-filtered contract.
     ///
     /// For `Hnsw` mode the filter is threaded into the layer-0 beam search
-    /// and consulted per-neighbour — filtered-out candidates are never
-    /// pushed onto the candidate heap, so the beam budget is spent only on
-    /// passing neighbours. The upper-layer greedy descent is left
+    /// and consulted per-neighbour — the beam walks through filtered-out
+    /// candidates, but only passing ones count and are returned. The upper-layer greedy descent is left
     /// un-filtered; see `HnswGraph::search_query_with_filter`.
     ///
     /// For `Flat` and `Ivf` modes the candidates have no navigable graph,
@@ -3531,19 +3572,22 @@ impl H2qgIndex {
                 } else {
                     query
                 };
-                let beam_filter = |id: &str| {
-                    !is_cancelled() && filter.is_none_or(|predicate| predicate.matches(id))
-                };
                 let cancel_only = crate::index::CancelOnly(&is_cancelled);
+                let cancellable;
                 let effective_filter = match (cancelled, filter) {
                     (None, _) => filter,
                     (Some(_), None) => Some(&cancel_only as &dyn crate::index::FilterPredicate),
-                    (Some(_), Some(_)) => Some(&beam_filter as &dyn crate::index::FilterPredicate),
+                    (Some(_), Some(filter)) => {
+                        cancellable = crate::index::Cancellable(&cancel_only, filter);
+                        Some(&cancellable as &dyn crate::index::FilterPredicate)
+                    }
                 };
                 // W1: in-beam binary cascade when the server-wide flag is ON,
                 // the graph is on the f32 path (SQ8 is itself a proxy), and the
-                // sign codes have been built. Otherwise the exact f32 beam.
-                if hnsw.cascade.load(std::sync::atomic::Ordering::Relaxed)
+                // sign codes have been built. Otherwise the exact f32 beam,
+                // the only one that walks through rejected nodes.
+                if filter.is_none_or(|pred| pred.id_independent().is_some())
+                    && hnsw.cascade.load(std::sync::atomic::Ordering::Relaxed)
                     && hnsw.sq8.is_none()
                     && !hnsw.sign_codes.is_empty()
                 {
@@ -6167,13 +6211,83 @@ mod tests {
         }
     }
 
+    /// Uniform points in the unit cube from a fixed seed.
+    fn random_points(n: usize, dim: usize, mut state: u64) -> Vec<Point> {
+        let mut next = || {
+            state = h2qg::splitmix64(state);
+            (state >> 40) as f32 / (1_u32 << 24) as f32
+        };
+        (0..n)
+            .map(|i| make_point(&i.to_string(), (0..dim).map(|_| next()).collect()))
+            .collect()
+    }
+
+    /// Mean recall@10 of a filtered graph search against the exact answer.
+    fn filtered_recall(points: &[Point], queries: &[Vec<f32>], passes: fn(usize) -> bool) -> f64 {
+        let dim = points[0].vector.len();
+        let index = super::H2qgIndex::build(points, dim, crate::DistanceMetric::L2);
+        assert!(index.is_hnsw());
+        let filter = |id: &str| passes(id.parse().unwrap());
+        let mut hits = 0;
+        for query in queries {
+            let mut exact: Vec<(f32, &str)> = points
+                .iter()
+                .filter(|point| filter(&point.id))
+                .map(|point| (super::squared_l2(query, &point.vector), point.id.as_str()))
+                .collect();
+            exact.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let found = index.candidate_ids_with_ef_filter(query, 10, Some(64), Some(&filter));
+            assert!(
+                found.iter().all(|id| filter(id)),
+                "a rejected id was returned"
+            );
+            hits += exact[..10]
+                .iter()
+                .filter(|(_, id)| found.iter().take(10).any(|found| found == id))
+                .count();
+        }
+        hits as f64 / (queries.len() * 10) as f64
+    }
+
+    #[test]
+    fn selective_filter_does_not_cut_the_graph_apart() {
+        let points = random_points(12_000, 16, 7);
+        let queries: Vec<_> = random_points(40, 16, 8)
+            .into_iter()
+            .map(|p| p.vector)
+            .collect();
+        let recall = filtered_recall(&points, &queries, |id| id % 30 == 0);
+        assert!(
+            recall >= 0.95,
+            "recall {recall} with a filter that passes 1/30"
+        );
+    }
+
+    #[test]
+    fn filter_passing_only_far_points_still_finds_them() {
+        // The first 600 points sit far from every query and from the others.
+        let mut points = random_points(12_000, 16, 7);
+        for point in &mut points[..600] {
+            point.vector.iter_mut().for_each(|x| *x += 50.0);
+        }
+        let queries: Vec<_> = random_points(10, 16, 8)
+            .into_iter()
+            .map(|p| p.vector)
+            .collect();
+        let recall = filtered_recall(&points, &queries, |id| id < 600);
+        assert!(
+            recall >= 0.95,
+            "recall {recall} for passing points far from the query"
+        );
+    }
+
     /// P2F — filter-aware HNSW beam search. Three things must hold:
     ///
     /// 1. The filter is consulted per-neighbour: a passing NN is returned
     ///    when its filter set includes the ground-truth ID.
-    /// 2. Filtered-out neighbours are never pushed onto the candidate heap:
-    ///    if the filter set excludes the true NN, that ID must not appear in
-    ///    the results (the beam never wastes budget on excluded points).
+    /// 2. Filtered-out neighbours are walked through but never returned: if the
+    ///    filter set excludes the true NN, that ID must not appear in the
+    ///    results.
     /// 3. `filter = None` matches the un-filtered contract exactly.
     #[test]
     fn hnsw_filter_aware_beam_returns_passing_candidates() {

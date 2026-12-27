@@ -46,6 +46,27 @@ pub(crate) fn dense_hits(
     Ok((hits, admission, degraded))
 }
 
+/// Whether nearly every point the payload index lists passes the whole filter.
+/// A nested condition, a range with two bounds and a text with several terms
+/// can hold for different elements of one array, so the index may list many
+/// points that then fail.
+pub(crate) fn indexed_filter_loses_few(filter: Option<&Filter>) -> bool {
+    use crate::filter::IndexedFilterPredicate::Text;
+    filter.is_some_and(|filter| {
+        filter.0.as_object().is_some_and(|conditions| {
+            conditions.values().all(|expected| {
+                expected.as_object().is_none_or(|operators| {
+                    operators.len() == 1 && !operators.contains_key("nested")
+                })
+            })
+        }) && filter.indexed_predicates().is_some_and(|predicates| {
+            predicates
+                .iter()
+                .all(|predicate| !matches!(predicate, Text(text) if text.required_terms.len() > 1))
+        })
+    })
+}
+
 /// Only scalar equality/IN on plain top-level keys is an exact membership proof.
 /// Paths can collide with literal dotted keys, and compound ranges on arrays
 /// can admit a point whose separate elements satisfy different bounds.
