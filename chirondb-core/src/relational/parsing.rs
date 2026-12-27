@@ -114,7 +114,7 @@ fn parse_relational_statement_uncached(sql: &str) -> Result<ParsedRelationalStat
             Token::Word(word) => match word.keyword {
                 Keyword::INTERSECT | Keyword::EXCEPT => {
                     return Err(unsupported(
-                        "set operations other than UNION ALL are outside relational v1",
+                        "set operations other than UNION and UNION ALL are outside relational v1",
                     ));
                 }
                 Keyword::UNION => unions += 1,
@@ -126,7 +126,7 @@ fn parse_relational_statement_uncached(sql: &str) -> Result<ParsedRelationalStat
     }
     if unions > MAX_SET_OPERATIONS {
         return Err(unsupported(format!(
-            "a statement has at most {MAX_SET_OPERATIONS} UNION ALL"
+            "a statement has at most {MAX_SET_OPERATIONS} UNION or UNION ALL"
         )));
     }
     let mut significant = tokens

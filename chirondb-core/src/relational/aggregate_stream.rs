@@ -40,7 +40,7 @@ enum Accumulator {
     Percentile {
         index: usize,
         percentile: spread::Percentile,
-        values: Vec<f64>,
+        values: spread::PercentileValues,
     },
     Expression {
         parts: Vec<Accumulator>,
@@ -94,7 +94,7 @@ impl Accumulator {
             AggregateSource::Percentile(index, percentile) => Self::Percentile {
                 index: *index,
                 percentile: *percentile,
-                values: Vec::new(),
+                values: spread::PercentileValues::default(),
             },
             AggregateSource::Expression(aggregate) => Self::Expression {
                 parts: aggregate
@@ -176,11 +176,11 @@ impl Accumulator {
                 *spread = spread.merge(spread::Spread::of(&row[*index])?);
                 Ok(0)
             }
-            Self::Percentile { index, values, .. } => {
-                let held = values.capacity();
-                spread::Percentile::collect(values, &row[*index])?;
-                Ok((values.capacity() - held) * std::mem::size_of::<f64>())
-            }
+            Self::Percentile {
+                index,
+                percentile,
+                values,
+            } => values.add(*percentile, &row[*index]),
             Self::Expression { parts } => {
                 let mut retained = 0_usize;
                 for part in parts {
@@ -212,7 +212,7 @@ impl Accumulator {
             Self::Spread { kind, spread, .. } => spread.finish(kind)?,
             Self::Percentile {
                 percentile, values, ..
-            } => percentile.finish(values),
+            } => percentile.finish(values)?,
             Self::Expression { parts } => {
                 let AggregateSource::Expression(aggregate) = &projection.source else {
                     return Err(invalid("aggregate accumulator lost its source"));

@@ -1,6 +1,6 @@
-//! `STDDEV`, `VARIANCE` and `PERCENTILE_CONT`. The first two are folded without a sum of squares (Welford, Chan):
-//! that sum loses every digit of a small spread around a large value.
-//! The result is DOUBLE PRECISION for every input type.
+//! `STDDEV`, `VARIANCE`, `MEDIAN`, `PERCENTILE_CONT` and `PERCENTILE_DISC`. The first two are folded without a sum of
+//! squares (Welford, Chan): that sum loses every digit of a small spread around a large value.
+//! The result is DOUBLE PRECISION for every input type, except `PERCENTILE_DISC`: it returns a value of the column.
 use super::*;
 
 #[derive(Clone, Copy, Debug)]
@@ -92,16 +92,28 @@ fn number(value: &RelationalValue) -> Result<Option<f64>> {
     }))
 }
 
-/// The position and direction of one `PERCENTILE_CONT` call.
+/// The position and direction of one `PERCENTILE_CONT`, `PERCENTILE_DISC` or `MEDIAN` call.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Percentile {
     fraction: f64,
     descending: bool,
+    /// Answers with a value of the column instead of a number between two.
+    discrete: bool,
 }
 
 impl Percentile {
+    pub(super) const MEDIAN: Self = Self {
+        fraction: 0.5,
+        descending: false,
+        discrete: false,
+    };
+
     // shortcut: the fraction is a literal, bind parameters need the parameter list here.
-    pub(super) fn parse(fraction: &Expr, order: &sqlparser::ast::OrderByExpr) -> Result<Self> {
+    pub(super) fn parse(
+        fraction: &Expr,
+        order: &sqlparser::ast::OrderByExpr,
+        discrete: bool,
+    ) -> Result<Self> {
         let fraction = match fraction {
             Expr::Value(value) => match &value.value {
                 Value::Number(number, _) => number.parse::<f64>().ok(),
@@ -112,28 +124,85 @@ impl Percentile {
         Ok(Self {
             fraction: fraction
                 .filter(|fraction| (0.0..=1.0).contains(fraction))
-                .ok_or_else(|| invalid("PERCENTILE_CONT needs a number between 0 and 1"))?,
+                .ok_or_else(|| invalid("a percentile needs a number between 0 and 1"))?,
             descending: !order_ascending(&order.options)?,
+            discrete,
         })
     }
 
-    /// Adds one value of the group; NULL is skipped.
-    pub(super) fn collect(values: &mut Vec<f64>, value: &RelationalValue) -> Result<()> {
-        values.extend(number(value)?);
-        Ok(())
+    pub(super) fn is_discrete(self) -> bool {
+        self.discrete
     }
 
-    pub(super) fn finish(self, mut values: Vec<f64>) -> RelationalValue {
-        if values.is_empty() {
-            return RelationalValue::Null;
+    pub(super) fn finish(self, values: PercentileValues) -> Result<RelationalValue> {
+        let PercentileValues {
+            mut numbers,
+            mut values,
+        } = values;
+        if self.discrete {
+            if values.is_empty() {
+                return Ok(RelationalValue::Null);
+            }
+            // The first value whose share of the group reaches the fraction.
+            let rank = (self.fraction * values.len() as f64).ceil() as usize;
+            let mut position = rank.clamp(1, values.len()) - 1;
+            if self.descending {
+                position = values.len() - 1 - position;
+            }
+            let mut comparable = true;
+            let (_, value, _) = values.select_nth_unstable_by(position, |left, right| {
+                if let (RelationalValue::Float(left), RelationalValue::Float(right)) = (left, right)
+                {
+                    return left.total_cmp(right);
+                }
+                compare_values(left, right).unwrap_or_else(|| {
+                    comparable = false;
+                    Ordering::Equal
+                })
+            });
+            if !comparable {
+                return Err(invalid("PERCENTILE_DISC values are not comparable"));
+            }
+            return Ok(value.clone());
         }
-        values.sort_unstable_by(f64::total_cmp);
+        if numbers.is_empty() {
+            return Ok(RelationalValue::Null);
+        }
+        numbers.sort_unstable_by(f64::total_cmp);
         if self.descending {
-            values.reverse();
+            numbers.reverse();
         }
-        let position = self.fraction * (values.len() - 1) as f64;
-        let low = values[position.floor() as usize];
-        let high = values[position.ceil() as usize];
-        RelationalValue::Float(low + (high - low) * position.fract())
+        let position = self.fraction * (numbers.len() - 1) as f64;
+        let low = numbers[position.floor() as usize];
+        let high = numbers[position.ceil() as usize];
+        Ok(RelationalValue::Float(
+            low + (high - low) * position.fract(),
+        ))
+    }
+}
+
+/// The values of one group: numbers for an interpolated answer, else the values themselves.
+#[derive(Debug, Default)]
+pub(super) struct PercentileValues {
+    numbers: Vec<f64>,
+    values: Vec<RelationalValue>,
+}
+
+impl PercentileValues {
+    /// Adds one value of the group and returns the bytes it takes; NULL is skipped.
+    pub(super) fn add(&mut self, percentile: Percentile, value: &RelationalValue) -> Result<usize> {
+        if !percentile.discrete {
+            let held = self.numbers.capacity();
+            self.numbers.extend(number(value)?);
+            return Ok((self.numbers.capacity() - held) * std::mem::size_of::<f64>());
+        }
+        if matches!(value, RelationalValue::Null) {
+            return Ok(0);
+        }
+        let held = self.values.capacity();
+        self.values.push(value.clone());
+        let grown = (self.values.capacity() - held) * std::mem::size_of::<RelationalValue>();
+        let heap = usize::try_from(memory::value_heap_bytes(value)).unwrap_or(usize::MAX);
+        Ok(grown.saturating_add(heap))
     }
 }
