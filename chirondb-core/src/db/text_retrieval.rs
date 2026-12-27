@@ -169,6 +169,10 @@ impl Db {
                     )
                 })
             });
+        let live_filter = crate::index::Listed {
+            ids: payload_candidates.as_ref().map(|set| &set.fallback),
+            matches: &admitted,
+        };
         let mut dense = crate::search::Rankings::default();
         let mut searched = 0;
         if !request.vector.is_empty() && request.k > 0 && !stopped() {
@@ -185,7 +189,11 @@ impl Db {
                 None,
                 ef,
                 recall_target,
-                Some(&admitted),
+                // Rejected points stay bridges, so a stop must end the walk too.
+                Some(&crate::index::Cancellable(
+                    &crate::index::CancelOnly(&stopped),
+                    &live_filter,
+                )),
                 Some(&ordinal_filter),
                 // The dense walk polls one flag; the per-point `stopped()`
                 // check below observes every flag, including the request's.

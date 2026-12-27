@@ -21,7 +21,9 @@ pub(crate) use candidates::{AdmittedVec, CandidatePoint};
 mod dense;
 #[cfg(test)]
 pub(crate) use dense::SEARCH_POOL_FLUSHES;
-pub(crate) use dense::{DenseRanker, DenseSearchParams, dense_hits, indexed_filter_is_exact};
+pub(crate) use dense::{
+    DenseRanker, DenseSearchParams, dense_hits, indexed_filter_is_exact, indexed_filter_loses_few,
+};
 mod ranking;
 pub(crate) use ranking::{BorrowedMap, RankedHeap, Rankings};
 
@@ -132,6 +134,48 @@ pub(crate) fn normalize(vector: &mut [f32]) {
 
 // ── Dense ANN candidate selection ────────────────────────────────────────────
 
+/// Whether scoring all `matching` points costs less than walking the graph
+/// over `total` points until `ef` matching ones are found. One step of the
+/// walk scores several neighbours, about the cost of four matches.
+fn scan_costs_less(matching: usize, total: usize, ef: usize) -> bool {
+    let steps = ef as f64 * total as f64 / matching.max(1) as f64;
+    matching as f64 <= 4.0 * steps
+}
+
+/// Width of a filtered walk over one unsealed leg. Such a walk counts passing
+/// candidates only, while an estimated `ef` was sized for a `k` that already
+/// makes room for the points rejected in the whole collection.
+fn live_ef(
+    ef: Option<usize>,
+    live_k: Option<usize>,
+    filter: Option<&dyn crate::index::FilterPredicate>,
+    leg: &crate::streamer::Streamer,
+    total_live: usize,
+    dim: usize,
+    recall_target: f32,
+) -> Option<usize> {
+    let (Some(k), Some(ids)) = (live_k, filter.and_then(|filter| filter.listed())) else {
+        return ef;
+    };
+    Some(width_for_share(k, ids.len(), leg.points.len(), |k| {
+        let target = recall_target.max(crate::h2qg::DEFAULT_RECALL_TARGET);
+        crate::h2qg::ef_search_for_recall_target(k, target, total_live, dim)
+    }))
+}
+
+/// Passing candidates to collect when `matching` of `points` pass: the walk
+/// then visits as many points as a search without a filter for `k / share`.
+fn width_for_share(
+    k: usize,
+    matching: usize,
+    points: usize,
+    estimate: impl Fn(usize) -> usize,
+) -> usize {
+    let share = (matching as f64 / points.max(1) as f64).clamp(f64::MIN_POSITIVE, 1.0);
+    let visited = estimate(((k as f64 / share).ceil() as usize).min(points));
+    ((visited as f64 * share).ceil() as usize).max(k)
+}
+
 /// Returns an ordered slice of points to score for a dense query.
 /// Backend candidates come first (in candidate order), followed by any points
 /// not covered by the index, so the scorer can respect `budget_ms` by
@@ -144,9 +188,10 @@ pub(crate) fn normalize(vector: &mut [f32]) {
 ///
 /// P2F: `filter` is the inline filter predicate consulted per-neighbour inside
 /// the HNSW beam search. `None` matches the original un-filtered contract.
-/// When set, the HNSW engine prunes filtered-out candidates during beam
-/// expansion so they never inflate the candidate set; the caller still keeps
-/// the post-filter rescore as defense in depth (see `db::search_excluding`).
+/// When set, the HNSW engine walks through filtered-out points but returns only
+/// passing ones, and a short [`crate::index::FilterPredicate::listed`] list is
+/// returned as is; the caller still keeps the post-filter rescore as defense in
+/// depth (see `db::search_excluding`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn search_point_candidates<'a>(
     h2qg: Option<&dyn crate::index::IndexBackend>,
@@ -187,6 +232,28 @@ pub(crate) fn search_point_candidates<'a>(
         }
         return Ok(ordered);
     };
+
+    if let Some(filter) = filter
+        && let Some(ids) = filter.listed()
+        && scan_costs_less(
+            ids.len(),
+            points.len(),
+            ef_search.unwrap_or_else(|| index.default_ef_search(k)),
+        )
+    {
+        let mut ordered = AdmittedVec::default();
+        for id in ids {
+            if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+                break;
+            }
+            if let Some(point) = points.get(id)
+                && filter.matches(id)
+            {
+                ordered.push(point)?;
+            }
+        }
+        return Ok(ordered);
+    }
 
     // Candidate IDs and dedup/output containers retain admission while used.
     // A backend that keeps its ids resident lends them; others hand over copies.
@@ -314,6 +381,7 @@ pub(crate) fn fan_out_candidates<'a>(
         k,
         vector_name,
         ef_search,
+        None,
         recall_target,
         filter,
         ordinal_filter,
@@ -428,6 +496,10 @@ pub(crate) fn visit_fan_out_candidates<'a>(
     k: usize,
     vector_name: Option<&str>,
     ef_search: Option<usize>,
+    // Results wanted from a leg over unsealed points when `ef_search` is an
+    // estimate and the filter's listed ids are exact: each such leg then gets
+    // a width for its own share of matches.
+    live_k: Option<usize>,
     recall_target: f32,
     filter: Option<&dyn crate::index::FilterPredicate>,
     ordinal_filter: Option<&dyn crate::index::OrdinalFilterPredicate>,
@@ -540,7 +612,15 @@ pub(crate) fn visit_fan_out_candidates<'a>(
         query,
         k,
         vector_name,
-        ef_search,
+        live_ef(
+            ef_search,
+            live_k,
+            filter,
+            streamer,
+            total_live,
+            query.len(),
+            recall_target,
+        ),
         recall_target,
         filter,
         cancelled,
@@ -580,7 +660,23 @@ pub(crate) fn visit_fan_out_candidates<'a>(
             query,
             leg_k,
             vector_name,
-            ef_search,
+            live_ef(
+                ef_search,
+                live_k,
+                filter,
+                sealing,
+                total_live,
+                query.len(),
+                recall_target,
+            )
+            // Superseded ids take result slots here.
+            .map(|ef| {
+                if live_k.is_some() {
+                    ef.saturating_add(overlap)
+                } else {
+                    ef
+                }
+            }),
             recall_target,
             filter,
             cancelled,
@@ -707,6 +803,14 @@ struct SegmentFilterPredicate<'a> {
 }
 
 impl crate::index::FilterPredicate for SegmentFilterPredicate<'_> {
+    fn id_independent(&self) -> Option<bool> {
+        if !self.tombstones.is_empty() {
+            return None;
+        }
+        self.result_filter
+            .map_or(Some(true), |predicate| predicate.id_independent())
+    }
+
     fn matches(&self, id: &str) -> bool {
         !self.tombstones.contains(id)
             && self
@@ -1661,6 +1765,59 @@ mod tests {
             f32::from_bits(backend.recall_target_bits.load(Ordering::Relaxed)),
             0.99
         );
+    }
+
+    #[test]
+    fn filtered_walk_width_follows_the_share_of_its_own_leg() {
+        let estimate = |k: usize| (k * 4 / 5).max(128) * 10;
+        assert_eq!(width_for_share(10, 20_000, 200_000, estimate), 128);
+        // Every unsealed point passes, however few of the sealed ones do.
+        assert_eq!(width_for_share(10, 15_000, 15_000, estimate), 1_280);
+        assert_eq!(width_for_share(10, 20_000, 15_000, estimate), 1_280);
+        assert_eq!(width_for_share(10, 0, 15_000, estimate), 10);
+    }
+
+    #[test]
+    fn short_list_of_matches_is_scored_without_the_index() {
+        let points: HashMap<String, Point> = (0..1_000)
+            .map(|i| {
+                let point = Point {
+                    id: i.to_string(),
+                    vector: vec![i as f32],
+                    vectors: Default::default(),
+                    sparse_vector: None,
+                    payload: json!({}),
+                };
+                (point.id.clone(), point)
+            })
+            .collect();
+        let select = |listed: usize| {
+            let backend = RecordingBackend::new();
+            // Id 0 is listed but rejected; id 1000 is listed but gone.
+            let ids: HashSet<String> = (0..listed).chain([1_000]).map(|i| i.to_string()).collect();
+            let filter = crate::index::Listed {
+                ids: Some(&ids),
+                matches: &|id: &str| id != "0" && ids.contains(id),
+            };
+            let found = search_point_candidates(
+                Some(&backend),
+                &HashMap::new(),
+                &points,
+                &[1.0],
+                1,
+                None,
+                Some(8),
+                0.97,
+                Some(&filter),
+                None,
+                None,
+            )
+            .unwrap();
+            let asked_index = backend.recall_target_bits.load(Ordering::Relaxed) != 0;
+            (found.len(), asked_index)
+        };
+        assert_eq!(select(50), (49, false));
+        assert!(select(900).1, "a long list still goes through the index");
     }
 
     #[test]

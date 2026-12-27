@@ -757,6 +757,10 @@ impl crate::index::FilterPredicate for GraphStringFilter<'_> {
         self.candidates.contains(self.collection, point_id)
     }
 
+    fn listed(&self) -> Option<&HashSet<String>> {
+        Some(&self.candidates.fallback)
+    }
+
     fn navigable(&self, point_id: &str) -> bool {
         if self.matches(point_id) {
             return true;
