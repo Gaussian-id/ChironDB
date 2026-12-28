@@ -212,6 +212,32 @@ fn live_nid(db: &Db, name: &str, point_id: &str) -> Option<crate::graph::Nid> {
 }
 
 #[test]
+fn closing_waits_for_a_running_backfill_so_the_directory_reopens() {
+    let sandbox = TempDir::new().unwrap();
+    let root = sandbox.path().join("db");
+    let name = "docs";
+    let db = Db::open(&root).unwrap();
+    db.create_collection(ls_vec_config(name)).unwrap();
+    db.upsert(name, vec![graph_point("legacy", 1.0, "acme")])
+        .unwrap();
+    suppress_backfill_worker(&db, name, true);
+    db.set_graph_lifecycle_scoped(name, true, true, &scope())
+        .unwrap();
+    suppress_backfill_worker(&db, name, false);
+
+    let barrier = Arc::clone(&db.maintenance_barrier);
+    let held = barrier.write();
+    db.start_graph_handle_backfill(name);
+    let closing = std::thread::spawn(move || drop(db));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!closing.is_finished(), "close must wait for the backfill");
+    drop(held);
+    closing.join().unwrap();
+
+    Db::open(&root).unwrap();
+}
+
+#[test]
 fn graph_backfill_pending_matches_full_scan_across_mutations_and_recovery() {
     let sandbox = TempDir::new().unwrap();
     let root = sandbox.path().join("db");

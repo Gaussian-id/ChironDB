@@ -2263,7 +2263,8 @@ impl Db {
             coll.write().graph_backfill_in_flight = false;
             return;
         };
-        let db = self.clone();
+        let mut db = self.ml_background_clone();
+        db.close_owner = None;
         let collection_name = collection_name.to_string();
         build_admission::BUILD_POOL.spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2281,10 +2282,10 @@ impl Db {
                     tracing::error!(collection = %collection_name, "graph handle backfill panicked")
                 }
             }
-            // Avoid the last Db clone waiting for the task guard owned by its
-            // own stack frame during Drop.
-            drop(task_guard);
+            // Closing waits for the guard, so the data directory lease held by
+            // this clone must be gone first.
             drop(db);
+            drop(task_guard);
         });
     }
 

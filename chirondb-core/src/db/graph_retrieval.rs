@@ -1540,6 +1540,7 @@ impl Db {
         let enforcement = self.tenant_enforcement();
         let _lifecycle = self.lifecycle_gate.read();
         let collection = coll.read();
+        let _running = crate::search_pool::RunningSearch::start();
         if collection.graph_backfill_pending() {
             return Err(slo_unavailable(
                 "P3 graph retrieval is unavailable while point-handle backfill is pending",
@@ -1833,6 +1834,7 @@ impl Db {
         let enforcement = self.tenant_enforcement();
         let _lifecycle = self.lifecycle_gate.read();
         let collection = coll.read();
+        let _running = crate::search_pool::RunningSearch::start();
         if collection.graph_backfill_pending() {
             return Err(slo_unavailable(
                 "P3H graph retrieval is unavailable while point-handle backfill is pending",
@@ -3226,6 +3228,7 @@ impl Db {
         let enforcement = self.tenant_enforcement();
         let _lifecycle = self.lifecycle_gate.read();
         let collection = coll.read();
+        let _running = crate::search_pool::RunningSearch::start();
         if collection.graph_backfill_pending() {
             return Err(slo_unavailable(
                 "P5 graph retrieval is unavailable while point-handle backfill is pending",
@@ -3515,6 +3518,7 @@ impl Db {
         let enforcement = self.tenant_enforcement();
         let _lifecycle = self.lifecycle_gate.read();
         let collection = coll.read();
+        let _running = crate::search_pool::RunningSearch::start();
         if collection.graph_backfill_pending() {
             return Err(slo_unavailable(
                 "exact graph retrieval is unavailable while point-handle backfill is pending",

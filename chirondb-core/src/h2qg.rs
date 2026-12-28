@@ -4,8 +4,8 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{Arc, LazyLock},
 };
 
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,16 @@ pub(crate) const HNSW_VECS_MAGIC: &[u8; 8] = b"GAUSSHV1";
 
 pub const HNSW_M: usize = 16;
 pub const HNSW_EF_CONSTRUCTION: usize = 100;
+/// Builds of at least this many points insert concurrently; smaller builds
+/// stay serial and reproducible.
+const PARALLEL_BUILD_MIN_POINTS: usize = 20_000;
+/// A parallel build inserts this many points serially first, so concurrent
+/// inserts start from a connected graph.
+const PARALLEL_BUILD_SERIAL_PREFIX: usize = 1_000;
+/// Beam width of the parallel build's final self-find check.
+const SELF_FIND_EF: usize = 64;
+/// Beam width tried before [`SELF_FIND_EF`]; it already finds almost every node.
+const SELF_FIND_FIRST_EF: usize = 8;
 
 /// P2C — minimum neighbor-batch size to switch the layer-0 beam expansion
 /// from serial to `rayon::par_iter`. Set to the standard HNSW `M` so the
@@ -2214,29 +2224,432 @@ impl HnswGraph {
             }
             scored.truncate(take);
             for (_, nb) in scored {
-                if self.nodes[idx].connections[0].contains(&nb) {
-                    continue;
-                }
-                self.nodes[idx].connections[0].push(nb);
-                // Directed pruning may retain nb -> idx while dropping idx -> nb.
-                // Repair the missing direction without duplicating its reverse.
-                if !self.nodes[nb].connections[0].contains(&idx) {
-                    self.nodes[nb].connections[0].push(idx);
-                }
-                if self.nodes[idx].connections[0].len() > m0 {
-                    self.prune_connections(idx, 0, m0)?;
-                }
-                if self.nodes[nb].connections[0].len() > m0 {
-                    self.prune_connections(nb, 0, m0)?;
-                }
+                self.link_layer0_pair(idx, nb)?;
             }
         }
         Ok(())
     }
 
+    /// Wires a bidirectional layer-0 edge between `idx` and `nb`, re-pruning
+    /// both ends to `m0` as a live insert would.
+    fn link_layer0_pair(&mut self, idx: usize, nb: usize) -> Result<()> {
+        let m0 = self.m0;
+        if self.nodes[idx].connections[0].contains(&nb) {
+            return Ok(());
+        }
+        self.nodes[idx].connections[0].push(nb);
+        // Directed pruning may retain nb -> idx while dropping idx -> nb.
+        // Repair the missing direction without duplicating its reverse.
+        if !self.nodes[nb].connections[0].contains(&idx) {
+            self.nodes[nb].connections[0].push(idx);
+        }
+        if self.nodes[idx].connections[0].len() > m0 {
+            self.prune_connections(idx, 0, m0)?;
+        }
+        if self.nodes[nb].connections[0].len() > m0 {
+            self.prune_connections(nb, 0, m0)?;
+        }
+        Ok(())
+    }
+
+    /// Stores a node's id and vector the way [`Self::apply_insert`] does,
+    /// without links; [`Self::insert_parallel`] links it later.
+    fn store_unlinked(&mut self, id: String, vector: &[f32]) -> Result<()> {
+        match &self.sq8 {
+            Some(params) => self.sq8_codes.push(params.encode(vector)),
+            None => {
+                if !self.vectors.accepts(vector.len()) {
+                    return Err(GaussError::InvalidRequest(
+                        "H2QG graph vector width differs from the graph".into(),
+                    ));
+                }
+                // The paged prefix is already stored; only live tail rows are retained.
+                let paged_count = self.paged_vecs.as_ref().map_or(0, |p| p.count);
+                if self.node_ids.len() >= paged_count {
+                    self.vectors.push(vector)?;
+                }
+                if !self.sign_codes.is_empty() {
+                    let padded_dim = crate::index::next_pow2(vector.len());
+                    let wc = crate::index::sign_word_count(padded_dim);
+                    let rotated = crate::index::rotate_for_cascade(vector);
+                    self.sign_codes
+                        .push(crate::index::encode_sign_bits(&rotated, wc));
+                    let norm: f32 = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    self.sign_norms.push(norm / (padded_dim as f32).sqrt());
+                }
+            }
+        }
+        self.node_ids.push(id);
+        Ok(())
+    }
+
+    /// Inserts nodes `first..` concurrently (hnswlib's method). Their ids,
+    /// vectors and `levels` are already stored; each node's links sit behind
+    /// their own lock, so every insert sees the inserts before it. Returns
+    /// `false` when `stop` (polled before each insert) ended it early.
+    fn insert_parallel(
+        &mut self,
+        first: usize,
+        levels: &[usize],
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<bool> {
+        if u32::try_from(self.nodes.len() + levels.len()).is_err() {
+            return Err(GaussError::InvalidRequest(
+                "HNSW graph exceeds u32 nodes".to_string(),
+            ));
+        }
+        let links: Vec<parking_lot::Mutex<Vec<LinkedLayer>>> = std::mem::take(&mut self.nodes)
+            .into_iter()
+            .map(|node| {
+                let layers = node.connections.into_iter();
+                layers.map(LinkedLayer::unclassified).collect()
+            })
+            .chain(
+                levels
+                    .iter()
+                    .map(|&level| vec![LinkedLayer::default(); level + 1]),
+            )
+            .map(parking_lot::Mutex::new)
+            .collect();
+        let entry = parking_lot::Mutex::new((
+            self.entry_point
+                .expect("the serial prefix sets the entry point"),
+            self.max_layer,
+        ));
+        let graph = &*self;
+        let completed = for_each_parallel(first..links.len(), stop, |idx| {
+            graph.insert_linked(&links, &entry, idx, levels[idx - first])
+        });
+        self.nodes = links
+            .into_iter()
+            .map(|layers| HnswNode {
+                connections: layers
+                    .into_inner()
+                    .into_iter()
+                    .map(|layer| layer.links.iter().map(|&(_, nb)| nb as usize).collect())
+                    .collect(),
+            })
+            .collect();
+        let (entry_point, max_layer) = entry.into_inner();
+        self.entry_point = Some(entry_point);
+        self.max_layer = max_layer;
+        completed
+    }
+
+    /// One insert of [`Self::insert_parallel`]: the same descent, beam,
+    /// neighbour selection and reciprocal pruning as [`Self::insert`].
+    fn insert_linked(
+        &self,
+        links: &[parking_lot::Mutex<Vec<LinkedLayer>>],
+        entry: &parking_lot::Mutex<(usize, usize)>,
+        idx: usize,
+        level: usize,
+    ) -> Result<()> {
+        let stored;
+        let (query, q_codes): (&[f32], Option<&[u8]>) = match self.sq8_codes.get(idx) {
+            Some(codes) => (&[], Some(codes)),
+            None => {
+                stored = self.full_vec(idx)?;
+                (&stored, None)
+            }
+        };
+        let (mut ep, max_layer) = *entry.lock();
+        let mut ep_dist = self.dist_to_with_codes(query, q_codes, ep)?;
+        for l in ((level + 1)..=max_layer).rev() {
+            loop {
+                let mut improved = false;
+                let neighbors = links[ep].lock().get(l).cloned().unwrap_or_default();
+                for (_, nb) in neighbors.links {
+                    let nb = nb as usize;
+                    let d = self.dist_to_with_codes(query, q_codes, nb)?;
+                    if d < ep_dist {
+                        ep = nb;
+                        ep_dist = d;
+                        improved = true;
+                    }
+                }
+                if !improved {
+                    break;
+                }
+            }
+        }
+        // Search every layer first, then link bottom-up: the node becomes
+        // reachable at a layer only once its lists below it exist.
+        let mut layer_candidates = Vec::new();
+        for l in (0..=level.min(max_layer)).rev() {
+            let candidates = self.beam_linked(links, query, q_codes, ep, l, idx)?;
+            if let Some(&(_, best)) = candidates.first() {
+                ep = best;
+            }
+            layer_candidates.push((l, candidates));
+        }
+        for (l, candidates) in layer_candidates.into_iter().rev() {
+            let candidates: Vec<_> = candidates
+                .into_iter()
+                .map(|(d, nb)| (d, nb as u32, PastPrune::New))
+                .collect();
+            let selected = self.select_linked(&candidates, self.new_connection_limit(l))?;
+            let neighbors = selected.links.clone();
+            let m_max = if l == 0 { self.m0 } else { self.m };
+            {
+                // Only distance reads happen under a links lock, never another lock.
+                let mut own = links[idx].lock();
+                // Keep reciprocal edges that concurrent inserts already added.
+                let added = std::mem::replace(&mut own[l], selected).links;
+                for link in added {
+                    self.add_link(idx, &mut own[l], link, m_max)?;
+                }
+            }
+            for (d, nb) in neighbors {
+                let nb = nb as usize;
+                self.add_link(nb, &mut links[nb].lock()[l], (d, idx as u32), m_max)?;
+            }
+        }
+        // Publish a new top only after its links exist.
+        if level > max_layer {
+            let mut entry = entry.lock();
+            if level > entry.1 {
+                *entry = (idx, level);
+            }
+        }
+        Ok(())
+    }
+
+    /// Links `node` to `new` unless it already is, then prunes an overflow the
+    /// way [`Self::apply_insert`] does. An already classified list keeps its
+    /// answers, so one more link costs O(m) distances instead of O(m^2).
+    fn add_link(
+        &self,
+        node: usize,
+        layer: &mut LinkedLayer,
+        new: (f32, u32),
+        m_max: usize,
+    ) -> Result<()> {
+        if layer.links.iter().any(|&(_, other)| other == new.1) {
+            return Ok(());
+        }
+        if layer.links.len() < m_max {
+            layer.links.push(new);
+            layer.kept = 0;
+            return Ok(());
+        }
+        let kept = layer.kept;
+        let mut candidates = Vec::with_capacity(layer.links.len() + 1);
+        for (i, &(d, other)) in layer.links.iter().enumerate() {
+            candidates.push(if kept == 0 {
+                let d = self.dist_between(node, other as usize)?;
+                (d, other, PastPrune::New)
+            } else if i < kept {
+                (d, other, PastPrune::Kept)
+            } else {
+                (d, other, PastPrune::Discarded)
+            });
+        }
+        candidates.push((new.0, new.1, PastPrune::New));
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        *layer = if self.uses_diverse_reciprocal_pruning() {
+            self.select_linked(&candidates, m_max)?
+        } else {
+            candidates.truncate(m_max);
+            LinkedLayer {
+                links: candidates.iter().map(|&(d, other, _)| (d, other)).collect(),
+                kept: 0,
+            }
+        };
+        Ok(())
+    }
+
+    /// [`Self::select_diverse_neighbors`] with the same result, skipping the
+    /// distances an earlier selection around the same node already settled:
+    /// a kept link was covered by no other kept link, and a discarded one is
+    /// covered for as long as every kept link stays.
+    fn select_linked(
+        &self,
+        candidates: &[(f32, u32, PastPrune)],
+        m_max: usize,
+    ) -> Result<LinkedLayer> {
+        let mut links: Vec<(f32, u32)> = Vec::with_capacity(m_max);
+        let mut newly_kept: Vec<(f32, u32)> = Vec::new();
+        let mut discarded = Vec::new();
+        let mut lost_kept = false;
+        for &(d, e, past) in candidates {
+            if links.len() >= m_max {
+                break;
+            }
+            let covered = if past == PastPrune::Discarded && !lost_kept {
+                true
+            } else {
+                let rivals = if past == PastPrune::Kept {
+                    &newly_kept
+                } else {
+                    &links
+                };
+                let mut covered = false;
+                for &(_, rival) in rivals {
+                    if self.dist_between(e as usize, rival as usize)? < d {
+                        covered = true;
+                        break;
+                    }
+                }
+                covered
+            };
+            if covered {
+                lost_kept |= past == PastPrune::Kept;
+                discarded.push((d, e));
+            } else {
+                if past != PastPrune::Kept {
+                    newly_kept.push((d, e));
+                }
+                links.push((d, e));
+            }
+        }
+        let kept = links.len();
+        if self.keep_pruned_connections() {
+            links.extend(discarded.into_iter().take(m_max - kept));
+        }
+        Ok(LinkedLayer { links, kept })
+    }
+
+    /// [`Self::search_layer`] for [`Self::insert_linked`], reading each
+    /// node's links through its lock. `exclude` is the node being inserted.
+    fn beam_linked(
+        &self,
+        links: &[parking_lot::Mutex<Vec<LinkedLayer>>],
+        query: &[f32],
+        q_codes: Option<&[u8]>,
+        ep: usize,
+        layer: usize,
+        exclude: usize,
+    ) -> Result<Vec<(f32, usize)>> {
+        let ef = self.ef_construction;
+        let mut visited = VisitedSet::new(links.len(), ef.saturating_mul(4));
+        visited.insert(exclude);
+        visited.insert(ep);
+        let ep_dist = self.dist_to_with_codes(query, q_codes, ep)?;
+        let mut candidates = BinaryHeap::from([Reverse((OrdF32(ep_dist), ep))]);
+        let mut found = BinaryHeap::with_capacity(ef.saturating_add(1));
+        found.push((OrdF32(ep_dist), ep));
+        let mut neighbors = Vec::new();
+        while let Some(Reverse((OrdF32(c_dist), c_idx))) = candidates.pop() {
+            let worst = found.peek().map_or(f32::MAX, |&(OrdF32(d), _)| d);
+            if found.len() >= ef && c_dist > worst {
+                break;
+            }
+            neighbors.clear();
+            if let Some(list) = links[c_idx].lock().get(layer) {
+                neighbors.extend(list.links.iter().map(|&(_, nb)| nb as usize));
+            }
+            // As in `search_layer`: hint every fresh row, then score the batch.
+            neighbors.retain(|&nb| {
+                let fresh = visited.insert(nb);
+                if fresh {
+                    self.prefetch_row(nb);
+                }
+                fresh
+            });
+            for &nb in &neighbors {
+                let d = self.dist_to_with_codes(query, q_codes, nb)?;
+                let worst = found.peek().map_or(f32::MAX, |&(OrdF32(d), _)| d);
+                if found.len() < ef || d < worst {
+                    candidates.push(Reverse((OrdF32(d), nb)));
+                    // SAFETY: `links[nb]` is a live element; hints never fault.
+                    unsafe { prefetch_l1_read((&raw const links[nb]).cast()) };
+                    found.push((OrdF32(d), nb));
+                    if found.len() > ef {
+                        found.pop();
+                    }
+                }
+            }
+        }
+        Ok(found
+            .into_sorted_vec()
+            .into_iter()
+            .map(|(OrdF32(d), i)| (d, i))
+            .collect())
+    }
+
+    /// Final pass of a parallel insert: searches each of `nodes` for its own
+    /// vector at [`SELF_FIND_EF`] and, serially, re-links each node that
+    /// search cannot reach. Returns `false` when `stop` ended it early.
+    fn relink_unfound(
+        &mut self,
+        nodes: std::ops::Range<usize>,
+        vector_of: impl Fn(&Self, usize) -> Result<Vec<f32>> + Sync,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<bool> {
+        let unfound = parking_lot::Mutex::new(Vec::new());
+        let graph = &*self;
+        let checked = for_each_parallel(nodes, stop, |idx| {
+            let vector = vector_of(graph, idx)?;
+            // Exact distance ties aside, a wider beam visits every node a
+            // narrower one does, so only a miss needs the full search.
+            for ef in [SELF_FIND_FIRST_EF, SELF_FIND_EF] {
+                let hits = graph.search_query_multi_entry(&vector, ef, None)?;
+                if hits.iter().any(|&(_, hit)| hit == idx) {
+                    return Ok(());
+                }
+            }
+            unfound.lock().push(idx);
+            Ok(())
+        })?;
+        if !checked {
+            return Ok(false);
+        }
+        let mut unfound = unfound.into_inner();
+        unfound.sort_unstable();
+        for &idx in &unfound {
+            let vector = vector_of(self, idx)?;
+            let candidates: Vec<(f32, usize)> = self
+                .search_query_multi_entry(&vector, self.ef_construction, None)?
+                .into_iter()
+                .filter(|&(_, other)| other != idx)
+                .collect();
+            for nb in self.select_diverse_neighbors(&candidates, self.m0)? {
+                self.link_layer0_pair(idx, nb)?;
+            }
+        }
+        tracing::debug!(
+            relinked = unfound.len(),
+            "parallel HNSW build re-linked unreachable nodes"
+        );
+        Ok(true)
+    }
+
     fn node_count(&self) -> usize {
         self.nodes.len()
     }
+}
+
+/// One layer of a node's links while [`HnswGraph::insert_parallel`] runs.
+#[derive(Clone, Default)]
+struct LinkedLayer {
+    /// `(distance to the node, linked node)`: as large as the `usize` list it
+    /// stands in for.
+    links: Vec<(f32, u32)>,
+    /// The first `kept` links passed the diversity heuristic and the rest
+    /// failed it, both nearest first. 0 means not classified: the distances
+    /// may be unset too.
+    kept: usize,
+}
+
+impl LinkedLayer {
+    fn unclassified(connections: Vec<usize>) -> Self {
+        Self {
+            links: connections
+                .into_iter()
+                .map(|nb| (f32::NAN, nb as u32))
+                .collect(),
+            kept: 0,
+        }
+    }
+}
+
+/// What the previous [`HnswGraph::select_linked`] of a list said of a link.
+#[derive(Clone, Copy, PartialEq)]
+enum PastPrune {
+    Kept,
+    Discarded,
+    New,
 }
 
 /// 8-bit scalar quantisation (SQ8) parameters.
@@ -3298,7 +3711,14 @@ impl H2qgIndex {
         // SEARCH_POOL to score a few dozen distances, and that hop costs more
         // than the work. Measured 2026-12-18 (release, 20k points, cosine):
         // 3.6x slower at dim 100, 2.1x at 768, 1.4x at 1536 with it on.
-        for (rng, id, vector) in &prepared {
+        // From PARALLEL_BUILD_MIN_POINTS, only a prefix is inserted here; the
+        // rest insert concurrently, each seeing the inserts before it.
+        let serial_end = if prepared.len() >= PARALLEL_BUILD_MIN_POINTS {
+            PARALLEL_BUILD_SERIAL_PREFIX
+        } else {
+            prepared.len()
+        };
+        for (rng, id, vector) in &prepared[..serial_end] {
             if cancelled
                 .is_some_and(|cancelled| cancelled.load(std::sync::atomic::Ordering::Acquire))
             {
@@ -3307,6 +3727,23 @@ impl H2qgIndex {
             graph
                 .insert(id.to_string(), vector.clone(), *rng)
                 .expect("in-memory graph vectors are available");
+        }
+        let parallel = serial_end < prepared.len();
+        let stop = || cancelled.is_some_and(|cancelled| cancelled.load(Ordering::Acquire));
+        if parallel {
+            let mut levels = Vec::with_capacity(prepared.len() - serial_end);
+            for (rng, id, vector) in &prepared[serial_end..] {
+                graph
+                    .store_unlinked(id.to_string(), vector)
+                    .expect("in-memory graph vectors are available");
+                levels.push(hnsw_random_level(*rng, m));
+            }
+            let completed = graph
+                .insert_parallel(serial_end, &levels, &stop)
+                .expect("in-memory graph vectors are available");
+            if !completed {
+                return None;
+            }
         }
         // A3 — farthest-point-sample the extra entry points once the full
         // graph exists (needs the complete node set to sample against),
@@ -3322,6 +3759,17 @@ impl H2qgIndex {
         graph
             .repair_entry_candidate_connectivity()
             .expect("in-memory graph vectors are available");
+        if parallel
+            && !graph
+                .relink_unfound(
+                    0..prepared.len(),
+                    |_, idx| Ok(prepared[idx].2.clone()),
+                    &stop,
+                )
+                .expect("in-memory graph vectors are available")
+        {
+            return None;
+        }
         Some(Self::from_payload(H2qgPayload {
             vector_dim,
             nprobe: 0,
@@ -3341,7 +3789,8 @@ impl H2qgIndex {
     /// match `points` filtered by `vector.len() == vector_dim` with Cosine
     /// normalization already applied (see `write_hnsw_vecs_streaming`).
     /// Same insertion order, rng seeding, entry-candidate assignment, and
-    /// connectivity repair as the in-heap build — identical topology.
+    /// connectivity repair as the in-heap build — identical topology below
+    /// `PARALLEL_BUILD_MIN_POINTS` (parallel builds vary run to run).
     fn build_hnsw_index_paged(
         ids: &[String],
         vector_dim: usize,
@@ -3364,8 +3813,14 @@ impl H2qgIndex {
         let seed = 0x9e37_79b9_7f4a_7c15_u64 ^ vector_dim as u64;
         let mut graph = HnswGraph::new(m, ef_construction);
         graph.paged_vecs = Some(paged);
-        // Serial inserts without the P2C beam, as in `build_hnsw_index_inner`.
-        for (i, id) in ids.iter().enumerate() {
+        // Serial inserts without the P2C beam, then parallel inserts from
+        // PARALLEL_BUILD_MIN_POINTS, as in `build_hnsw_index_inner`.
+        let serial_end = if ids.len() >= PARALLEL_BUILD_MIN_POINTS {
+            PARALLEL_BUILD_SERIAL_PREFIX
+        } else {
+            ids.len()
+        };
+        for (i, id) in ids[..serial_end].iter().enumerate() {
             let rng = splitmix64(seed ^ (i as u64).wrapping_mul(0x6c62_272e_07bb_0142));
             // One-vector transient: the normalized vector is read back from
             // the mmap row this point will occupy (rows advance in the same
@@ -3378,8 +3833,26 @@ impl H2qgIndex {
                 .to_vec();
             graph.insert(id.clone(), vector, rng)?;
         }
+        let parallel = serial_end < ids.len();
+        if parallel {
+            graph.node_ids.extend_from_slice(&ids[serial_end..]);
+            let levels: Vec<usize> = (serial_end..ids.len())
+                .map(|i| {
+                    let rng = splitmix64(seed ^ (i as u64).wrapping_mul(0x6c62_272e_07bb_0142));
+                    hnsw_random_level(rng, m)
+                })
+                .collect();
+            graph.insert_parallel(serial_end, &levels, &|| false)?;
+        }
         graph.assign_entry_candidates()?;
         graph.repair_entry_candidate_connectivity()?;
+        if parallel {
+            graph.relink_unfound(
+                0..ids.len(),
+                |graph, idx| Ok(graph.full_vec(idx)?.to_vec()),
+                &|| false,
+            )?;
+        }
         Ok(Self::from_payload(H2qgPayload {
             vector_dim,
             nprobe: 0,
@@ -3775,6 +4248,111 @@ impl H2qgIndex {
                 Ok(())
             }
         }
+    }
+
+    /// Inserts `points` as [`Self::insert_point`] would one by one: a
+    /// replaced id gets a fresh node and its old one stays a ghost. Batches
+    /// of at least `PARALLEL_BUILD_MIN_POINTS` into an HNSW graph insert
+    /// concurrently, then re-link any new node its own search cannot reach;
+    /// smaller batches are exactly the `insert_point` loop. `stop` is polled
+    /// before each insert. Returns `false` when it ended the batch early; the
+    /// index is then partial and must be discarded.
+    pub fn insert_points(
+        &mut self,
+        points: &[Point],
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<bool> {
+        self.insert_points_parallel_from(points, stop, PARALLEL_BUILD_MIN_POINTS)
+    }
+
+    /// [`Self::insert_points`] with its parallel threshold exposed, so tests
+    /// can reach the concurrent path with small batches.
+    fn insert_points_parallel_from(
+        &mut self,
+        points: &[Point],
+        stop: &(dyn Fn() -> bool + Sync),
+        parallel_min: usize,
+    ) -> Result<bool> {
+        let vector_dim = self.payload.vector_dim;
+        let parallel = self.payload.mode == H2qgMode::Hnsw
+            && points.len() >= parallel_min
+            && self
+                .payload
+                .hnsw
+                .as_ref()
+                .is_some_and(|graph| graph.entry_point.is_some());
+        if !parallel {
+            for point in points {
+                if stop() {
+                    return Ok(false);
+                }
+                self.insert_point(point, vector_dim)?;
+            }
+            return Ok(true);
+        }
+        // Refuse the whole batch before any graph state changes.
+        for point in points {
+            if point.vector.len() != vector_dim {
+                return Err(GaussError::DimensionMismatch {
+                    expected: vector_dim,
+                    actual: point.vector.len(),
+                });
+            }
+            if !point.vector.iter().all(|value| value.is_finite()) {
+                return Err(GaussError::InvalidRequest("vector must be finite".into()));
+            }
+        }
+        let metric = self.payload.metric;
+        let prepare = |point: &Point| {
+            let mut vector = point.vector.clone();
+            if metric == DistanceMetric::Cosine {
+                crate::search::normalize(&mut vector);
+            }
+            vector
+        };
+        let graph = self.payload.hnsw.as_mut().expect("checked above");
+        let first = graph.nodes.len();
+        let mut levels = Vec::with_capacity(points.len());
+        #[cfg(any(test, feature = "benchmark-internals"))]
+        let mut receipt_rows = Vec::with_capacity(points.len());
+        for point in points {
+            // Same level seed as `insert_point`: the unique-id count so far.
+            let rng = splitmix64(0x9e37_79b9_7f4a_7c15_u64 ^ self.indexed_ids.len() as u64);
+            levels.push(hnsw_random_level(rng, graph.m));
+            graph.store_unlinked(point.id.clone(), &prepare(point))?;
+            let _is_new = self.indexed_ids.insert(point.id.clone());
+            #[cfg(any(test, feature = "benchmark-internals"))]
+            receipt_rows.push((_is_new, self.indexed_ids.len()));
+        }
+        if !graph.insert_parallel(first, &levels, stop)? {
+            return Ok(false);
+        }
+        // SQ8 graphs keep no f32 rows, so their vectors come from the batch.
+        let uses_sq8 = graph.sq8.is_some();
+        let vector_of = |graph: &HnswGraph, idx: usize| {
+            if uses_sq8 {
+                Ok(prepare(&points[idx - first]))
+            } else {
+                Ok(graph.full_vec(idx)?.to_vec())
+            }
+        };
+        if !graph.relink_unfound(first..graph.nodes.len(), vector_of, stop)? {
+            return Ok(false);
+        }
+        #[cfg(any(test, feature = "benchmark-internals"))]
+        if let Some(receipt) = &mut self.build_receipt {
+            for (offset, (point, (is_new, unique))) in points.iter().zip(receipt_rows).enumerate() {
+                let idx = first + offset;
+                receipt.inserted(
+                    &point.id,
+                    graph.nodes[idx].connections.len(),
+                    is_new,
+                    idx + 1,
+                    unique,
+                );
+            }
+        }
+        Ok(true)
     }
 
     fn from_payload(payload: H2qgPayload) -> Self {
@@ -4262,6 +4840,95 @@ impl QuantizationPlan {
             _ => 1.0,
         }
     }
+}
+
+/// Helper threads shared by every parallel build in the process. Each build
+/// also runs on its own thread, so N concurrent builds use at most
+/// `build_threads() - 1 + N` cores.
+static BUILD_HELPERS: LazyLock<AtomicUsize> =
+    LazyLock::new(|| AtomicUsize::new(crate::resource_profile::build_threads() - 1));
+
+/// Helper slots taken from [`BUILD_HELPERS`]; returned on drop, also when
+/// a worker panics.
+struct HelperSlots(usize);
+
+impl HelperSlots {
+    /// Takes up to `build_threads() - 1` free slots and never waits, so a
+    /// build that finds none simply runs on its own thread.
+    fn take() -> Self {
+        let wanted = crate::resource_profile::build_threads() - 1;
+        let free = BUILD_HELPERS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |free| {
+                Some(free.saturating_sub(wanted))
+            })
+            .unwrap_or_else(|free| free);
+        Self(free.min(wanted))
+    }
+}
+
+impl Drop for HelperSlots {
+    fn drop(&mut self) {
+        BUILD_HELPERS.fetch_add(self.0, Ordering::AcqRel);
+    }
+}
+
+/// Runs `work` for every index in `range` on the calling thread plus the
+/// helper threads it can take. Helpers finish their item and pause while a
+/// search runs, so the build then takes one core. `stop` is polled before each
+/// item; returns `false` when it ended the run early. Scoped threads, not `BUILD_POOL`
+/// itself: a rayon worker waiting on its own jobs may steal a queued build
+/// that then blocks on build admission behind this one.
+fn for_each_parallel(
+    range: std::ops::Range<usize>,
+    stop: &(dyn Fn() -> bool + Sync),
+    work: impl Fn(usize) -> Result<()> + Sync,
+) -> Result<bool> {
+    let next = AtomicUsize::new(range.start);
+    let halted = AtomicBool::new(false);
+    let stopped = AtomicBool::new(false);
+    let run = |helper: bool| {
+        loop {
+            while helper
+                && crate::search_pool::RunningSearch::any()
+                && next.load(Ordering::Relaxed) < range.end
+                && !halted.load(Ordering::Relaxed)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            if idx >= range.end || halted.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            if stop() {
+                stopped.store(true, Ordering::Relaxed);
+                halted.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
+            if let Err(error) = work(idx) {
+                halted.store(true, Ordering::Relaxed);
+                return Err(error);
+            }
+        }
+    };
+    let helpers = HelperSlots::take();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..helpers.0).map(|_| scope.spawn(|| run(true))).collect();
+        // Paused helpers only see `halted`, so a panic here must set it too.
+        let own = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(false)))
+            .unwrap_or_else(|panic| {
+                halted.store(true, Ordering::Relaxed);
+                std::panic::resume_unwind(panic)
+            });
+        workers
+            .into_iter()
+            .map(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .fold(own, Result::and)
+    })?;
+    Ok(!stopped.load(Ordering::Relaxed))
 }
 
 pub(crate) fn splitmix64(mut state: u64) -> u64 {
@@ -6831,5 +7498,450 @@ mod tests {
         index.insert_point(&new_point, dim).unwrap();
         // Flat mode unchanged — indexed_points should still be the original count.
         assert_eq!(index.indexed_points(), 3);
+    }
+
+    /// 30,000 clustered unit vectors (dim 64): above `PARALLEL_BUILD_MIN_POINTS`.
+    fn parallel_build_points(n: usize) -> Vec<Point> {
+        let dim = 64;
+        let clusters = (n as f64).sqrt().ceil() as usize;
+        let centroids: Vec<Vec<f32>> = (0..clusters)
+            .map(|i| lcg_vector_uniform(i as u64 ^ 0xDEAD_BEEF, dim))
+            .collect();
+        (0..n)
+            .map(|i| {
+                let vector = clustered_vector(&centroids[i % clusters], i as u64, dim, 0.15);
+                make_point(&i.to_string(), vector)
+            })
+            .collect()
+    }
+
+    /// The serial build as it stood before parallel inserts: every point
+    /// inserted in order, then entry candidates and their repair.
+    fn serial_reference_build(points: &[Point], metric: crate::DistanceMetric) -> super::H2qgIndex {
+        let dim = points[0].vector.len();
+        let seed = 0x9e37_79b9_7f4a_7c15_u64 ^ dim as u64;
+        let mut graph = super::HnswGraph::new(super::HNSW_M, super::HNSW_EF_CONSTRUCTION);
+        for (i, point) in points.iter().enumerate() {
+            let rng = super::splitmix64(seed ^ (i as u64).wrapping_mul(0x6c62_272e_07bb_0142));
+            let mut vector = point.vector.clone();
+            if metric == crate::DistanceMetric::Cosine {
+                crate::search::normalize(&mut vector);
+            }
+            graph.insert(point.id.clone(), vector, rng).unwrap();
+        }
+        graph.assign_entry_candidates().unwrap();
+        graph.repair_entry_candidate_connectivity().unwrap();
+        super::H2qgIndex::from_payload(super::H2qgPayload {
+            vector_dim: dim,
+            nprobe: 0,
+            mode: super::H2qgMode::Hnsw,
+            quantization: super::QuantizationPlan::default(),
+            cells: Vec::new(),
+            hnsw: Some(graph),
+            metric,
+        })
+    }
+
+    fn recall_at_10(index: &super::H2qgIndex, points: &[Point], queries: &[Vec<f32>]) -> f64 {
+        let hits: usize = queries
+            .iter()
+            .map(|query| {
+                let want = exact_top_k(points, query, 10);
+                let got = index.candidate_ids_with_ef(query, 10, Some(64));
+                got.iter().take(10).filter(|id| want.contains(id)).count()
+            })
+            .sum();
+        hits as f64 / (queries.len() * 10) as f64
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "slow without optimisation; run with --release"
+    )]
+    fn parallel_build_matches_serial_recall() {
+        let n = 30_000;
+        assert!(n >= super::PARALLEL_BUILD_MIN_POINTS);
+        // Uniform unit vectors: the clustered corpus is too easy (recall 1.0)
+        // to show a weaker graph.
+        let uniform = |seed: u64| unit(lcg_vector_uniform(seed, 64));
+        let points: Vec<Point> = (0..n)
+            .map(|i| make_point(&i.to_string(), uniform(i as u64)))
+            .collect();
+        let metric = crate::DistanceMetric::Cosine;
+        let started = std::time::Instant::now();
+        let serial = serial_reference_build(&points, metric);
+        let serial_time = started.elapsed();
+        let started = std::time::Instant::now();
+        let parallel = super::H2qgIndex::build(&points, 64, metric);
+        let parallel_time = started.elapsed();
+        assert!(parallel.is_hnsw());
+
+        let queries: Vec<Vec<f32>> = (0..1_000).map(|q| uniform(7_000_000 + q)).collect();
+        let serial_recall = recall_at_10(&serial, &points, &queries);
+        let parallel_recall = recall_at_10(&parallel, &points, &queries);
+        eprintln!(
+            "serial recall@10={serial_recall:.4} build={serial_time:?}; \
+             parallel recall@10={parallel_recall:.4} build={parallel_time:?}"
+        );
+        assert!(
+            parallel_recall >= serial_recall - 0.005,
+            "parallel recall@10 {parallel_recall:.4} < serial {serial_recall:.4} - 0.005"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "slow without optimisation; run with --release"
+    )]
+    fn every_point_finds_itself_after_parallel_build() {
+        let n = 30_000;
+        assert!(n >= super::PARALLEL_BUILD_MIN_POINTS);
+        let points = parallel_build_points(n);
+        let metric = crate::DistanceMetric::Cosine;
+        let heap = super::H2qgIndex::build(&points, 64, metric);
+        let dir = TempDir::new().unwrap();
+        super::write_index_paged(dir.path(), &points, 64, metric).unwrap();
+        let paged = super::read_index_paged(dir.path()).unwrap();
+        for (name, index) in [("heap", &heap), ("paged", &paged)] {
+            assert!(index.is_hnsw());
+            let found = points
+                .iter()
+                .filter(|p| {
+                    index
+                        .candidate_ids_with_ef(&p.vector, 10, Some(64))
+                        .contains(&p.id)
+                })
+                .count();
+            assert_eq!(
+                found, n,
+                "{name} build: {found} of {n} points find themselves"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "slow without optimisation; run with --release"
+    )]
+    fn parallel_build_stops_when_cancelled() {
+        let points = parallel_build_points(30_000);
+        assert!(points.len() >= super::PARALLEL_BUILD_MIN_POINTS);
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let (built, stop_latency) = std::thread::scope(|scope| {
+            let canceller = scope.spawn(|| {
+                // Lands in the parallel phase of a release build (serial prefix
+                // ~0.1 s, parallel inserts ~0.1-0.65 s on a 10-core Mac).
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                cancelled.store(true, std::sync::atomic::Ordering::Release);
+                std::time::Instant::now()
+            });
+            let built = super::H2qgIndex::build_mutable_hnsw_with_params_cancellable(
+                &points,
+                64,
+                None,
+                None,
+                crate::DistanceMetric::Cosine,
+                false,
+                &cancelled,
+            );
+            let returned = std::time::Instant::now();
+            let cancelled_at = canceller.join().unwrap();
+            (built, returned.saturating_duration_since(cancelled_at))
+        });
+        assert!(built.is_none(), "a cancelled build must not return a graph");
+        assert!(
+            stop_latency < std::time::Duration::from_millis(500),
+            "build took {stop_latency:?} to stop after cancellation"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "slow without optimisation; run with --release"
+    )]
+    fn small_builds_stay_identical_to_serial() {
+        let n = super::PARALLEL_BUILD_MIN_POINTS - 1;
+        assert_eq!(n, 19_999);
+        let points = parallel_build_points(n);
+        let metric = crate::DistanceMetric::Cosine;
+        let built = super::H2qgIndex::build(&points, 64, metric);
+        let serial = serial_reference_build(&points, metric);
+        assert!(
+            serde_json::to_vec(&built.payload).unwrap()
+                == serde_json::to_vec(&serial.payload).unwrap(),
+            "a build below PARALLEL_BUILD_MIN_POINTS must equal the serial graph"
+        );
+    }
+
+    /// Serial prefix of `prefix` points, then ids, vectors and levels stored
+    /// for the rest, as `build_hnsw_index_inner` leaves the graph before
+    /// `insert_parallel`.
+    fn graph_before_parallel_insert(
+        points: &[Point],
+        prefix: usize,
+    ) -> (super::HnswGraph, Vec<usize>) {
+        let seed = 0x9e37_79b9_7f4a_7c15_u64 ^ points[0].vector.len() as u64;
+        let mut graph = super::HnswGraph::new(super::HNSW_M, super::HNSW_EF_CONSTRUCTION);
+        let mut levels = Vec::new();
+        for (i, point) in points.iter().enumerate() {
+            let rng = super::splitmix64(seed ^ (i as u64).wrapping_mul(0x6c62_272e_07bb_0142));
+            if i < prefix {
+                graph
+                    .insert(point.id.clone(), point.vector.clone(), rng)
+                    .unwrap();
+            } else {
+                graph.node_ids.push(point.id.clone());
+                graph.vectors.push(&point.vector).unwrap();
+                levels.push(super::hnsw_random_level(rng, super::HNSW_M));
+            }
+        }
+        (graph, levels)
+    }
+
+    /// Always-on check of the concurrent insert path, which the 30k tests
+    /// above reach only in release.
+    #[test]
+    fn parallel_insert_links_every_point_within_degree_bounds() {
+        let points = parallel_build_points(1_500);
+        let prefix = 200;
+
+        let (mut graph, levels) = graph_before_parallel_insert(&points, prefix);
+        assert!(graph.insert_parallel(prefix, &levels, &|| false).unwrap());
+        graph.assign_entry_candidates().unwrap();
+        graph.repair_entry_candidate_connectivity().unwrap();
+        assert!(
+            graph
+                .relink_unfound(
+                    0..points.len(),
+                    |graph, idx| Ok(graph.full_vec(idx)?.to_vec()),
+                    &|| false
+                )
+                .unwrap()
+        );
+        assert_links_within_degree_bounds(&graph);
+        let found = points
+            .iter()
+            .enumerate()
+            .filter(|(idx, point)| {
+                graph
+                    .search_query_multi_entry(&point.vector, super::SELF_FIND_EF, None)
+                    .unwrap()
+                    .iter()
+                    .any(|&(_, hit)| hit == *idx)
+            })
+            .count();
+        assert_eq!(
+            found,
+            points.len(),
+            "{found} of {} points find themselves",
+            points.len()
+        );
+
+        let (mut graph, levels) = graph_before_parallel_insert(&points, prefix);
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        let stop = || cancelled.load(std::sync::atomic::Ordering::Acquire);
+        assert!(!graph.insert_parallel(prefix, &levels, &stop).unwrap());
+        let unlinked = graph.nodes[prefix..]
+            .iter()
+            .filter(|node| node.connections.iter().all(Vec::is_empty))
+            .count();
+        assert_eq!(
+            unlinked,
+            points.len() - prefix,
+            "a cancelled build linked nodes"
+        );
+    }
+
+    #[test]
+    fn build_helpers_pause_while_a_search_runs() {
+        use super::for_each_parallel;
+        let running = crate::search_pool::RunningSearch::start();
+        let done = parking_lot::Mutex::new(Vec::new());
+        let completed = for_each_parallel(0..200, &|| false, |idx| {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+            done.lock().push((idx, std::thread::current().id()));
+            Ok(())
+        });
+        assert!(completed.unwrap());
+        let done = done.into_inner();
+        let own = std::thread::current().id();
+        assert_eq!(done.len(), 200);
+        assert!(done.iter().all(|(_, thread)| *thread == own));
+
+        // A panic on the calling thread releases the paused helpers.
+        let panicked = std::panic::catch_unwind(|| {
+            for_each_parallel(0..200, &|| false, |_| panic!("build failed"))
+        });
+        assert!(panicked.is_err());
+        drop(running);
+    }
+
+    /// `add_link` reuses the answers of the last prune; every step must leave
+    /// exactly the list a full re-prune leaves.
+    #[test]
+    fn add_link_matches_a_full_reprune() {
+        let points: Vec<Point> = (0..400)
+            .map(|i| make_point(&i.to_string(), unit(lcg_vector_uniform(i, 8))))
+            .collect();
+        let (graph, _) = graph_before_parallel_insert(&points, 1);
+        let (mut displaced, mut all_kept) = (0, 0);
+        for (node, m_max) in (0..20).flat_map(|node| [(node, 8), (node, 16)]) {
+            // Like an insert's own list: classified, but not full yet.
+            let mut near: Vec<_> = (100..105)
+                .map(|nb| {
+                    let d = graph.dist_between(node, nb).unwrap();
+                    (d, nb as u32, super::PastPrune::New)
+                })
+                .collect();
+            near.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut layer = graph.select_linked(&near, m_max).unwrap();
+            let mut full: Vec<usize> = layer.links.iter().map(|&(_, nb)| nb as usize).collect();
+            for new in (0..points.len()).filter(|new| *new != node && !(100..105).contains(new)) {
+                let before = layer.kept;
+                let d = graph.dist_between(node, new).unwrap();
+                graph
+                    .add_link(node, &mut layer, (d, new as u32), m_max)
+                    .unwrap();
+                full.push(new);
+                if full.len() > m_max {
+                    let mut with_dist: Vec<(f32, usize)> = full
+                        .iter()
+                        .map(|&nb| (graph.dist_between(node, nb).unwrap(), nb))
+                        .collect();
+                    with_dist.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    full = graph.select_diverse_neighbors(&with_dist, m_max).unwrap();
+                }
+                let got: Vec<usize> = layer.links.iter().map(|&(_, nb)| nb as usize).collect();
+                assert_eq!(got, full, "node {node} after linking {new}");
+                displaced += usize::from(0 < layer.kept && layer.kept < before);
+                all_kept += usize::from(layer.kept == m_max);
+            }
+        }
+        assert!(displaced > 0, "no new link ever displaced a kept one");
+        assert!(all_kept > 0, "no list was ever full of kept links");
+    }
+
+    fn assert_links_within_degree_bounds(graph: &super::HnswGraph) {
+        for (idx, node) in graph.nodes.iter().enumerate() {
+            for (layer, list) in node.connections.iter().enumerate() {
+                let limit = if layer == 0 { graph.m0 } else { graph.m };
+                assert!(
+                    list.len() <= limit,
+                    "node {idx} layer {layer}: {} links",
+                    list.len()
+                );
+                let unique: std::collections::HashSet<_> = list.iter().collect();
+                assert_eq!(
+                    unique.len(),
+                    list.len(),
+                    "node {idx} layer {layer}: duplicate links"
+                );
+                assert!(!list.contains(&idx), "node {idx} layer {layer}: self link");
+            }
+        }
+    }
+
+    /// Always-on check of `insert_points`' concurrent path on an existing
+    /// graph, and that small batches stay the `insert_point` loop.
+    #[test]
+    fn batch_insert_links_every_point_within_degree_bounds() {
+        let metric = crate::DistanceMetric::Cosine;
+        let points = parallel_build_points(1_800);
+        let (base, batch) = points.split_at(300);
+        let base =
+            super::H2qgIndex::build_mutable_hnsw_with_params(base, 64, None, None, metric, false);
+        let mut index = base.clone();
+        // One replaced id: it gets a fresh node and the old one stays a ghost.
+        let mut batch = batch.to_vec();
+        batch.push(make_point("0", points[1_799].vector.clone()));
+        assert!(
+            index
+                .insert_points_parallel_from(&batch, &|| false, 1)
+                .unwrap()
+        );
+        let graph = index.payload.hnsw.as_ref().unwrap();
+        assert_eq!(graph.nodes.len(), 1_801);
+        assert_eq!(index.indexed_points(), 1_800);
+        assert_links_within_degree_bounds(graph);
+        let found = batch
+            .iter()
+            .filter(|p| {
+                index
+                    .candidate_ids_with_ef(&p.vector, 10, Some(64))
+                    .contains(&p.id)
+            })
+            .count();
+        assert_eq!(
+            found,
+            batch.len(),
+            "{found} of {} batch points find themselves",
+            batch.len()
+        );
+
+        let mut stopped = base.clone();
+        assert!(
+            !stopped
+                .insert_points_parallel_from(&batch, &|| true, 1)
+                .unwrap()
+        );
+
+        // Below the threshold a batch is byte-for-byte the insert_point loop.
+        let small = &batch[..100];
+        let mut batched = base.clone();
+        assert!(batched.insert_points(small, &|| false).unwrap());
+        let mut looped = base;
+        for point in small {
+            looped.insert_point(point, 64).unwrap();
+        }
+        assert!(
+            serde_json::to_vec(&batched.payload).unwrap()
+                == serde_json::to_vec(&looped.payload).unwrap()
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "slow without optimisation; run with --release"
+    )]
+    fn parallel_catch_up_matches_serial_recall() {
+        let uniform = |seed: u64| unit(lcg_vector_uniform(seed, 64));
+        let points: Vec<Point> = (0..30_000)
+            .map(|i| make_point(&i.to_string(), uniform(i as u64)))
+            .collect();
+        let metric = crate::DistanceMetric::Cosine;
+        let serial = serial_reference_build(&points, metric);
+        let started = std::time::Instant::now();
+        let mut caught_up = super::H2qgIndex::build(&points[..12_000], 64, metric);
+        assert!(
+            caught_up
+                .insert_points_parallel_from(&points[12_000..], &|| false, 1)
+                .unwrap()
+        );
+        let caught_up_time = started.elapsed();
+        let started = std::time::Instant::now();
+        let mut looped = super::H2qgIndex::build(&points[..12_000], 64, metric);
+        for point in &points[12_000..] {
+            looped.insert_point(point, 64).unwrap();
+        }
+        let looped_time = started.elapsed();
+        assert_links_within_degree_bounds(caught_up.payload.hnsw.as_ref().unwrap());
+
+        let queries: Vec<Vec<f32>> = (0..1_000).map(|q| uniform(7_000_000 + q)).collect();
+        let serial_recall = recall_at_10(&serial, &points, &queries);
+        let caught_up_recall = recall_at_10(&caught_up, &points, &queries);
+        let looped_recall = recall_at_10(&looped, &points, &queries);
+        eprintln!(
+            "serial 30k recall@10={serial_recall:.4}; 12k + parallel 18k recall@10={caught_up_recall:.4} \
+             in {caught_up_time:?}; 12k + insert_point loop recall@10={looped_recall:.4} in {looped_time:?}"
+        );
+        assert!(
+            caught_up_recall >= serial_recall - 0.005,
+            "catch-up recall@10 {caught_up_recall:.4} < serial {serial_recall:.4} - 0.005"
+        );
     }
 }

@@ -6,10 +6,6 @@ use crate::{GaussError, Result};
 const MIB: usize = 1024 * 1024;
 const MAX_BUILD_BUDGET: usize = 4 * 1024 * MIB;
 
-fn host_workers() -> usize {
-    crate::resource_profile::current().effective_cores
-}
-
 fn build_budget() -> usize {
     usize::try_from(crate::resource_profile::current().engine_budget_bytes / 4)
         .unwrap_or(MAX_BUILD_BUDGET)
@@ -17,13 +13,10 @@ fn build_budget() -> usize {
 }
 
 pub(super) static BUILD_POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
-    // Bound maintenance CPU to at most half the host and four workers. The
-    // memory limiter remains the stricter gate for large simultaneous builds,
-    // while four workers avoid starvation when many small collections cross
-    // the ANN threshold together.
-    let threads = host_workers().div_ceil(2).clamp(1, 4);
+    // The memory limiter remains the stricter gate for large simultaneous
+    // builds; parallel HNSW inserts draw on a separate helper budget.
     rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
+        .num_threads(crate::resource_profile::build_threads())
         .thread_name(|index| format!("chirondb-build-{index}"))
         .build()
         .expect("failed to build bounded index-build pool")

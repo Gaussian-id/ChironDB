@@ -231,6 +231,9 @@ pub struct Db {
     graph_shadow_runtime: Arc<graph_shadow::GraphShadowRuntime>,
     shutdown_lifecycle: Arc<ShutdownLifecycle>,
     ml_runtime_owner: Arc<ml_runtime_owner::MlRuntimeOwner>,
+    /// The last handle holding this closes the database. `None` in the clone a
+    /// graph backfill works with: closing waits for that job, not the reverse.
+    close_owner: Option<Arc<()>>,
 }
 
 /// One high-level atomic relational + vector/graph mutation request.
@@ -1497,6 +1500,7 @@ impl Db {
             graph_shadow_runtime: graph_shadow::GraphShadowRuntime::new(),
             shutdown_lifecycle: Arc::new(ShutdownLifecycle::default()),
             ml_runtime_owner: Arc::new(ml_runtime_owner::MlRuntimeOwner::default()),
+            close_owner: Some(Arc::new(())),
         };
         for collection in db.inner.read().collections.values() {
             collection.write().recall.monitor = Arc::clone(&db.recall_monitor);
@@ -6175,6 +6179,7 @@ impl Db {
 
         let coll = self.get_coll(collection_name)?;
         let collection = coll.read();
+        let _running = crate::search_pool::RunningSearch::start();
 
         if request.vector.is_some() {
             reject_dense_search_on_text_only(&collection.config)?;
@@ -6629,6 +6634,7 @@ impl Db {
             guard = coll.read();
             &guard
         };
+        let _running = crate::search_pool::RunningSearch::start();
         let budget = request.budget_ms.map(Duration::from_millis);
         reject_dense_search_on_text_only(&collection.config)?;
         if request.vector.len() != collection.config.vector_dim {
@@ -10452,12 +10458,12 @@ impl Drop for Db {
         if Arc::strong_count(&self.ml_runtime_owner) == 1 {
             self.ml_runtime_owner.stop();
         }
-        // Only `Db` clones own the coordinator, so this is the final handle.
-        // `inner` cannot answer that: the flush worker upgrades its Weak
-        // reference for the length of each background flush. Flush first, then
-        // stop and join the coordinator while the collection files, the audit
-        // writer and the transaction journal are still alive.
-        if Arc::strong_count(&self.wal_flusher) == 1 {
+        // `inner` cannot tell whether this is the final handle: the flush
+        // worker upgrades its Weak reference for the length of each background
+        // flush. Drain background jobs and flush first, then stop and join the
+        // coordinator while the collection files, the audit writer and the
+        // transaction journal are still alive.
+        if self.close_owner.take().and_then(Arc::into_inner).is_some() {
             if !self
                 .relational
                 .read()
@@ -12207,29 +12213,34 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                         if missing.len() <= INDEX_BUILD_LOCK_BACKFILL_MAX {
                             break;
                         }
-                        for (position, point) in missing.into_iter().enumerate() {
+                        // Polled before each insert: shutdown every time, the
+                        // streamer generation every INDEX_BUILD_LOCK_BACKFILL_MAX.
+                        let polls = std::sync::atomic::AtomicUsize::new(0);
+                        let stop = || {
+                            lifecycle.is_cancelled()
+                                || (polls
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                    .is_multiple_of(INDEX_BUILD_LOCK_BACKFILL_MAX)
+                                    && !streamer_generation_is_current(&coll, streamer_base_lsn))
+                        };
+                        // A replaced id gets a fresh node; its old one stays a ghost.
+                        if !index.insert_points(&missing, &stop)? {
                             if lifecycle.is_cancelled() {
                                 return Err(GaussError::ResourceExhausted(
                                     "mutable HNSW catch-up cancelled during shutdown".to_string(),
                                 ));
                             }
-                            if position % INDEX_BUILD_LOCK_BACKFILL_MAX == 0
-                                && !streamer_generation_is_current(&coll, streamer_base_lsn)
-                            {
-                                #[cfg(any(test, feature = "benchmark-internals"))]
-                                emit_retired(&index);
-                                drop(index);
-                                restart_h2qg_build_for_current_streamer(
-                                    coll,
-                                    streamer_base_lsn,
-                                    cascade,
-                                    Arc::clone(&_data_dir_lock),
-                                    Arc::clone(&lifecycle),
-                                );
-                                return Ok(());
-                            }
-                            // A replaced id gets a fresh node; its old one stays a ghost.
-                            index.insert_point(&point, vector_dim)?;
+                            #[cfg(any(test, feature = "benchmark-internals"))]
+                            emit_retired(&index);
+                            drop(index);
+                            restart_h2qg_build_for_current_streamer(
+                                coll,
+                                streamer_base_lsn,
+                                cascade,
+                                Arc::clone(&_data_dir_lock),
+                                Arc::clone(&lifecycle),
+                            );
+                            return Ok(());
                         }
                         caught_up_seq = seen_seq;
                     }

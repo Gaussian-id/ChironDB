@@ -18,6 +18,32 @@
 //! rather than introducing a new knob.
 
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Live [`RunningSearch`] guards, over every open `Db`.
+static SEARCHES_RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// Held by a search that is using CPU; index-build helper threads pause while
+/// one exists. Start it only after taking the collection lock: a search that
+/// waits for a build under that lock must not slow the build down.
+pub(crate) struct RunningSearch(());
+
+impl RunningSearch {
+    pub(crate) fn start() -> Self {
+        SEARCHES_RUNNING.fetch_add(1, Ordering::Relaxed);
+        Self(())
+    }
+
+    pub(crate) fn any() -> bool {
+        SEARCHES_RUNNING.load(Ordering::Relaxed) > 0
+    }
+}
+
+impl Drop for RunningSearch {
+    fn drop(&mut self) {
+        SEARCHES_RUNNING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 fn configured_workers() -> usize {
     std::env::var("CHIRONDB_WORKER_THREADS")
