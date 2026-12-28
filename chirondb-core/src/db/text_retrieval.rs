@@ -109,6 +109,7 @@ impl Db {
         )?;
         let coll = self.get_coll(collection_name)?;
         let collection = coll.read();
+        let _running = crate::search_pool::RunningSearch::start();
         if !request.vector.is_empty() && request.vector.len() != collection.config.vector_dim {
             return Err(GaussError::DimensionMismatch {
                 expected: collection.config.vector_dim,

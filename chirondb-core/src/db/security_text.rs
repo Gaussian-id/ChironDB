@@ -41,6 +41,7 @@ impl Db {
         self.ensure_collection_cold_materialized_authorized(context)?;
         let collection = self.get_coll_authorized(context)?;
         let collection = collection.read();
+        let _running = crate::search_pool::RunningSearch::start();
         let _lease = context.publication_permit()?;
         if !request.vector.is_empty() && request.vector.len() != collection.config.vector_dim {
             return Err(GaussError::DimensionMismatch {

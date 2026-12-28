@@ -127,9 +127,7 @@ impl Streamer {
 
     pub fn should_seal(&self, max_bytes: usize) -> bool {
         self.vector_bytes >= max_bytes
-            || (self.vector_bytes >= MEMORY_PRESSURE_SEAL_MIN_BYTES
-                && crate::resource_profile::cgroup_memory_usage_and_limit()
-                    .is_some_and(|(used, limit)| under_memory_pressure(used, limit)))
+            || (self.vector_bytes >= MEMORY_PRESSURE_SEAL_MIN_BYTES && memory_pressure())
     }
 
     pub fn refresh_point_bytes(&mut self, old_bytes: usize, id: &str) {
@@ -141,13 +139,19 @@ impl Streamer {
     }
 }
 
-fn under_memory_pressure(used: u64, limit: u64) -> bool {
-    limit > 0 && used.saturating_mul(4) >= limit.saturating_mul(3)
+fn under_memory_pressure(used: u64, limit: u64, file_cache: impl FnOnce() -> u64) -> bool {
+    let short = |used: u64| limit > 0 && used.saturating_mul(4) >= limit.saturating_mul(3);
+    short(used) && short(used.saturating_sub(file_cache()))
 }
 
 pub(crate) fn memory_pressure() -> bool {
-    crate::resource_profile::cgroup_memory_usage_and_limit()
-        .is_some_and(|(used, limit)| under_memory_pressure(used, limit))
+    crate::resource_profile::cgroup_memory_usage_and_limit().is_some_and(|(used, limit)| {
+        under_memory_pressure(
+            used,
+            limit,
+            crate::resource_profile::cgroup_file_cache_bytes,
+        )
+    })
 }
 
 pub(crate) fn point_bytes(point: &Point) -> usize {
@@ -257,9 +261,16 @@ mod tests {
     #[test]
     fn memory_pressure_starts_at_three_quarters_of_cgroup_limit() {
         let gib = 1024_u64 * 1024 * 1024;
-        assert!(!under_memory_pressure(4 * gib, 6 * gib));
-        assert!(under_memory_pressure(9 * gib / 2, 6 * gib));
-        assert!(under_memory_pressure(5 * gib, 6 * gib));
-        assert!(!under_memory_pressure(1, 0));
+        assert!(!under_memory_pressure(4 * gib, 6 * gib, || 0));
+        assert!(under_memory_pressure(9 * gib / 2, 6 * gib, || 0));
+        assert!(under_memory_pressure(5 * gib, 6 * gib, || 0));
+        assert!(!under_memory_pressure(1, 0, || 0));
+    }
+
+    #[test]
+    fn page_cache_is_not_memory_pressure() {
+        let gib = 1024_u64 * 1024 * 1024;
+        assert!(!under_memory_pressure(6 * gib, 6 * gib, || 5 * gib));
+        assert!(under_memory_pressure(6 * gib, 6 * gib, || gib));
     }
 }

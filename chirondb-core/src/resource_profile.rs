@@ -115,6 +115,12 @@ pub fn current() -> &'static ResourceProfile {
     })
 }
 
+/// Background build workers, and the threads one parallel HNSW build may use:
+/// every core but one, at most eight.
+pub(crate) fn build_threads() -> usize {
+    current().effective_cores.saturating_sub(1).clamp(1, 8)
+}
+
 pub fn process_usage() -> ProcessResourceUsage {
     platform_process_usage()
 }
@@ -223,6 +229,34 @@ pub(crate) fn cgroup_memory_usage_and_limit() -> Option<(u64, u64)> {
     read_usage_limit_pair(v1_usage, v1_limits)
 }
 
+/// Page cache charged to the cgroup. The kernel takes it back before it runs
+/// out of memory, so it is not memory in use.
+#[cfg(target_os = "linux")]
+pub(crate) fn cgroup_file_cache_bytes() -> u64 {
+    cgroup_v2_paths("memory.stat")
+        .into_iter()
+        .chain(cgroup_v1_paths("memory", &["memory"], "memory.stat"))
+        .find_map(|path| fs::read_to_string(path).ok())
+        .map_or(0, |stat| file_cache_bytes(&stat))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn file_cache_bytes(stat: &str) -> u64 {
+    let field = |name: &str| {
+        stat.lines()
+            .find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
+    };
+    // cgroup v1 also reports its own group alone; the total_ fields match its usage file.
+    field("total_active_file ")
+        .or_else(|| field("active_file "))
+        .unwrap_or(0)
+        .saturating_add(
+            field("total_inactive_file ")
+                .or_else(|| field("inactive_file "))
+                .unwrap_or(0),
+        )
+}
+
 #[cfg(target_os = "linux")]
 fn read_usage_limit_pair(
     usage_paths: Vec<PathBuf>,
@@ -254,6 +288,11 @@ fn cgroup_memory_limit() -> Option<u64> {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn cgroup_memory_usage_and_limit() -> Option<(u64, u64)> {
     None
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn cgroup_file_cache_bytes() -> u64 {
+    0
 }
 
 #[cfg(target_os = "linux")]
@@ -425,6 +464,16 @@ mod tests {
         assert_eq!(profile.sql_request_working_set_bytes, 64 * MIB);
         assert_eq!(profile.background_workers, 4);
         assert_eq!(profile.name(), "balanced");
+    }
+
+    #[test]
+    fn page_cache_is_read_from_both_cgroup_versions() {
+        let v2 =
+            "anon 180224\nfile 528257024\nshmem 0\ninactive_file 527798272\nactive_file 458752\n";
+        assert_eq!(file_cache_bytes(v2), 528_257_024);
+        let v1 = "inactive_file 1\nactive_file 2\ntotal_inactive_file 40\ntotal_active_file 2\n";
+        assert_eq!(file_cache_bytes(v1), 42);
+        assert_eq!(file_cache_bytes(""), 0);
     }
 
     #[test]
