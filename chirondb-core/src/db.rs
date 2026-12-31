@@ -86,6 +86,7 @@ mod graph_retrieval;
 mod graph_runtime;
 mod graph_shadow;
 mod graph_snapshot;
+mod live_graph;
 mod maintenance;
 mod mutation_reads;
 mod recall;
@@ -116,7 +117,7 @@ mod security_runtime;
 mod security_text;
 mod snapshot_compat;
 mod snapshot_control;
-mod startup;
+pub(crate) mod startup;
 pub use snapshot_compat::{SnapshotConversionReceipt, convert_legacy_snapshot};
 pub use startup::OpenPhase;
 mod transaction_recovery;
@@ -1525,15 +1526,19 @@ impl Db {
     /// open so a restarted LS-VEC collection does not silently exact-scan a
     /// large WAL suffix forever.
     fn rebuild_recovered_streamer_indexes(&self) {
-        let collections = self
-            .inner
-            .read()
-            .collections
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
+        let collections = {
+            let inner = self.inner.read();
+            inner
+                .collections
+                .iter()
+                .map(|(name, coll)| {
+                    let dir = collection_dir(&inner.root, name);
+                    (Arc::clone(coll), live_graph::path(&dir))
+                })
+                .collect::<Vec<_>>()
+        };
         let mut builds = Vec::new();
-        for coll in collections {
+        for (coll, saved_graph) in collections {
             let mut collection = coll.write();
             if !collection.streamer_hnsw_required()
                 || collection.streamer.hnsw.is_some()
@@ -1556,6 +1561,7 @@ impl Db {
                 // the mutable mini-HNSW rebuilt from WAL replay.
                 kind: PendingIndexBuildKind::H2qg,
                 cascade: self.cascade.clone(),
+                saved_graph: Some(saved_graph),
             });
         }
         for build in builds {
@@ -5147,6 +5153,7 @@ impl Db {
                     metric,
                     kind,
                     cascade: self.cascade.clone(),
+                    saved_graph: None,
                 });
             }
 
@@ -6905,7 +6912,10 @@ impl Db {
                     .streamer
                     .hnsw
                     .as_ref()
-                    .map(crate::index::IndexBackend::indexed_points)
+                    .map(|graph| {
+                        let indexed = graph.indexed_points();
+                        indexed.saturating_sub(graph.unlinked_points())
+                    })
                     .unwrap_or(0);
                 let searcher_indexed: usize = collection
                     .searchers
@@ -11664,6 +11674,7 @@ fn run_segment_seal(seal: &PendingSeal) -> Result<()> {
             metric: collection.config.metric,
             kind: PendingIndexBuildKind::H2qg,
             cascade: Arc::clone(&seal.cascade),
+            saved_graph: None,
         })
     } else {
         None
@@ -11911,7 +11922,11 @@ fn restore_failed_seal(coll: Arc<RwLock<Collection>>, frozen: Arc<crate::streame
         return;
     }
     drop(collection.sealing.take());
-    let base_lsn = frozen.base_lsn;
+    let changed = (frozen.points.keys())
+        .filter(|id| collection.id_index.get(*id) != Some(&crate::searcher::SegLoc::Sealing))
+        .cloned()
+        .collect();
+    collection.streamer.rejoin(&frozen, changed);
     let points = match Arc::try_unwrap(frozen) {
         Ok(mut frozen) => frozen.take_points(),
         // Existing readers may pin the old snapshot. Copy only still-owned
@@ -11927,7 +11942,6 @@ fn restore_failed_seal(coll: Arc<RwLock<Collection>>, frozen: Arc<crate::streame
     };
     collection.streamer.hnsw = None;
     collection.streamer.named_hnsw.clear();
-    collection.streamer.base_lsn = base_lsn;
     for (id, point) in points {
         if collection.id_index.get(&id) == Some(&crate::searcher::SegLoc::Sealing) {
             collection.streamer.insert(point);
@@ -11970,6 +11984,8 @@ struct PendingIndexBuild {
     metric: crate::DistanceMetric,
     kind: PendingIndexBuildKind,
     cascade: Arc<std::sync::atomic::AtomicBool>,
+    /// Set after a restart: the file that may replace the H2QG build.
+    saved_graph: Option<PathBuf>,
 }
 
 /// Builds the staged index off the collection write lock, then re-acquires
@@ -12002,6 +12018,7 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                 metric,
                 kind,
                 cascade,
+                saved_graph,
             } = build;
             let _data_dir_lock = data_dir_lock;
             if lifecycle.is_cancelled() {
@@ -12024,6 +12041,11 @@ fn spawn_index_build(pending: PendingIndexBuild) {
             let estimated = build_admission::estimated_build_bytes(point_count, vector_dim, weight);
             let _permit =
                 build_admission::acquire_cancellable(estimated, lifecycle.cancellation())?;
+            if matches!(kind, PendingIndexBuildKind::H2qg) {
+                coll.write().streamer.begin_build();
+            }
+            let mut loaded =
+                saved_graph.and_then(|path| live_graph::load(&path, &coll, &lifecycle));
             // Vector replacements up to here are in the snapshot; later ones
             // must be re-indexed by the H2QG catch-up below.
             let (owned_points, mut caught_up_seq): (Vec<Point>, u64) = {
@@ -12034,7 +12056,6 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                     drop(collection);
                     restart_h2qg_build_for_current_streamer(
                         coll,
-                        streamer_base_lsn,
                         cascade,
                         Arc::clone(&_data_dir_lock),
                         Arc::clone(&lifecycle),
@@ -12042,6 +12063,7 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                     return Ok(());
                 }
                 let points = match kind {
+                    PendingIndexBuildKind::H2qg if loaded.is_some() => Vec::new(),
                     PendingIndexBuildKind::H2qg => {
                         collection.streamer.points.values().cloned().collect()
                     }
@@ -12122,6 +12144,24 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                     collection.index_build_in_flight = false;
                 }
                 PendingIndexBuildKind::H2qg => {
+                    if let Some((graph, checked_from)) = loaded.take() {
+                        if !live_graph::serve_and_catch_up(
+                            graph,
+                            checked_from,
+                            &coll,
+                            streamer_base_lsn,
+                            Arc::clone(&cascade),
+                            &lifecycle,
+                        )? {
+                            restart_h2qg_build_for_current_streamer(
+                                coll,
+                                cascade,
+                                Arc::clone(&_data_dir_lock),
+                                Arc::clone(&lifecycle),
+                            );
+                        }
+                        return Ok(());
+                    }
                     let mut index =
                         crate::h2qg::H2qgIndex::build_mutable_hnsw_with_params_cancellable(
                             &owned_points,
@@ -12164,7 +12204,6 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                         drop(index);
                         restart_h2qg_build_for_current_streamer(
                             coll,
-                            streamer_base_lsn,
                             cascade,
                             Arc::clone(&_data_dir_lock),
                             Arc::clone(&lifecycle),
@@ -12191,7 +12230,6 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                                 drop(index);
                                 restart_h2qg_build_for_current_streamer(
                                     coll,
-                                    streamer_base_lsn,
                                     cascade,
                                     Arc::clone(&_data_dir_lock),
                                     Arc::clone(&lifecycle),
@@ -12235,7 +12273,6 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                             drop(index);
                             restart_h2qg_build_for_current_streamer(
                                 coll,
-                                streamer_base_lsn,
                                 cascade,
                                 Arc::clone(&_data_dir_lock),
                                 Arc::clone(&lifecycle),
@@ -12257,7 +12294,6 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                         drop(index);
                         restart_h2qg_build_for_current_streamer(
                             coll,
-                            streamer_base_lsn,
                             cascade,
                             Arc::clone(&_data_dir_lock),
                             Arc::clone(&lifecycle),
@@ -12272,6 +12308,9 @@ fn spawn_index_build(pending: PendingIndexBuild) {
                             index.insert_point(point, vector_dim)?;
                         }
                     }
+                    // Points deleted during the build; created again later they
+                    // must count as new.
+                    index.reconcile_with_live_points(&streamer.points);
                     collection.recall.invalidate();
                     #[cfg(any(test, feature = "benchmark-internals"))]
                     index.benchmark_mark_installed();
@@ -12319,18 +12358,16 @@ fn streamer_generation_is_current(coll: &Arc<RwLock<Collection>>, expected_base_
 ///
 /// Keeping `index_build_in_flight = true` across the hand-off prevents a
 /// concurrent upsert from starting a second build for the same generation.
+/// A seal that failed meanwhile may have brought the old generation back; its
+/// graph is already dropped, so that streamer needs a new build as well.
 fn restart_h2qg_build_for_current_streamer(
     coll: Arc<RwLock<Collection>>,
-    stale_base_lsn: u64,
     cascade: Arc<std::sync::atomic::AtomicBool>,
     data_dir_lock: Arc<DataDirLock>,
     lifecycle: Arc<build_lifecycle::BuildLifecycle>,
 ) {
     let replacement = {
         let mut collection = coll.write();
-        if collection.streamer.base_lsn == stale_base_lsn {
-            return;
-        }
         if !collection.streamer_hnsw_required() || collection.streamer.hnsw.is_some() {
             collection.index_build_in_flight = false;
             None
@@ -12346,6 +12383,7 @@ fn restart_h2qg_build_for_current_streamer(
                 metric: collection.config.metric,
                 kind: PendingIndexBuildKind::H2qg,
                 cascade,
+                saved_graph: None,
             })
         }
     };
@@ -14977,6 +15015,7 @@ mod tests {
     mod graph_retrieval;
     mod graph_snapshot;
     mod hybrid_term_stuffing;
+    mod live_graph;
     mod partitioned_delta;
     mod projection_binding;
     mod vector_bounds;

@@ -855,6 +855,7 @@ async fn async_main() -> anyhow::Result<()> {
     let auto_compaction = auto_compact_wal_bytes.map(|threshold_bytes| {
         spawn_auto_compaction(db.clone(), threshold_bytes, auto_compact_interval)
     });
+    let live_graph_saver = spawn_live_graph_saver(db.clone());
     let drift_monitor = (config.drift_monitor_interval_secs > 0).then(|| {
         spawn_drift_monitor(
             db.clone(),
@@ -1135,6 +1136,7 @@ async fn async_main() -> anyhow::Result<()> {
         deadline_seconds = 12,
         "shutdown signal received; draining listeners"
     );
+    live_graph_saver.abort();
     if let Some(auto_compaction) = auto_compaction {
         auto_compaction.abort();
     }
@@ -1261,6 +1263,22 @@ fn spawn_auto_compaction(
                 Err(error) => {
                     tracing::error!(%error, threshold_bytes, "auto-compaction task panicked");
                 }
+            }
+        }
+    })
+}
+
+/// Keeps the restart files of the live graphs current. Always on: without it a
+/// restart builds every live graph again.
+fn spawn_live_graph_saver(db: Db) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Db::LIVE_GRAPH_SAVE_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            let db = db.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || db.save_live_graphs()).await {
+                tracing::error!(%error, "live graph save panicked");
             }
         }
     })

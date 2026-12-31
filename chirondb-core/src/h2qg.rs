@@ -36,6 +36,8 @@ use crate::{
     model::Point,
 };
 
+pub(crate) mod saved;
+
 const MAGIC: &[u8; 8] = b"GAUSSH2Q";
 const HEADER_LEN: usize = 20;
 // Collections below this threshold use flat (all-candidate) mode; at or above use HNSW.
@@ -888,6 +890,10 @@ struct HnswGraph {
     /// next build/compact recomputes it) instead of failing to load.
     #[serde(default)]
     entry_candidates: Vec<usize>,
+    /// Stored nodes that nothing links to yet, so searches scan them: the
+    /// points that are newer than a loaded graph (see [`saved`]).
+    #[serde(skip)]
+    unlinked: std::ops::Range<usize>,
     #[cfg(any(test, feature = "benchmark-internals"))]
     #[serde(skip)]
     diagnostic_pruning: H2qgReciprocalPruning,
@@ -902,6 +908,7 @@ struct HnswGraph {
 impl HnswGraph {
     fn new(m: usize, ef_construction: usize) -> Self {
         Self {
+            unlinked: 0..0,
             m,
             m0: m * 2,
             ef_construction,
@@ -929,6 +936,7 @@ impl HnswGraph {
 
     fn new_sq8(m: usize, ef_construction: usize, sq8: Sq8Params) -> Self {
         Self {
+            unlinked: 0..0,
             m,
             m0: m * 2,
             ef_construction,
@@ -1371,11 +1379,8 @@ impl HnswGraph {
             cur_ep = self.search_layer_greedy_from_with_codes(query, None, cur_ep, l, None)?;
         }
         // Asymmetric proxy reads the query in full precision; no query sign code needed.
-        Ok(self
-            .search_layer0_cascade(query, &[], cur_ep, ef, oversample, filter)?
-            .into_iter()
-            .map(|(_, idx)| self.node_ids[idx].as_str())
-            .collect())
+        let found = self.search_layer0_cascade(query, &[], cur_ep, ef, oversample, filter)?;
+        self.ids_with_unlinked(query, ef, filter, found)
     }
 
     fn insert(&mut self, id: String, vector: Vec<f32>, rng_state: u64) -> Result<()> {
@@ -1783,7 +1788,7 @@ impl HnswGraph {
 
             walked += unvisited.len();
             if filtered && walked > walk_budget && kept < walked / 8 {
-                return self.scan_passing(query, q_codes, ef, filter);
+                return self.scan_passing(0..self.nodes.len(), query, q_codes, ef, filter);
             }
 
             // P2C parallel path: score all unvisited neighbors via
@@ -1869,7 +1874,7 @@ impl HnswGraph {
             }
         });
         if filtered && found.len() < ef {
-            return self.scan_passing(query, q_codes, ef, filter);
+            return self.scan_passing(0..self.nodes.len(), query, q_codes, ef, filter);
         }
         // Drain max-heap into ascending Vec (nearest first), matching prior contract.
         Ok(found
@@ -1879,9 +1884,10 @@ impl HnswGraph {
             .collect())
     }
 
-    /// The `ef` nearest nodes that pass `filter`, found without the graph.
+    /// The `ef` nearest of `nodes` that pass `filter`, found without the graph.
     fn scan_passing(
         &self,
+        nodes: std::ops::Range<usize>,
         query: &[f32],
         q_codes: Option<&[u8]>,
         ef: usize,
@@ -1889,8 +1895,12 @@ impl HnswGraph {
     ) -> Result<Vec<(f32, usize)>> {
         let mut found: BinaryHeap<(OrdF32, usize)> =
             BinaryHeap::with_capacity(ef.saturating_add(1));
-        for idx in (0..self.nodes.len()).filter(|&idx| self.passes(filter, idx)) {
-            found.push((OrdF32(self.dist_to_with_codes(query, q_codes, idx)?), idx));
+        for idx in nodes.filter(|&idx| self.passes(filter, idx)) {
+            let distance = OrdF32(self.dist_to_with_codes(query, q_codes, idx)?);
+            if found.len() >= ef && found.peek().is_some_and(|worst| distance >= worst.0) {
+                continue;
+            }
+            found.push((distance, idx));
             if found.len() > ef {
                 found.pop();
             }
@@ -2094,8 +2104,26 @@ impl HnswGraph {
         ef: usize,
         filter: Option<&dyn crate::index::FilterPredicate>,
     ) -> Result<Vec<&str>> {
-        Ok(self
-            .search_query_multi_entry(query, ef, filter)?
+        let found = self.search_query_multi_entry(query, ef, filter)?;
+        self.ids_with_unlinked(query, ef, filter, found)
+    }
+
+    /// The ids of the `ef` nearest among `found` and the unlinked nodes.
+    fn ids_with_unlinked(
+        &self,
+        query: &[f32],
+        ef: usize,
+        filter: Option<&dyn crate::index::FilterPredicate>,
+        mut found: Vec<(f32, usize)>,
+    ) -> Result<Vec<&str>> {
+        if !self.unlinked.is_empty() {
+            found.extend(self.scan_passing(self.unlinked.clone(), query, None, ef, filter)?);
+            found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            // A beam that gave up on `filter` has scanned these nodes too.
+            found.dedup_by_key(|&mut (_, idx)| idx);
+            found.truncate(ef);
+        }
+        Ok(found
             .into_iter()
             .map(|(_, idx)| self.node_ids[idx].as_str())
             .collect())
@@ -2812,6 +2840,7 @@ struct QuantizedPosting {
 pub struct H2qgIndex {
     payload: H2qgPayload,
     indexed_ids: HashSet<String>,
+    save_state: saved::SaveState,
     #[cfg(any(test, feature = "benchmark-internals"))]
     build_receipt: Option<crate::benchmark_build_receipt::BuildReceipt>,
 }
@@ -4370,6 +4399,7 @@ impl H2qgIndex {
         Self {
             payload,
             indexed_ids,
+            save_state: saved::SaveState::new(),
             #[cfg(any(test, feature = "benchmark-internals"))]
             build_receipt: None,
         }

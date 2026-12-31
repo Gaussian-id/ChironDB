@@ -31,7 +31,7 @@ use memmap2::Mmap;
 
 use crate::{
     GaussError, Result,
-    fs_util::{Durability, atomic_write, atomic_write_as, read_exact_bounded},
+    fs_util::{Durability, Paced, atomic_write, atomic_write_as, read_exact_bounded},
 };
 
 mod admission;
@@ -396,6 +396,7 @@ fn write_persistent_stream_as(
     durability: Durability,
 ) -> Result<()> {
     atomic_write_as(path, durability, |output| {
+        let output = &mut Paced::new(output, durability);
         let Some(keyring) = keyring else {
             let copied = std::io::copy(&mut input.by_ref().take(plaintext_len), output)?;
             if copied != plaintext_len {
@@ -1948,6 +1949,12 @@ pub(crate) fn hex_digest(bytes: &[u8]) -> String {
 pub fn rewrap_tree_resumable(keyring: &Keyring, root: &Path) -> Result<u64> {
     validate_rotation_frontier(root)?;
     let journal = root.join(".key-rotation.json");
+    // The journal's digest covers the graphs, so a resumed run keeps them all.
+    if !journal.exists() {
+        crate::db::startup::discard_unreadable_live_graphs(root, |graph| {
+            verify_tree(keyring, graph).map(drop)
+        })?;
+    }
     let logical_digest = logical_tree_digest(root, Some(keyring))?;
     if journal.exists() {
         let existing: KeyRotationJournal =

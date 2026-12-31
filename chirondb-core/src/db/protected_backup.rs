@@ -893,7 +893,9 @@ fn hash_files(root: &Path, current: &Path) -> Result<BTreeMap<String, BackupFile
         let metadata = fs::symlink_metadata(&path)?;
         if metadata.is_dir() {
             if crate::relational::disk_map::DiskMap::is_journal_scratch(&path)
-                || Wal::is_snapshot_scratch(&path)
+                // An older version copied a saved graph and lists it.
+                || (Wal::is_snapshot_scratch(&path)
+                    && entry.file_name() != crate::h2qg::saved::DIRECTORY)
             {
                 continue;
             }
@@ -941,6 +943,19 @@ fn hash_files(root: &Path, current: &Path) -> Result<BTreeMap<String, BackupFile
 mod pin_tests {
     use super::*;
     use crate::wal::WalEntry;
+
+    #[test]
+    fn a_saved_graph_is_not_copied_but_an_old_backup_with_one_stays_valid() {
+        let temp = tempfile::tempdir().unwrap();
+        let (source, copy) = (temp.path().join("source"), temp.path().join("copy"));
+        let graph = "collections/docs/live-graph/graph.gdx";
+        fs::create_dir_all(source.join(graph).parent().unwrap()).unwrap();
+        fs::write(source.join(graph), b"graph").unwrap();
+        assert!(hash_files(&source, &source).unwrap().contains_key(graph));
+        copy_tree(&source, &copy, true).unwrap();
+        assert!(hash_files(&copy, &copy).unwrap().is_empty());
+    }
+
     #[test]
     fn journal_prefix_checks_are_admitted_strict_and_preserve_inputs_on_refusal() {
         use crate::relational::wal_decode::with_test_storage_pool;
