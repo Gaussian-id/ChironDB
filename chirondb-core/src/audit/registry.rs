@@ -103,6 +103,9 @@ impl OpenIntents {
             }
         }
     }
+    fn contains(&self, id: &str) -> bool {
+        !self.digests.is_empty() && self.digests.binary_search(&intent_digest(id)).is_ok()
+    }
     fn remove(&mut self, id: &str) {
         if let Ok(index) = self.digests.binary_search(&intent_digest(id)) {
             self.digests.remove(index);
@@ -257,6 +260,17 @@ impl Registry {
         let Some(id) = value.get("operation_id").and_then(Value::as_str) else {
             return Ok(None);
         };
+        // The registry finds the terminal of an intent or of a committed
+        // transaction. An access event has neither: its ID is new and no one
+        // looks it up. While the open intents are unknown, keep every entry.
+        let field = |name| value.get(name).and_then(Value::as_str).unwrap_or_default();
+        if (super::is_successful_access(field("category"), field("outcome"))
+            || super::is_load_shed(field("category"), field("outcome")))
+            && let Some(open) = &self.open_intents
+            && !open.contains(id)
+        {
+            return Ok(None);
+        }
         // Persistent registry metadata belongs to the writer's captured pool;
         // a request's transient decode/admission owner must not outlive its
         // failed operation. Both pools are the same aggregate in production.
@@ -804,6 +818,13 @@ mod tests {
         });
     }
 
+    /// With unknown open intents even an access event takes an entry, so the
+    /// tests can fill the registry with records that do not wait for a sync.
+    #[cfg(feature = "fault-injection")]
+    fn keep_access_entries(writer: &AuditWriter) {
+        writer.state.lock().unwrap().registry.open_intents = None;
+    }
+
     #[test]
     fn historical_registry_uses_bounded_delta_and_releases_runs_and_admission() {
         let root = tempfile::tempdir().unwrap();
@@ -887,6 +908,7 @@ mod tests {
         let writer = AuditWriter::open(root.path()).unwrap();
         writer.set_relaxed(true);
         writer.set_read_ack(ReadAck::Grouped);
+        keep_access_entries(&writer);
         let marker = root.path().join("marker");
         let release = root.path().join("release");
         let _env = crate::failpoint::test_env(
@@ -1153,6 +1175,7 @@ mod tests {
         let writer = AuditWriter::open(root.path()).unwrap();
         writer.set_relaxed(true);
         writer.set_read_ack(ReadAck::Grouped);
+        keep_access_entries(&writer);
         let marker = root.path().join("marker");
         let release = root.path().join("release");
         let env = crate::failpoint::test_env(
@@ -1380,6 +1403,7 @@ mod tests {
         let writer = AuditWriter::open(root.path()).unwrap();
         writer.set_relaxed(true);
         writer.set_read_ack(ReadAck::Grouped);
+        keep_access_entries(&writer);
         let recording = crate::fs_util::sync_log::record_under(root.path());
         let context = AuditContext::embedded();
         // Four full deltas: four sort runs and three level merges.

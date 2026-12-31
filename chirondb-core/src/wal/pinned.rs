@@ -75,6 +75,17 @@ impl Drop for DirectoryPin {
 
 impl Wal {
     pub(crate) fn is_snapshot_scratch(path: &Path) -> bool {
+        // A rebuildable cache: no snapshot, backup or restore copies it.
+        if path
+            .file_name()
+            .is_some_and(|name| name == crate::h2qg::saved::DIRECTORY)
+            && path
+                .parent()
+                .and_then(Path::parent)
+                .is_some_and(|collections| collections.ends_with("collections"))
+        {
+            return true;
+        }
         path.parent()
             .and_then(Path::file_name)
             .is_some_and(|parent| parent == "wal" || parent == "journal" || parent == "catalog_wal")

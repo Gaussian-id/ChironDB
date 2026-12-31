@@ -87,6 +87,7 @@ pub(super) fn cleanup_and_verify(data_dir: &Path) -> Result<()> {
         for collection in &collections {
             discard_unfinished_builds(&collection.join("searchers"))?;
         }
+        discard_unreadable_live_graphs(data_dir, crate::encryption::verify_process_tree)?;
     }
     crate::encryption::verify_process_tree(data_dir)
 }
@@ -121,6 +122,41 @@ fn discard_unfinished_builds(searchers: &Path) -> Result<()> {
             durable_remove_dir_all(&entry.path())?;
         } else if name == crate::build_progress::BUILDS_DIR {
             crate::encryption::remove_plaintext_files(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// A saved live graph is a cache: a damaged one is removed here, before an
+/// encrypted-tree check would refuse the whole database because of it.
+pub(crate) fn discard_unreadable_live_graphs(
+    data_dir: &Path,
+    verify: impl Fn(&Path) -> Result<()>,
+) -> Result<()> {
+    // An unfinished migration compares the old generation when it resumes.
+    if crate::storage_layout::encryption_migration_pending(data_dir)? {
+        return Ok(());
+    }
+    let mut roots = vec![data_dir.to_path_buf()];
+    let generations = data_dir.join(crate::storage_layout::GENERATIONS_DIR);
+    if generations.try_exists()? {
+        for entry in fs::read_dir(generations)? {
+            roots.push(entry?.path());
+        }
+    }
+    for root in roots {
+        let collections = collections_dir(&root);
+        if !collections.try_exists()? {
+            continue;
+        }
+        for entry in fs::read_dir(collections)? {
+            let graph = entry?.path().join(crate::h2qg::saved::DIRECTORY);
+            if graph.is_dir()
+                && let Err(error) = verify(&graph)
+            {
+                tracing::warn!(%error, "a damaged saved graph was removed; its index is built again");
+                durable_remove_dir_all(&graph)?;
+            }
         }
     }
     Ok(())

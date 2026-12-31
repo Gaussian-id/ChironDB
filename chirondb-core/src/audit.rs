@@ -2484,6 +2484,56 @@ mod tests {
         }
     }
 
+    /// Nothing looks an ordinary access up again, so only its log record is
+    /// kept. Before, every 512 requests rewrote part of the registry on disk.
+    #[test]
+    fn access_records_take_no_registry_entry() {
+        let _isolated = crate::failpoint::isolate_from_env_failpoints();
+        let temp = tempfile::tempdir().unwrap();
+        let context = AuditContext::embedded();
+        let event = |category: &'static str, outcome: &'static str| AuditEvent {
+            category,
+            operation: "http_read",
+            outcome,
+            collection: None,
+            context: &context,
+            error_code: None,
+            details: Value::Null,
+            durable: false,
+        };
+        let entries = |writer: &AuditWriter| {
+            let mut state = writer.idle_registry().unwrap();
+            state.registry.flush().unwrap();
+            state.registry.disk().unwrap().cursor().unwrap().count()
+        };
+        {
+            let writer = AuditWriter::open(temp.path()).unwrap();
+            for _ in 0..5 {
+                writer.record(event("access", "success")).unwrap();
+                writer.record(event("resource", "denied")).unwrap();
+            }
+            assert_eq!(entries(&writer), 0);
+            writer.record(event("access", "failure")).unwrap();
+            writer.record(event("admin", "success")).unwrap();
+            assert_eq!(entries(&writer), 2);
+            // An intent is always closed by its terminal, whatever its category.
+            let intent = writer
+                .begin_in_category("access", "export", None, context.clone())
+                .unwrap();
+            writer
+                .finish(&intent, "success", None, Value::Null)
+                .unwrap();
+            assert_eq!(entries(&writer), 4);
+            assert_eq!(writer.state.lock().unwrap().sequence, 14);
+            writer.flush_and_shutdown().unwrap();
+        }
+        // Without a checkpoint the log is read again, and nothing is an orphan.
+        let writer = AuditWriter::open(temp.path()).unwrap();
+        assert_eq!(writer.state.lock().unwrap().sequence, 14);
+        writer.flush_and_shutdown().unwrap();
+        verify_hash_chain(temp.path()).unwrap();
+    }
+
     /// A load-shed record joins the chain like a successful access record:
     /// under grouped acknowledgement it neither waits for nor urges the group
     /// fsync. A durable acknowledgement still waits.

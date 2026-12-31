@@ -244,9 +244,14 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 pub(crate) enum Durability {
     /// fsync the file before the rename and its directory after it.
     Durable,
-    /// Process-private files that recovery never reads back: the rename stays
-    /// atomic for readers, but neither the file nor the directory is fsynced.
+    /// Files that nothing depends on after a crash: the rename stays atomic for
+    /// readers, but neither the file nor the directory is fsynced. The owner
+    /// makes the directory; a write never brings back a removed one.
     Scratch,
+    /// `Scratch` for a large file written beside live traffic: it goes to the
+    /// disk in steps with pauses. Otherwise the file system can write much of
+    /// it at once, and every fsync on that disk, such as the log's, waits.
+    PacedScratch,
 }
 
 pub(crate) fn atomic_write_with(
@@ -267,7 +272,9 @@ pub(crate) fn atomic_write_as(
             format!("{} has no parent directory", path.display()),
         )
     })?;
-    fs::create_dir_all(parent)?;
+    if durability == Durability::Durable {
+        fs::create_dir_all(parent)?;
+    }
     let tmp = temporary_sibling(path);
     let result = (|| -> Result<()> {
         let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
@@ -290,6 +297,70 @@ pub(crate) fn atomic_write_as(
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// Writes a file as [`Durability::PacedScratch`] asks; the others pass through.
+pub(crate) struct Paced<'a> {
+    file: &'a mut File,
+    paced: bool,
+    pending: usize,
+}
+
+impl<'a> Paced<'a> {
+    const STEP_BYTES: usize = 8 << 20;
+
+    pub(crate) fn new(file: &'a mut File, durability: Durability) -> Self {
+        Self {
+            file,
+            paced: durability == Durability::PacedScratch,
+            pending: 0,
+        }
+    }
+}
+
+impl std::io::Write for Paced<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.file.write(bytes)?;
+        self.pending += written;
+        if self.paced && self.pending >= Self::STEP_BYTES {
+            self.pending = 0;
+            let started = std::time::Instant::now();
+            self.file.sync_data()?;
+            // Leaves half of the disk's time to the log and everything else.
+            std::thread::sleep(started.elapsed());
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Free bytes for this process on the filesystem of `path`, when known.
+pub(crate) fn available_bytes(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: a NUL-terminated path and an out-pointer to a whole struct,
+        // which the call has filled when it returns 0.
+        let stat = unsafe {
+            if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
+                return None;
+            }
+            stat.assume_init()
+        };
+        // The field widths differ between platforms.
+        #[allow(clippy::unnecessary_cast)]
+        Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 pub(crate) fn checked_copy(source: &Path, destination: &Path) -> Result<u64> {

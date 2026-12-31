@@ -39,6 +39,8 @@ pub struct Streamer {
     /// after its snapshot; installing a graph clears the record.
     replaced: HashMap<String, u64>,
     replace_seq: u64,
+    /// Between [`Self::begin_build`] and [`Self::install_hnsw`].
+    building: bool,
 }
 
 impl Streamer {
@@ -55,6 +57,7 @@ impl Streamer {
             vector_bytes: 0,
             replaced: HashMap::new(),
             replace_seq: 0,
+            building: false,
         }
     }
 
@@ -82,7 +85,12 @@ impl Streamer {
 
     pub fn remove(&mut self, id: &str) -> Option<Point> {
         let old = self.points.remove(id);
-        self.replaced.remove(id);
+        if self.building && old.is_some() {
+            self.replace_seq += 1;
+            self.replaced.insert(id.to_string(), self.replace_seq);
+        } else {
+            self.replaced.remove(id);
+        }
         self.vector_bytes = self
             .vector_bytes
             .saturating_sub(old.as_ref().map(point_bytes).unwrap_or(0));
@@ -101,14 +109,39 @@ impl Streamer {
         self.replace_seq
     }
 
+    /// A graph build is about to snapshot the points: from now on a removed id
+    /// is recorded too, so a point created again under it is indexed again.
+    pub fn begin_build(&mut self) {
+        self.building = true;
+    }
+
+    /// A failed seal gives this streamer the generation of `frozen` back, and
+    /// with it a build that may still run: it must index `changed` again, and
+    /// everything `frozen` had recorded.
+    pub fn rejoin(&mut self, frozen: &Self, changed: Vec<String>) {
+        self.base_lsn = frozen.base_lsn;
+        self.building = true;
+        self.replace_seq = self.replace_seq.max(frozen.replace_seq) + 1;
+        for id in changed.into_iter().chain(frozen.replaced.keys().cloned()) {
+            self.replaced.insert(id, self.replace_seq);
+        }
+    }
+
     /// True when `id`'s vector changed after the snapshot taken at `seq`.
     pub fn replaced_after(&self, id: &str, seq: u64) -> bool {
         self.replaced.get(id).is_some_and(|&changed| changed > seq)
     }
 
+    /// Every id for which [`Self::replaced_after`] is true.
+    pub(crate) fn all_replaced_after(&self, seq: u64) -> impl Iterator<Item = &String> {
+        let changed = self.replaced.iter().filter(move |entry| *entry.1 > seq);
+        changed.map(|(id, _)| id)
+    }
+
     /// Install a graph that already covers every current vector.
     pub fn install_hnsw(&mut self, hnsw: H2qgIndex) {
         self.replaced.clear();
+        self.building = false;
         self.hnsw = Some(hnsw);
     }
 
@@ -197,7 +230,7 @@ impl Default for Streamer {
 mod tests {
     use serde_json::json;
 
-    use super::{Streamer, under_memory_pressure};
+    use super::{H2qgIndex, Streamer, under_memory_pressure};
     use crate::Point;
 
     fn point(id: &str, dim: usize, payload: serde_json::Value) -> Point {
@@ -245,7 +278,24 @@ mod tests {
         assert!(!streamer.replaced_after("a", 1));
 
         streamer.remove("a");
-        assert!(!streamer.replaced_after("a", 0));
+        assert!(!streamer.replaced_after("a", 0), "no build needs it");
+    }
+
+    #[test]
+    fn a_point_created_again_during_a_build_is_recorded_for_reindexing() {
+        let mut streamer = Streamer::new();
+        streamer.insert(point("a", 4, json!(null)));
+        streamer.begin_build();
+        let snapshot = streamer.replace_seq();
+        streamer.remove("a");
+        streamer.insert(point("a", 4, json!(null)));
+        assert!(streamer.replaced_after("a", snapshot));
+
+        // Without a build nothing is kept, or endless deletes would fill memory.
+        let graph = H2qgIndex::build(&[point("a", 4, json!(null))], 4, crate::DistanceMetric::L2);
+        streamer.install_hnsw(graph);
+        streamer.remove("a");
+        assert!(streamer.replaced.is_empty());
     }
 
     #[test]
